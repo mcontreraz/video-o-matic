@@ -47,6 +47,26 @@ disponibles, re-ubica el corte al pico más cercano dentro de tolerancia (½ bea
 **Rationale**: los cortes en transients suenan naturales y "pegados" a la música;
 mantener el beat grid como ancla evita cortes arbitrarios.
 
+## Transiciones de video: superposición, fades, barrido
+
+**Decisión**: en el Director (numpy), 4 transiciones + fades globales:
+
+- **superposición (crossfade)**: blend alfa — `outgoing*(1-p) + incoming*p`, p∈[0,1].
+- **fades (fade-to-black)**: dip — outgoing funde a negro (p∈[0,0.5]), luego incoming
+  aparece desde negro (p∈[0.5,1]).
+- **barrido (wipe)**: reveal direccional — la frontera avanza según `wipe_direction`
+  (`left-right` default) con borde **smoothstep** (evita dientes de sierra).
+- **fades globales**: `fade_in_sec`/`fade_out_sec` del project aplican sobre el master
+  completo (desde negro en t=0, a negro en el final).
+- **slide diferido**: registrado en `TRANSITION_KINDS` por compatibilidad de carga,
+  sin implementar en esta iteración (no es parte de las "básicas").
+
+**Rationale**: ADR-0001 Pattern A — numpy dentro del Director mantiene preview==render
+(SC-E03). Todas comparten la firma `blend(outgoing, incoming, p)`.
+
+**Alternativas**: `xfade`/`gegl` de FFmpeg post-proceso (rompe SC-E03); slide con
+geometry (futuro).
+
 ## Decodificación: pipe rawvideo de FFmpeg vs cv2.VideoCapture
 
 **Decisión**: decodificar fuentes con un subproceso FFmpeg (`-hwaccel` de

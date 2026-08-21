@@ -60,6 +60,10 @@ verificar duración total y blends en las ventanas de transición.
    (Director.plan ya snap-ea; el composer debe respetar el plan).
 4. **Given** transición más larga que una toma, **When** se valida, **Then** se
    rechaza (ya en models.validate).
+5. **Given** fade-to-black o wipe (barrido), **When** se compone la ventana, **Then**
+   el frame refleja el fundido a negro o el barrido direccional según `p`.
+6. **Given** `fade_in_sec`/`fade_out_sec`, **When** t está en los bordes del mix,
+   **Then** el master funde desde/a negro (SC-E14).
 
 ### User Story E3 - Overlays de texto y logo (Priority: P2)
 
@@ -172,8 +176,12 @@ pitch-shift preserva tempo).
 - **FR-E03**: El trimmer MUST validar que el clip quepa en la fuente antes de renderizar.
 - **FR-E04**: El composer MUST resolver el clip activo y el blend de transición para
   cualquier t, respetando el `Plan` del Director (incl. snaps de BPM).
-- **FR-E05**: El composer MUST soportar cut, crossfade, fade-to-black, wipe y slide,
-  con duración de transición < duración de toma (validado).
+- **FR-E05**: El composer MUST soportar cut, crossfade (**superposición**),
+  fade-to-black (**fades**) y wipe (**barrido**, dirección configurable), con duración
+  de transición < duración de toma (validado). **Slide queda diferido** (registrado en
+  `TRANSITION_KINDS` para compatibilidad, sin implementar en esta iteración).
+- **FR-E17**: El master MUST aplicar fades globales de entrada/salida
+  (`fade_in_sec`/`fade_out_sec` del project) fundiendo desde/a negro en los bordes.
 - **FR-E06**: Los overlays MUST componer texto (PIL → numpy RGBA) y logo (PNG alfa)
   por frame con posiciones y `text_duration_sec`.
 - **FR-E07**: El mix de audio MUST concatenar audio de clips, aplicar intro/outro VO
@@ -228,6 +236,8 @@ pitch-shift preserva tempo).
   medible (frecuencia fundamental).
 - **SC-E12**: `pitch_shift` a la key objetivo: key ±1 semitono, tempo sin cambio.
 - **SC-E13**: Cada corte cae en un beat o en un pico (tolerancia 1 frame).
+- **SC-E14**: Con fades globales configurados, el master funde desde negro en t=0
+  (p=0) y a negro en `total - fade_out_sec` (p=0), con `fade_in_sec`/`fade_out_sec`.
 
 ## Assumptions
 

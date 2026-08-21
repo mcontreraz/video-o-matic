@@ -15,14 +15,17 @@ suite verde. Las tareas marcadas `[P]` son prerequisito de las siguientes de su 
 - [ ] T003 Tests `test_trimmer.py` con fuentes `lavfi` (testsrc): duración ±1 frame,
   hwaccel usado, error si el clip no cabe (SC-E01)
 
-## Phase B — Compose (spec E2, FR-E04/E05)
+## Phase B — Compose (spec E2, FR-E04/E05/E17)
 
-- [ ] T004 [P] Implementar blends numpy en `composer.py`: `crossfade`, `fade_to_black`
-- [ ] T005 Implementar `wipe` y `slide` (geometry + alpha)
+- [ ] T004 [P] Implementar blends numpy en `composer.py`: `crossfade` (superposición)
+  y `fade_to_black` (fades) + fades globales de entrada/salida del master
+- [ ] T005 Implementar `wipe` (barrido) con `wipe_direction`; `models.py` +
+  `persistence.py`: `fade_in_sec`/`fade_out_sec`/`wipe_direction` (defaults tolerantes);
+  slide queda diferido (registro intacto, lanza NotImplementedError)
 - [ ] T006 [P] `Director.resolve_segment(t)` → clip activo + blend progress (respeta
   `Plan` con snaps de BPM) y usarlo en `preview_frame`
 - [ ] T007 Tests `test_composer.py`: math de blends (p=0/0.5/1), ventanas de transición,
-  límites (SC-E02/E03/E04)
+  fades globales (SC-E14), dirección de wipe, límites (SC-E02/E03/E04)
 
 ## Phase C — Overlays (spec E3, FR-E06)
 

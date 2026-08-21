@@ -1,5 +1,25 @@
 # Data Model — Motor de render
 
+## TransitionConfig (video)
+
+- `kind`: `cut` | `crossfade` (**superposición**) | `fade-to-black` (**fades**) |
+  `wipe` (**barrido**). `slide` queda registrado en `TRANSITION_KINDS` pero diferido.
+- `duration_sec`: debe ser < la duración de la toma más corta (validado en models).
+- `wipe_direction`: `"left-right"` (default) | `"right-left"` | `"top-bottom"` |
+  `"bottom-top"` — avance de la frontera del barrido.
+
+## Project — campos nuevos
+
+- `fade_in_sec: float = 0.0`, `fade_out_sec: float = 0.0` — fades globales desde/a
+  negro en los bordes del master (FR-E17, SC-E14).
+- `sync_clip_audio_to_bpm: bool = False` — time-stretch del audio de cada clip al
+  BPM de la música (`atempo`, pitch preservado).
+- `harmonize_to_key: bool = False` — pitch-shift del audio de cada clip a la key de
+  la música (librosa `pitch_shift`, tempo preservado).
+
+Todos entran en `persistence` (to/from dict, defaults tolerantes → carga sin romper
+proyectos previos).
+
 ## AudioAnalysis (análisis completo del audio)
 
 Producido por `analysis.analyze_audio()` (extiende `bpm.py`):
@@ -9,15 +29,6 @@ Producido por `analysis.analyze_audio()` (extiende `bpm.py`):
 - `onsets_sec`: picos/transients (`librosa.onset.onset_detect`) — candidatos de corte.
 - `waveform`: envelope downsampled (RMS por columna, `waveform_points`) para la UI.
 - `key: str | None` — `librosa.estimate_key` (ej. "C major"), None si no detectable.
-
-## Project — campos nuevos (Fase D)
-
-- `sync_clip_audio_to_bpm: bool = False` — time-stretch del audio de cada clip al
-  BPM de la música (`atempo`, pitch preservado).
-- `harmonize_to_key: bool = False` — pitch-shift del audio de cada clip a la key de
-  la música (librosa `pitch_shift`, tempo preservado).
-
-Ambos entran en `persistence` (to/from dict, defaults False → carga tolerante).
 
 ## SegmentPlan
 

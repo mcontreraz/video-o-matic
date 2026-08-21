@@ -11,7 +11,9 @@ Chequeo del spec antes de cerrar la feature (Phase F, T021).
 ## Compose (E2)
 
 - [ ] FR-E04 clip activo + blend por t, respetando Plan (snaps BPM)
-- [ ] FR-E05 cut / crossfade / fade-to-black / wipe / slide
+- [ ] FR-E05 cut / crossfade (superposición) / fade-to-black (fades) / wipe (barrido,
+  dirección); slide diferido
+- [ ] FR-E17 fades globales `fade_in_sec`/`fade_out_sec` del master
 
 ## Overlays (E3)
 
@@ -54,3 +56,4 @@ Chequeo del spec antes de cerrar la feature (Phase F, T021).
 - [ ] SC-E11 time-stretch: tempo ±1% objetivo, pitch sin cambio
 - [ ] SC-E12 pitch-shift: key ±1 semitono, tempo sin cambio
 - [ ] SC-E13 cada corte en beat o pico (tol 1 frame)
+- [ ] SC-E14 fades globales: p=0 en t=0 y p=0 en total−fade_out
