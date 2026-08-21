@@ -22,15 +22,19 @@ FREEZE_MOTION_THRESHOLD = 1e-4  # mean abs diff below this = frozen/static
 
 
 def to_gray(frame: np.ndarray) -> np.ndarray:
-    """Convert a uint8 BGR/RGB or gray frame to float32 [0,1] luminance.
+    """Convert a frame to float32 [0,1] luminance.
 
     Accepts 2D (already gray) or 3D (H, W, 3|4) arrays; 4-channel inputs use
-    the first three channels. No cv2 dependency.
+    the first three channels. uint8 input is scaled by 1/255; float input is
+    assumed to be already in [0,1] (never silently re-scaled). No cv2.
     """
     arr = np.asarray(frame)
     if arr.ndim == 2:
-        return arr.astype(np.float32) / 255.0
-    rgb = arr[..., :3].astype(np.float32) / 255.0
+        gray = arr.astype(np.float32)
+        return gray / 255.0 if arr.dtype.kind == "u" else gray
+    rgb = arr[..., :3].astype(np.float32)
+    if arr.dtype.kind == "u":
+        rgb = rgb / 255.0
     # Rec.601 luma — same coefficients as cv2.cvtColor(..., COLOR_BGR2GRAY).
     return rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
 

@@ -38,6 +38,16 @@ class TestToGray(unittest.TestCase):
         out = to_gray(np.full((4, 4), 128, dtype=np.uint8))
         self.assertAlmostEqual(float(out[0, 0]), 128 / 255, places=5)
 
+    def test_2d_float_passthrough_kept(self):
+        # float [0,1] input must NOT be re-scaled (review fix)
+        out = to_gray(np.full((4, 4), 0.5, dtype=np.float32))
+        self.assertAlmostEqual(float(out[0, 0]), 0.5, places=6)
+
+    def test_near_black_uint8_scaled_correctly(self):
+        # max=1 with uint8 must still scale (dtype-based, not value-based)
+        out = to_gray(np.full((4, 4), 1, dtype=np.uint8))
+        self.assertAlmostEqual(float(out[0, 0]), 1 / 255, places=6)
+
     def test_rgb_luma_coefficients(self):
         # Pure red: 0.299*1 + 0 + 0
         frame = np.zeros((2, 2, 3), dtype=np.uint8)
@@ -63,6 +73,9 @@ class TestLuminanceMetrics(unittest.TestCase):
         self.assertAlmostEqual(dark_ratio(_gray(1.0)), 0.0)
         self.assertAlmostEqual(dark_ratio(_gray(0.5)), 0.0)
         self.assertAlmostEqual(dark_ratio(_gray(0.02)), 1.0)
+        # threshold equality does not count as dark (strict <)
+        self.assertAlmostEqual(dark_ratio(_gray(0.05)), 0.0)
+        self.assertAlmostEqual(dark_ratio(_gray(0.0499)), 1.0)
 
     def test_clipped_highlight_ratio(self):
         self.assertAlmostEqual(clipped_highlight_ratio(_gray(1.0)), 1.0)
