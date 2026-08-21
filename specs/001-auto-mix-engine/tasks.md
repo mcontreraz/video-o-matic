@@ -19,7 +19,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T002 [MVP] [P] `clip_analysis.py`: métricas puras de luminancia/negro,
   motion/frame-diff, freeze y blur/Laplacian; imports numpy/cv2
   lazy + tests con arrays sintéticos
-- [ ] T003 [MVP] Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
+- [x] T003 [MVP] Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
   memoria acotada, warnings de decode y cache atómico por fingerprint/schema/backend
 - [ ] T004 [MVP] Generación/ranking determinista de candidatos que caben completos:
   scoring versionado, tie-break score→confidence→tiempo, fallback earliest-usable→0,
