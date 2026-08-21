@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from .models import ClipAnalysis, ClipRegion, SelectedClipRange, ValidationError
+from .models import ClipAnalysis, ClipConfig, ClipRegion, SelectedClipRange, ValidationError
 from .persistence import (
     atomic_write,
     clip_analysis_from_dict,
@@ -792,3 +792,48 @@ def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
         score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
         reasons=reasons,
     )
+
+
+def select_clip_range_for_config(analysis: ClipAnalysis, clip: ClipConfig, *,
+                                 clip_index: int = 0,
+                                 strict: bool = False) -> SelectedClipRange:
+    """`selection_mode`-aware selection (T005, ADR-0004 §2/§4).
+
+    - **fixed** always wins: the range mirrors `start_offset_sec` /
+      `duration_sec` exactly (`automatic=False`); raises if it does not fit.
+    - **auto** delegates to the deterministic scorer; when the scorer falls
+      back (low confidence) and a manual offset is set and fits, the manual
+      offset is used as the fallback instead of the earliest-usable range
+      (ADR-0004 §2: "in auto it is the fallback").
+    """
+    duration = clip.duration_sec
+    if clip.selection_mode == "fixed":
+        start = clip.start_offset_sec
+        if start < 0 or start + duration > analysis.duration_sec + 1e-6:
+            raise ValidationError(
+                f"fixed range [{start:.3f}, {start + duration:.3f}) does not fit "
+                f"source duration {analysis.duration_sec:.3f}s"
+            )
+        return SelectedClipRange(
+            clip_index=clip_index,
+            start_sec=round(start, 3),
+            duration_sec=duration,
+            automatic=False,
+            score=0.0,
+            reasons=("fixed offset (selection_mode=fixed)",),
+        )
+
+    rng = select_clip_range(analysis, duration, clip_index=clip_index, strict=strict)
+    offset = clip.start_offset_sec
+    if (any("fallback" in r for r in rng.reasons)
+            and 0.0 <= offset
+            and offset + duration <= analysis.duration_sec + 1e-6):
+        return SelectedClipRange(
+            clip_index=clip_index,
+            start_sec=round(offset, 3),
+            duration_sec=duration,
+            automatic=False,
+            score=rng.score,
+            reasons=rng.reasons + ("manual offset fallback (auto + low confidence)",),
+        )
+    return rng

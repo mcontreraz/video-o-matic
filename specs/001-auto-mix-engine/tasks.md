@@ -24,7 +24,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T004 [MVP] Generación/ranking determinista de candidatos que caben completos:
   scoring versionado, tie-break score→confidence→tiempo, fallback earliest-usable→0,
   sin acortar `duration_sec`
-- [ ] T005 [MVP] API pura `select_clip_range(analysis, config)`: fixed siempre gana;
+- [x] T005 [MVP] API pura `select_clip_range(analysis, config)`: fixed siempre gana;
   auto devuelve un `SelectedClipRange` con score/reasons, sin aleatoriedad
 - [ ] T006 [MVP] Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
   blur, motion, sin audio, cache corrupto y fallback; selección automática evita el
