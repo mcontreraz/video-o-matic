@@ -12,6 +12,9 @@
   lock and beat-to-beat drift correction (2026-08-21)
 - **Overlay decision**: ADR-0006 — WYSIWYG floating PNG overlays with normalized
   rects, preview == render (2026-08-21)
+- **MVP scope**: ADR-0007 — one BGM, one usable range per source, beat-aligned visual
+  cuts, minimal PySide6 ingest/preview/render and dual-format output; advanced DJ DSP
+  deferred (2026-08-21)
 
 ### Documents
 
@@ -27,6 +30,8 @@
 - [ADR-0006 — WYSIWYG floating PNG overlays](ADR-0006-wysiwyg-floating-overlays.md)
   (ImageOverlay list, normalized rects, opacity/timing/z-order, structural
   preview == render)
+- [ADR-0007 — MVP scope freeze](ADR-0007-mvp-scope-freeze.md)
+  (one-click vertical slice and explicit post-MVP backlog)
 
 ---
 
@@ -43,8 +48,8 @@ the GUI draws the beat ruler from the same `BeatInfo`.
 
 ### User story
 
-> Tengo 5 videos de 30 segundos cada uno. Quiero tomar los primeros 5 segundos de
-> cada uno, unirlos con transiciones suaves, ponerles mi logo, un título al inicio
+> Tengo 5 videos de 30 segundos cada uno. Quiero que el sistema elija automáticamente
+> un buen fragmento de cada uno, los una con transiciones suaves, ponga mi logo y título
 > y una voz en off al final diciendo "suscríbete". Quiero exportarlo como video de
 > YouTube (horizontal) y como Short de TikTok (vertical). Todo automático, sin abrir
 > un editor de video.

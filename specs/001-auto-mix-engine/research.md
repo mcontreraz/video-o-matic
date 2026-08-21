@@ -1,13 +1,21 @@
 # Research — Motor de render
 
-## Adopción de ADR-0003 (tramos 1/2)
+## Corte de alcance para el MVP (ADR-0007)
+
+El release inicial usa una sola BGM como ancla, sus beats únicamente para cortes
+visuales y audio fuente silenciado cuando existe BGM. Sin BGM conserva audio fuente
+sin transformarlo. Las decisiones de key, tempo/phase lock, retiming A/V y backends
+DSP documentadas abajo siguen siendo investigación y contratos **post-MVP**; no son
+dependencias del acceptance run T037.
+
+## Adopción futura de ADR-0003 (post-MVP, tramos 1/2)
 
 **Decisión**: el audio se rige por
 [ADR-0003](../../doc/ADR-0003-high-fidelity-audio-automix.md) y
 [ADR-0005](../../doc/ADR-0005-bpm-phase-lock-and-tempo-ratio.md).
 Ejecución en dos tramos:
 
-- **Tramo 1 (core, este spec)**: protocolo de análisis + backend librosa (con
+- **Tramo 1 (roadmap distributable)**: protocolo de análisis + backend librosa (con
   key-profile correlation y confianza) + probe EBU R128 (ffmpeg `ebur128`/`loudnorm`)
   + `mix_planner.py` puro/determinista (scoring frase/downbeat/key/loudness, caps
   6% tempo / 2 semitonos) + mix float32 (equal-power, ganancia desde LUFS, ceiling

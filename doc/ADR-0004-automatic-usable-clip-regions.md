@@ -8,6 +8,8 @@
   video; no editor expertise required
 - **Applied by**: `specs/001-auto-mix-engine/` Phase A, FR-E23..E26 and
   SC-E20..E24
+- **MVP applicability**: ADR-0007 requires one usable range per source and fixed
+  override; multiple alternatives and “another moment” are post-MVP
 
 ## Context
 

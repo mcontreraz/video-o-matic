@@ -1,5 +1,9 @@
 # Data Model — Motor de render
 
+**Aplicabilidad MVP (ADR-0007)**: los contratos avanzados permanecen para evolución
+compatible, pero el release inicial usa un rango por fuente, una BGM y no ejecuta
+tempo/pitch/retiming. Todo campo post-MVP debe ser opcional o tener default seguro.
+
 ## ClipConfig + selección automática (ADR-0004)
 
 - `selection_mode: str = "auto"` — `auto | fixed`.
@@ -47,7 +51,8 @@ class SelectedClipRange:
 ```
 
 `ClipAnalysis` contiene hechos/candidatos; `SelectedClipRange` es la decisión
-persistida. Todas las colecciones son tuples.
+persistida. Todas las colecciones son tuples. El MVP persiste una sola decisión por
+fuente; alternativas y “otro momento” son post-MVP.
 
 ## TransitionConfig (video)
 
@@ -72,6 +77,9 @@ los snaps de BPM en posiciones acumuladas predecibles (SC-E10).
   sincronizados, hallazgo #4 cerrado).
 - `harmonize_to_key: bool = False` — pitch-shift del audio de cada clip a la key de
   la música (librosa `pitch_shift`, tempo preservado).
+
+Ambos flags son **post-MVP**. Hasta implementar P004–P006, validate debe rechazarlos
+si son `true`; no puede ignorarlos ni reportar una transformación inexistente.
 
 Todos entran en `persistence` (to/from dict, defaults tolerantes → carga sin romper
 proyectos previos).
@@ -111,7 +119,11 @@ class AudioAnalysis:
 `AudioAnalysis`. Cache de análisis: fingerprint del contenido + schema version +
 backend version (FR-E19); un cache de otro backend/versión no se reutiliza.
 
-## TempoMatchPlan (ADR-0005 — BPM, ratio y phase lock)
+En el MVP son obligatorios `duration_sec`, BPM/confianza, `beats_sec`, waveform,
+loudness y audible bounds de la BGM. Key/downbeats/onsets/frases pueden quedar
+vacíos o con confianza cero.
+
+## TempoMatchPlan (ADR-0005 — post-MVP)
 
 ```python
 @dataclass(frozen=True)
@@ -143,7 +155,8 @@ class TempoMatchPlan:
     fallback_reason: str | None = None
 ```
 
-El target es siempre la pista saliente/master. El mapping canónico es
+Este contrato no es requerido ni ejecutado por el MVP. Cuando se implemente, el
+target será siempre la pista saliente/master. El mapping canónico es
 `output = output_anchor + (source - source_anchor) / playback_rate`. Si la variación
 normalizada de intervalos supera 1%, el plan usa segmentos beat-a-beat; nunca usa el
 BPM promedio como sustituto de un mapa variable.
@@ -159,12 +172,12 @@ class TransitionPlan:
     incoming_start_sec: float
     duration_sec: float
     duration_bars: int
-    tempo_match: TempoMatchPlan
     pitch_shift_semitones: float   # cap 2 semitonos; 0 si key incierta
     gain_out_db: float
     gain_in_db: float
     curve: str                # "equal-power" por defecto
     confidence: float
+    tempo_match: TempoMatchPlan | None = None  # post-MVP
     notes: tuple[str, ...] = ()
 ```
 
@@ -183,10 +196,9 @@ Producido por `Director.plan()` (ya implementado):
 - `total_duration_sec`.
 - `bpm`, `beat_count` (opcional, cuando hay `BeatInfo`).
 
-**Scoring de cortes (E7/FR-E16)**: los cortes caen **siempre en el beat grid**
-(SC-E10). Cuando hay `onsets_sec`, el snap prefiere el **beat con onset** dentro de
-±½ beat (tie-break entre beats candidatos) — nunca se mueve un corte fuera del grid
-(hallazgo #5 cerrado).
+**Scoring MVP de cortes (E7/FR-E16)**: con BGM y confianza suficiente, los cortes
+visuales caen en su beat grid (SC-E10); sin confianza usan tiempos deterministas.
+El tie-break por onsets/frases es post-MVP.
 
 ## FrameWriter (protocolo)
 
@@ -244,16 +256,17 @@ Pipeline en float32 a 48 kHz (una sola transformación por segmento, una sola
 decodificación por fuente, PCM lossless solo como intermedio inevitable, AAC
 exactamente una vez en el mux final):
 
-1. `mix_planner.py` produce el `TransitionPlan` (puro, determinista, persistido).
-2. `audio.py` ejecuta el plan: decodifica cada fuente una vez, aplica a lo sumo una
-   transformación combinada tempo/pitch por segmento (tramo 1: `atempo` + opcional
-   `librosa.pitch_shift`; tramo 2: Pedalboard/Rubber Band).
-3. Crossfade **equal-power** por defecto; EQ complementaria de graves durante solape
-   de música para evitar suma de bajos.
+1. `mix_planner.py` produce el `TransitionPlan` visual (puro y persistido).
+2. Con BGM, `audio.py` silencia audio fuente y mezcla BGM + VO/ducking. Sin BGM,
+   concatena audio fuente sin transformación.
+3. Crossfade **equal-power** donde haya solape; EQ DJ queda post-MVP.
 4. Ganancia desde **loudness integrated** (EBU R128), ceiling final **-1 dBTP**,
    objetivo **-14 LUFS** integrados (configurable por perfil).
 5. `master.wav` (PCM lossless) en el TempWorkspace → `encoder.encode_frames(
    ..., audio_wav=...)` → AAC una vez.
+
+Tempo/pitch, mezcla entre canciones, `TempoMatchPlan` y retiming A/V se añaden detrás
+de estos contratos en P004–P006, sin alterar el camino MVP.
 
 ## Overlay por frame (ADR-0006 — WYSIWYG)
 

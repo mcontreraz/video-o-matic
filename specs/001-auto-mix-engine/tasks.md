@@ -1,131 +1,147 @@
 # Tasks: Motor de render automático
 
 **Input**: `spec.md`, `data-model.md`, `research.md`, `plan.md`, ADR-0003,
-ADR-0004, ADR-0005, ADR-0006
+ADR-0004, ADR-0005, ADR-0006, ADR-0007
 
 **Regla de ejecución**: una tarea por turno (SDD incremental). Cada tarea deja la
 suite verde. Las tareas marcadas `[P]` son prerequisito de las siguientes de su fase.
+Solo las tareas `[MVP]` bloquean el primer release; `[POST-MVP]` es roadmap y no se
+intercala antes de T041. T037 cierra el engine gate; T041 cierra el product gate.
 Las tareas se renumeraron antes de iniciar implementación para insertar ADR-0004
-(Phase A) y ADR-0006 (Phase D). **El audio se rige por ADR-0003/ADR-0005**: tramo 1
-core T018–T027; tramo 2 opcional T028 (Pedalboard/Rubber Band, license-gated).
+(Phase A) y ADR-0006 (Phase D). ADR-0003/ADR-0005 preservan el diseño escalable;
+ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase A — Ingesta + selección automática (ADR-0004, FR-E23..E26)
 
-- [ ] T001 [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
+- [ ] T001 [MVP] [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
   `ClipConfig.selection_mode` (`auto|fixed`) + schema migration: proyectos v1 sin el
   campo cargan `fixed`; proyectos nuevos usan `auto`; persistence + tests
-- [ ] T002 [P] `clip_analysis.py`: métricas puras de luminancia/negro, highlights,
-  motion/frame-diff, blur/Laplacian, escena y actividad de audio; imports numpy/cv2
+- [ ] T002 [MVP] [P] `clip_analysis.py`: métricas puras de luminancia/negro,
+  motion/frame-diff, freeze y blur/Laplacian; imports numpy/cv2
   lazy + tests con arrays sintéticos
-- [ ] T003 Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
+- [ ] T003 [MVP] Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
   memoria acotada, warnings de decode y cache atómico por fingerprint/schema/backend
-- [ ] T004 Generación/ranking determinista de candidatos que caben completos:
+- [ ] T004 [MVP] Generación/ranking determinista de candidatos que caben completos:
   scoring versionado, tie-break score→confidence→tiempo, fallback earliest-usable→0,
   sin acortar `duration_sec`
-- [ ] T005 API pura `select_clip_range(analysis, config)`: fixed siempre gana; auto
-  devuelve `SelectedClipRange` con score/reasons; “otro momento” elige el siguiente
-  candidato y persiste su índice, sin aleatoriedad
-- [ ] T006 Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
+- [ ] T005 [MVP] API pura `select_clip_range(analysis, config)`: fixed siempre gana;
+  auto devuelve un `SelectedClipRange` con score/reasons, sin aleatoriedad
+- [ ] T006 [MVP] Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
   blur, motion, sin audio, cache corrupto y fallback; selección automática evita el
   inicio muerto y manual fixed conserva exactamente el offset (SC-E20..E24)
 
 ## Phase B — Trim (spec E1, FR-E01/E02/E03)
 
-- [ ] T007 [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
+- [ ] T007 [MVP] [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
   **generador de frames BGR streaming** con hwaccel de `hardware.py` (API cerrada —
   sin `out_path`; hallazgo #3)
-- [ ] T008 [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
+- [ ] T008 [MVP] [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
   incluido) y validación de que el clip quepa (reusa `probe()`; ValueError si no)
-- [ ] T009 Tests `test_trimmer.py` con fuentes `lavfi`: duración ±1 frame, hwaccel
+- [ ] T009 [MVP] Tests `test_trimmer.py` con fuentes `lavfi`: duración ±1 frame, hwaccel
   usado y error si el clip no cabe (SC-E01)
 
 ## Phase C — Compose (spec E2, FR-E04/E05/E17)
 
-- [ ] T010 [P] Blends numpy: `crossfade`, `fade_to_black` + fades globales; timeline
+- [ ] T010 [MVP] [P] Blends numpy: `crossfade` + fades globales; timeline
   secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones)
-- [ ] T011 `wipe` + `wipe_direction`; persistence de `fade_in_sec`/`fade_out_sec`/
+- [ ] T011 [POST-MVP → P002] `fade_to_black`, `wipe` + `wipe_direction`; persistence de
   `wipe_direction`; slide diferido con `NotImplementedError`
-- [ ] T012 [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
+- [ ] T012 [MVP] [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
   Plan y se usa en `preview_frame`
-- [ ] T013 Tests `test_composer.py`: blends p=0/0.5/1, ventanas, fades globales,
-  dirección de wipe y límites (SC-E02/E03/E04/E14)
+- [ ] T013 [MVP] Tests `test_composer.py`: cut/crossfade p=0/0.5/1, ventanas,
+  fades globales y límites (SC-E02/E03/E04/E14)
 
 ## Phase D — Overlays WYSIWYG (spec E3, FR-E06/E27; ADR-0006)
 
-- [ ] T014 [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
-- [ ] T015 [P] Contrato `ImageOverlay` + `OverlayConfig.images` + persistence
+- [ ] T014 [MVP] [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
+- [ ] T015 [MVP] [P] Contrato `ImageOverlay` + `OverlayConfig.images` + persistence
   tolerante + migración legacy `logo_*` → `images[0]` (rect derivado del anchor +
   scale; reescritura al guardar) + tests (ADR-0006; SC-E26)
-- [ ] T016 `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
+- [ ] T016 [MVP] `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
   aspect del PNG (nunca distorsiona), `opacity`, ventana start/end, z-order
   (ADR-0006; SC-E25)
-- [ ] T017 Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
+- [ ] T017 [MVP] Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
   9:16, z-order, ventana de tiempo, migración legacy con salida idéntica y paridad
   preview==render del overlay (SC-E25/E26)
 
-## Phase E — Análisis + planning (spec E7, ADR-0003/0005; FR-E13/E19/E21/E22)
+## Phase E — BGM + planning visual (spec E7, ADR-0007; FR-E13/E16/E19)
 
-- [ ] T018 [P] Contratos frozen `KeyEstimate`, `AudioAnalysis`, `BeatAnchor`,
-  `TempoSegment`, `TempoMatchPlan`, `TransitionPlan` + persistence tolerante + tests
-- [ ] T019 [P] `analysis.py`: protocolo + librosa (beat map real, tempo local/variable,
-  confianza beat/downbeat, onsets, phrase, chroma, waveform, audible bounds);
-  `beats[::4]` confianza downbeat cero; `_estimate_key` key-profile, nunca
-  `librosa.estimate_key`
-- [ ] T020 Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
-- [ ] T021 Cache de análisis por fingerprint + schema/backend version (FR-E19)
-- [ ] T022 [P] `mix_planner.py`: integra `SelectedClipRange`; scoring frase→downbeat→
-  fase→key→loudness→costo; ratio target/source, anchors 48 kHz, mapa beat-a-beat,
-  caps 6%/2 semitonos y fallback; persiste `TransitionPlan` + `TempoMatchPlan`
-- [ ] T023 CLI `analyze --json` completo; `doctor` reporta backends + license mode
-- [ ] T024 Tests `test_analysis.py`/`test_planner.py`: clicks/tonos/escalas, ratios
-  124↔128, cada beat ≤10 ms, tempo variable sin deriva, heuristic downbeat=0, key,
-  determinismo/cache y SelectedClipRange persistido (SC-E15/E17..E24)
+- [ ] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
+  con campos avanzados opcionales/default-safe; persistence tolerante + tests
+- [ ] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
+  confianza, waveform y audible bounds; imports pesados lazy
+- [ ] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
+- [ ] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
+- [ ] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
+  visuales a beats de la BGM y usa fallback temporal determinista; persiste el plan
+- [ ] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
+- [ ] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
+  confianza baja, determinismo/cache, snap dentro de un frame y SelectedClipRange
+  persistido (SC-E10/E17/E20..E24)
 
-## Phase F — Mix + DSP (spec E4, ADR-0003/0005; FR-E14/E15/E18/E20)
+## Phase F — Mix MVP y DSP diferido (spec E4, ADR-0007; FR-E07/E18)
 
-- [ ] T025 [P] `audio.py` float32 48 kHz: decode una vez, equal-power, EQ de graves,
-  gain LUFS, ceiling -1 dBTP, `master.wav` PCM, AAC una vez en mux
-- [ ] T026 Tramo 1: adapter `atempo` + `librosa.pitch_shift`, caps, VO/BGM; fixture de
-  clicks MUST medir cada beat después de `atempo`. Si excede 10 ms, el backend se
-  declara incapaz para ese plan: solo se permite trim de latencia fija comprobada,
-  nunca corrección que oculte drift; strict falla y normal usa corte/fade
-- [ ] T027 [P] Linked A/V mapping: invertir `TempoMatchPlan` por segmentos, sample
-  clock 48 kHz vs frame clock, redondeo persistido para preview==render
-- [ ] T028 **Tramo 2 opcional GPL-gated**: Pedalboard/Rubber Band combinado + fallback
-  observable. Test contractual MUST medir duración y spacing de clicks con 1.032258
-  para demostrar que el adapter implementa el `playback_rate` canónico aun si la API
-  usa una convención inversa; variable tempo, strict/best-effort y failure modes
-- [ ] T029 Tests `test_audio.py`: true peak/LUFS, ducking, A/V sync, 0 encodes lossy,
-  phase lock real por backend y EQ complementaria de graves
+- [ ] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
+  mezcla BGM + VO/ducking; sin BGM concatena audio fuente sin transformarlo; gain
+  LUFS, ceiling -1 dBTP, `master.wav` PCM y AAC una vez en mux
+- [ ] T026 [POST-MVP → P004/P006] Adapter `atempo` + `librosa.pitch_shift`, caps y
+  fixtures de clicks que midan fase real; nunca ocultar drift
+- [ ] T027 [POST-MVP → P006] Linked A/V mapping: `TempoMatchPlan` por segmentos,
+  sample clock 48 kHz vs frame clock y redondeo persistido
+- [ ] T028 [POST-MVP → P005] Pedalboard/Rubber Band GPL-gated, convenio de ratio,
+  tempo variable, strict/best-effort y failure modes
+- [ ] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
+  incidental silenciado, audio fuente sin BGM inalterado y 0 encodes lossy
 
 ## Phase G — Encode (spec E5, FR-E08)
 
-- [ ] T030 [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
+- [ ] T030 [MVP] [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
   `master.wav` + `FrameWriter`
-- [ ] T031 Fallback hw→software (libx264) y preflight
-- [ ] T032 Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
+- [ ] T031 [MVP] Fallback hw→software (libx264) y preflight
+- [ ] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
-- [ ] T033 [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
+- [ ] T033 [MVP] [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
   cancelación, progreso y limpieza
-- [ ] T034 Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
+- [ ] T034 [MVP] Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
   backup/rollback en TempWorkspace
-- [ ] T035 Wiring CLI `render`/`batch` (reemplaza exit 2)
-- [ ] T036 Tests end-to-end: selección automática evita black/freeze; fixed override;
+- [ ] T035 [MVP] Wiring CLI `render` (reemplaza exit 2); batch queda post-MVP
+- [ ] T036 [MVP] Tests end-to-end: selección automática evita black/freeze; fixed override;
   overlays WYSIWYG idénticos en preview y master (SC-E25/E26); 2–3 clips + tonos,
-  sync/harmonize, ambos MP4, ffprobe, mismo SelectedClipRange/TransitionPlan/
-  TempoMatchPlan en preview y render, cancel/rollback. Caso obligatorio: BGM musical
-  es target y audio incidental de un clip NO se convierte en ancla
-- [ ] T037 Acceptance según quickstart + actualizar README/discovery
+  BGM con cortes visuales en beats, ambos MP4, ffprobe, mismo SelectedClipRange y
+  TransitionPlan en preview/render, cancel/rollback. Caso obligatorio: BGM musical
+  es el único target y el audio incidental de clips está silenciado
+- [ ] T037 [MVP] Engine acceptance según quickstart + actualizar README/discovery
+
+## Phase I — GUI mínima de producto (ADR-0002/0007, FR-E28)
+
+- [ ] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
+  videos, selector de BGM opcional y carga/guardado atómico del project
+- [ ] T039 [MVP] Preview que consume el mismo Director/plan + acción primaria
+  “Automix & Render”, sin BPM/key/codec/timeline
+- [ ] T040 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
+  acción abrir carpeta de salida; cola acotada según ADR-0001/0002
+- [ ] T041 [MVP] Tests de wiring + smoke launch `python -m videoomatic gui` y product
+  acceptance ingesta→preview→render dual (SC-E27)
 
 ## Dependencies & Execution Order
 
 A y B pueden comenzar tras sus `[P]`; C/D son independientes (D no depende de A/B/C).
 **E** consume los contratos/resultados de A y precede a F. G depende del contrato
-FrameWriter. H integra todo al final. T028 puede quedar fuera del MVP core, pero
-cualquier plan que requiera tempo variable o que no cumpla fase con `atempo` debe
-degradar explícitamente; nunca se declara sincronizado sin satisfacer SC-E19.
+FrameWriter. H integra el engine; I monta la GUI sobre sus APIs. T026–T028 y T011 no
+son dependencias del MVP.
+Un flag diferido debe rechazarse con error claro, nunca degradarse silenciosamente ni
+declararse aplicado.
+
+## Backlog post-MVP (no bloquea T037 ni T041)
+
+- [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
+- [ ] P002 Fade-to-black, wipe y slide
+- [ ] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
+- [ ] P004 Beatmatch constante + calificación de fase del adapter `atempo`
+- [ ] P005 Tempo variable con `TempoMatchPlan` y Pedalboard/Rubber Band license-gated
+- [ ] P006 Retiming A/V vinculado, pitch/harmonía y EQ complementaria DJ
 
 ## Parallel Opportunities
 

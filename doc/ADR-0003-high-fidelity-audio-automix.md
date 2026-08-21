@@ -6,6 +6,8 @@
   (PySide6 preview), ADR-0005 (canonical BPM ratio and phase lock)
 - **Refined by**: ADR-0005 defines `TempoMatchPlan`, target/source ratio,
   sample anchors and variable-tempo drift correction for sections 5–6
+- **MVP applicability**: ADR-0007 includes float mixing, equal-power fades,
+  loudness and single final encode; tempo/pitch/key DSP is post-MVP
 - **Reference**: Mixxx analyser and key-lock architecture; no Mixxx source code
   is copied
 - **Supersedes**: the `librosa.estimate_key`, audio-only BPM sync, peak-only

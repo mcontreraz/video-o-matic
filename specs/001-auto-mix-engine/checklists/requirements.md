@@ -1,14 +1,21 @@
 # Requirements Checklist — Motor de render
 
-Chequeo del spec antes de cerrar la feature (Phase H, T036). El audio se rige por
-ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
+Chequeo del release gate ADR-0007 (engine T037 + producto T041). Solo los ítems MVP
+bloquean el release; la sección post-MVP preserva ADR-0003/ADR-0005 como roadmap.
+
+## Gate MVP — contrato de producto
+
+- [ ] 2+ videos → automix → preview → MP4 16:9 y 9:16 con una sola BGM opcional
+- [ ] Con BGM, es la única ancla y el audio incidental de videos queda silenciado
+- [ ] Sin BGM, audio fuente en orden, A/V sync y sin tempo/pitch transformation
+- [ ] Ninguna tarea o backend post-MVP es necesario para completar T037/T041
 
 ## Ingesta y selección automática (ADR-0004)
 
 - [ ] FR-E23 selection_mode auto/fixed + migración v1→fixed
-- [ ] FR-E24 análisis sparse/import-safe sin ML/red ni memoria full-resolution
+- [ ] FR-E24 subset MVP visual: black/exposure, freeze/motion y blur; sparse/import-safe
 - [ ] FR-E25 candidatos completos, scoring determinista y fallback seguro
-- [ ] FR-E26 SelectedClipRange persistido y compartido por trim/preview/render
+- [ ] FR-E26 un SelectedClipRange persistido y compartido por trim/preview/render
 
 ## Trim (E1)
 
@@ -20,8 +27,7 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 
 - [ ] FR-E04 clip activo + blend por t, respetando Plan (snaps BPM); timeline
   secuencial, ventana centrada en el corte
-- [ ] FR-E05 cut / crossfade (superposición) / fade-to-black (fades) / wipe (barrido,
-  dirección); slide diferido
+- [ ] FR-E05 cut / crossfade; fade-to-black, wipe y slide quedan post-MVP
 - [ ] FR-E17 fades globales `fade_in_sec`/`fade_out_sec` del master
 
 ## Overlays (E3)
@@ -31,12 +37,10 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 
 ## Mix de audio (E4, ADR-0003)
 
-- [ ] FR-E07 VO ducking + BGM + clips mudos integrados al mix
+- [ ] FR-E07 BGM + VO/ducking con audio incidental silenciado; sin BGM, audio fuente
 - [ ] FR-E18 mix float32: ganancia desde LUFS, ceiling -1 dBTP, -14 LUFS objetivo,
   crossfade equal-power, AAC una vez
 - [ ] FR-E19 análisis/planning deterministas + cache (fingerprint/schema/backend)
-- [ ] FR-E20 cadena DSP explícita (Pedalboard → rubberband → atempo → none+warn);
-  strict/best-effort
 
 ## Encode + publicación (E5)
 
@@ -49,17 +53,17 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] FR-E11 preview_frame(t) == render (mismo Director, mismo TransitionPlan)
 - [ ] FR-E12 cancelable + progreso 0–100 + memoria acotada
 
-## Análisis y sync (E7, ADR-0003)
+## Análisis y cortes visuales (E7, ADR-0007)
 
-- [ ] FR-E13 AudioAnalysis completo (bpm+confianza, beat map, onsets, phrase,
-  waveform, KeyEstimate, LUFS/true peak, audible)
-- [ ] FR-E14 `sync_clip_audio_to_bpm` → segmento vinculado, cap 6%, A/V en sync
-- [ ] FR-E15 `harmonize_to_key` → cap 2 semitonos, desactivado si key incierta
-- [ ] FR-E16 cortes siempre en beat grid; onsets como tie-break (SC-E10/E13)
-- [ ] FR-E21 ratio único target/source + TempoMatchPlan sample-accurate + cap 6%
-- [ ] FR-E22 validación de todos los beats + mapa variable; sin downbeats fabricados
+- [ ] FR-E13 subset MVP: BPM/confianza, beats reales, waveform, LUFS/true peak y audible
+- [ ] FR-E16 cortes visuales sobre beats con confianza; fallback temporal determinista
 - [ ] FR-E27 rect normalizado persistido por overlay + render idéntico en preview/master;
   legacy `logo_*` migra a `images[0]` (ADR-0006)
+
+## GUI mínima (E9, ADR-0002/0007)
+
+- [ ] FR-E28 videos+BGM, preview, Automix & Render, progreso/cancel y abrir output
+- [ ] SC-E27 flujo completo sin controles BPM/key/codec y ventana responsiva
 
 ## Success criteria
 
@@ -73,16 +77,10 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] SC-E08 9:16 == crop (656,0,607,1080)
 - [ ] SC-E09 memoria acotada (20+ clips)
 - [ ] SC-E10 cortes BPM en beats (tol 1 frame)
-- [ ] SC-E11 tempo solicitado ±1%; pitch drift ≤10 cents; A/V sync ≤1 frame
-- [ ] SC-E12 pitch solicitado ±10 cents; duración drift ≤1 bloque
-- [ ] SC-E13 cada corte en beat (tie-break onsets, nunca fuera del grid)
 - [ ] SC-E14 fades globales: p=0 en t=0 y p=0 en total−fade_out
-- [ ] SC-E15 fase beat/downbeat ≤10 ms con confianza alta
 - [ ] SC-E16 LUFS final ±0.5 del objetivo; true peak ≤ -1 dBTP
 - [ ] SC-E17 análisis/planning deterministas y cache-versioned; preview==render
   consumen el mismo TransitionPlan
-- [ ] SC-E18 ratios 124→128 = 1.032258... y 128→124 = 0.96875
-- [ ] SC-E19 cada beat ≤10 ms; tempo variable usa múltiples segmentos sin deriva
 - [ ] SC-E20 black/freeze lead-in selecciona rango útil posterior
 - [ ] SC-E21 fixed conserva exactamente el offset
 - [ ] SC-E22 rango cabe, conserva duración y memoria acotada
@@ -90,3 +88,13 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] SC-E24 preview/render consumen el mismo SelectedClipRange
 - [ ] SC-E25 overlay en el mismo rect normalizado en preview y master (paridad píxel)
 - [ ] SC-E26 proyecto v1 con `logo_*` migra a `images[0]` con salida visual idéntica
+
+## Post-MVP — no bloquea T037 ni T041
+
+- [ ] FR-E14/FR-E21 beatmatch, ratio canónico y `TempoMatchPlan`
+- [ ] FR-E15 key/pitch/harmonía
+- [ ] FR-E20 cadena DSP observable y modos strict/best-effort
+- [ ] FR-E22 fase de todos los beats y tempo variable
+- [ ] SC-E11/SC-E12 exactitud tempo/pitch y retiming A/V
+- [ ] SC-E13 tie-break por onsets, SC-E15 fase ≤10 ms
+- [ ] SC-E18 ratios recíprocos y SC-E19 mapa variable sin deriva

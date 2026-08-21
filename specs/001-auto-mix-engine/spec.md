@@ -6,7 +6,8 @@
 **Input**: discovery doc (phases 2–7), ADR-0001 (patrones + hardware multi-plataforma),
 ADR-0002 (preview compartida), ADR-0003 (audio de alta fidelidad), ADR-0004
 (selección automática de regiones), ADR-0005 (BPM/ratio/phase lock), ADR-0006
-(overlays WYSIWYG), stubs existentes en `videoomatic/`
+(overlays WYSIWYG), ADR-0007 (alcance MVP congelado), stubs existentes en
+`videoomatic/`
 
 ## Alcance
 
@@ -16,24 +17,35 @@ render. Incluye: `trimmer` (extracción), `composer` (secuencia + transiciones +
 BPM), `overlays` (texto/logo), `audio` (mix VO + ducking + BGM + normalización),
 `encoder` (pipe FFmpeg + publicación atómica) y `renderer.Director` (orquestación).
 
-**Fuera de alcance**: GUI PySide6 (ADR-0002, fase GUI), smart reframing, TTS.
-El análisis de audio (BPM → `AudioAnalysis` completo: waveform, picos, key) SÍ está
-en alcance y expande el `bpm.py` actual a una capa de análisis única (`analysis.py`).
+**Fuera de alcance**: timeline/controles DJ y polish avanzado de GUI, smart
+reframing, TTS y batch. Una carcasa PySide6 mínima de ingesta, preview y render sí
+forma parte del gate de producto. El subset MVP del análisis de audio expande
+`bpm.py` a `analysis.py`; key/picos/frases quedan post-MVP.
 
-**El audio se rige por [ADR-0003](../../doc/ADR-0003-high-fidelity-audio-automix.md)
-y [ADR-0005](../../doc/ADR-0005-bpm-phase-lock-and-tempo-ratio.md)**:
-análisis / planificación / ejecución separados, `TransitionPlan` persistido, reloj
-de muestras vs frames, ratio canónico `target_bpm/source_bpm`, phase lock beat-a-beat,
-loudness EBU R128 (-14 LUFS, -1 dBTP) y gate de licencia.
-Este spec implementa el **tramo 1** (core): analysis + `mix_planner` + `atempo` /
-`librosa` + `loudnorm`. El **tramo 2** (Pedalboard/Rubber Band) es opcional y
-license-gated, detrás del mismo protocolo.
+**El release se rige por
+[ADR-0007](../../doc/ADR-0007-mvp-scope-freeze.md)**. El MVP es un compilador de
+music-video con **una BGM**: detecta sus beats para cortes visuales, silencia audio
+incidental de los videos y no estira media fuente. ADR-0003/ADR-0005 conservan la
+arquitectura escalable de audio DJ, pero tempo/phase lock, key, pitch y retiming A/V
+son backlog post-MVP y no bloquean el primer render usable.
 
 **La ingesta se rige por
 [ADR-0004](../../doc/ADR-0004-automatic-usable-clip-regions.md)**: cada video se
 analiza de forma sparse y el motor elige automáticamente un rango útil completo. La
 decisión se persiste como `SelectedClipRange`; un offset manual siempre prevalece.
 Esto no agrega controles obligatorios: ingesta → automix → preview → render.
+
+## Release gate MVP (ADR-0007)
+
+Bloquean el release: un rango útil por fuente, trim, cut/crossfade, overlays
+WYSIWYG, cortes visuales sobre beats de una BGM, mix BGM/VO o audio fuente secuencial
+sin transformar, loudness, Director compartido, export dual transaccional y una GUI
+mínima PySide6 sin parámetros musicales.
+
+No bloquean el release: beatmatch entre pistas, `TempoMatchPlan`, tempo variable,
+retiming A/V, key/libKeyFinder, pitch, frases/downbeats, EQ DJ, múltiples highlights,
+“otro momento”, wipe/slide y GUI avanzada. Los flags diferidos se rechazan como no
+soportados; nunca se simula que fueron aplicados.
 
 ## User Stories & Testing *(mandatory)*
 
@@ -191,7 +203,26 @@ frame para el mismo t, y que el render sea cancelable con progreso.
 3. **Given** progreso, **When** se renderiza, **Then** el callback reporta 0→100 sin
    saltos hacia atrás.
 
-### User Story E7 - Análisis de audio: waveform, picos, key y sync (Priority: P1)
+### User Story E7 - BGM única y cortes visuales en beats (Priority: P1, MVP)
+
+Como usuario, quiero agregar una canción y obtener automáticamente cortes visuales
+que respiren con sus beats, sin configurar BPM ni controles DJ.
+
+**Independent Test**: BGM sintética con clicks conocidos + tres videos con audio
+incidental; verificar cortes a un frame del beat y ausencia del audio incidental.
+
+**Acceptance Scenarios**:
+
+1. **Given** una BGM con confianza suficiente, **When** se planifica, **Then** cada
+   corte visual cae en un beat dentro de un frame.
+2. **Given** confianza baja o ausencia de BGM, **When** se planifica, **Then** usa
+   cortes temporales deterministas y no declara sincronización falsa.
+3. **Given** una BGM, **When** se mezcla, **Then** es el único ancla musical y el
+   audio incidental de los videos está silenciado.
+4. **Given** ausencia de BGM, **When** se mezcla, **Then** conserva el audio de cada
+   video en orden, sin transformar tempo ni pitch.
+
+### User Story E8 - Beatmatch, key y tempo variable (Post-MVP)
 
 Como usuario musical, quiero que el motor analice la música con **confianza y
 mediciones reales** (BPM variable, beats, picos, phrases, waveform, tonalidad,
@@ -227,6 +258,19 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
    el plan contiene segmentos beat-a-beat; si el backend no puede ejecutarlos, usa
    corte/fade limpio en vez de aproximar con BPM promedio.
 
+### User Story E9 - Flujo simple de escritorio (Priority: P1, MVP)
+
+Como usuario no técnico, quiero agregar videos y una canción, previsualizar y pulsar
+“Automix & Render”, sin configurar BPM, key, codec ni timeline.
+
+**Acceptance Scenarios**:
+
+1. **Given** 2+ videos, **When** agrego una BGM y ejecuto automix, **Then** veo el plan
+   en preview y puedo renderizar ambos formatos.
+2. **Given** un render activo, **When** observo progreso o cancelo, **Then** la UI no
+   se bloquea y refleja el resultado del worker.
+3. **Given** render exitoso, **When** termina, **Then** puedo abrir la carpeta de salida.
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -244,6 +288,7 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   fade-to-black (**fades**) y wipe (**barrido**, dirección configurable), con duración
   de transición < duración de toma (validado). **Slide queda diferido** (registrado en
   `TRANSITION_KINDS` para compatibilidad, sin implementar en esta iteración).
+  **Gate MVP**: solo cut y crossfade; fade-to-black/wipe quedan post-MVP.
 - **FR-E17**: El master MUST aplicar fades globales de entrada/salida
   (`fade_in_sec`/`fade_out_sec` del project) fundiendo desde/a negro en los bordes.
 - **FR-E18**: El mix maestro MUST operar en float32 (PCM lossless solo como
@@ -264,6 +309,7 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - **FR-E07**: El mix de audio MUST integrar audio de clips (ya transformado por sync/
   armonización si aplica), VO intro/outro con ducking (`duck_source_db`), BGM a
   volumen reducido, nivelado a -14 LUFS y limitado a -1 dBTP (ADR-0003; FR-E18).
+  En el MVP, con BGM el audio de clips se silencia; sin BGM se conserva sin transformar.
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente
   (tmp → fsync → rename).
@@ -282,6 +328,8 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   `librosa.estimate_key`**), loudness integrated (EBU R128), true peak, audible
   start/end. Backend por defecto: librosa; aubio solo fallback de BPM; lo no
   disponible se representa como baja confianza, nunca fabricado.
+  **Gate MVP**: BPM promedio, timestamps reales de beats, confianza, waveform y
+  loudness de una sola BGM; key/downbeats/onsets/frases/tempo variable son post-MVP.
 - **FR-E14**: Con `sync_clip_audio_to_bpm`, la corrección de tempo se planifica en
   `mix_planner.py` (puro/determinista) con **cap del 6% por defecto** y aplica al
   **segmento media vinculado** (audio Y video — reloj de muestras ADR-0003): A/V
@@ -308,16 +356,29 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   y conservar exactamente `start_offset_sec` (ADR-0004).
 - **FR-E24**: `clip_analysis.py` MUST analizar sparse y con memoria acotada: negro/
   exposición, freeze/motion, blur, escenas y actividad de audio; imports pesados lazy,
-  sin modelos, red ni decode full-resolution retenido (ADR-0004).
+  sin modelos, red ni decode full-resolution retenido (ADR-0004). **Gate MVP**:
+  negro/exposición, freeze/motion y blur; escenas/actividad de audio son post-MVP.
 - **FR-E25**: Los candidatos MUST caber completos, mantener `duration_sec`, usar
   scoring/tie-break versionados y deterministas, y aplicar fallback
   earliest-usable→0 sin aleatoriedad (ADR-0004).
 - **FR-E26**: `SelectedClipRange` MUST persistirse en el automix plan y ser compartido
   por trim, preview y render. “Otro momento” elige el siguiente candidato persistido,
-  nunca una selección aleatoria (ADR-0004).
+  nunca una selección aleatoria (ADR-0004). **Gate MVP**: persistencia de un solo
+  rango; candidatos alternativos y “otro momento” son post-MVP.
 - **FR-E27**: La posición de cada imagen overlay MUST persistirse como rect normalizado
   en el project y renderizarse **idéntica** en preview y master (WYSIWYG, ADR-0006);
   los campos legacy `logo_*` MUST migrar a `images[0]` preservando la salida visual.
+- **FR-E28**: La GUI PySide6 mínima MUST permitir agregar/reordenar/eliminar videos,
+  elegir una BGM opcional, preview, automix/render, progreso, cancelación y apertura
+  del output; MUST ejecutar render en worker y no exponer controles DJ.
+
+### Clasificación del release gate
+
+- **MVP completo**: FR-E01..E04, FR-E06..E12, FR-E17..E19, FR-E23, FR-E25,
+  FR-E27 y FR-E28.
+- **MVP parcial**: FR-E05 (cut/crossfade), FR-E13 (subset BGM descrito), FR-E16
+  (snap visual), FR-E24 (métricas visuales básicas) y FR-E26 (un rango persistido).
+- **Post-MVP**: FR-E14, FR-E15, FR-E20, FR-E21 y FR-E22.
 
 ### Key Entities
 
@@ -381,21 +442,26 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   a píxel dentro de redondeo) en `preview_frame` y en el frame del render (ADR-0006).
 - **SC-E26**: Un proyecto v1 con `logo_*` carga, migra a `images[0]` y produce la
   misma salida visual (mismos píxeles).
+- **SC-E27**: Desde la GUI, un usuario completa ingesta→preview→render dual sin
+  configurar BPM/key/codec; la ventana permanece responsiva durante render/cancel.
+
+### Gate de aceptación
+
+Bloquean el MVP SC-E01..E10, SC-E14, SC-E16, SC-E17 y SC-E20..E27, aplicados al
+subset MVP anterior. SC-E11..E13, SC-E15, SC-E18 y SC-E19 validan el roadmap
+post-MVP y no impiden publicar la primera versión.
 
 ## Assumptions
 
 - Fuentes locales accesibles; espacio suficiente en disco.
 - FFmpeg/ffprobe disponibles (doctor verifica; si no, el render falla con mensaje claro).
-- El audio de BPM se detecta sobre el archivo de música/BGM del project.
+- Se admite como máximo una BGM; es el único ancla musical y silencia audio
+  incidental de los clips. Sin BGM se conserva audio fuente sin estirarlo.
 - **librosa ≥ 0.10** para `chroma_cqt`; key vía key-profile correlation
   (Krumhansl-Schmuckler) — librosa **no expone `estimate_key`**; aubio solo fallback
   de BPM.
-- El audio se rige por ADR-0003; este spec implementa el **tramo 1** (core):
-  analysis + `mix_planner` + `atempo`/`librosa` + `loudnorm`; Pedalboard/Rubber Band
-  (tramo 2) es opcional, GPLv3-gated, detrás del mismo protocolo.
-- El tempo sync aplica al **segmento media vinculado** (audio y video mediante el
-  mismo mapa); la armonización solo cambia pitch y conserva duración. Son flags
-  opcionales (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
+- ADR-0003/ADR-0005 definen el roadmap post-MVP. El release inicial no ejecuta
+  `atempo`, pitch shift, Pedalboard/Rubber Band ni retiming A/V.
 - La selección automática cambia solo el rango fuente; nunca acorta la duración
   solicitada ni convierte video-o-matic en un editor manual.
 - Los overlays de imagen se posicionan en **espacio normalizado del frame de salida**
