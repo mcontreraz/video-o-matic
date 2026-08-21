@@ -31,6 +31,29 @@ persistence and transactional publication.
 - **Encoding**: FFmpeg pipe → `h264_videotoolbox` on macOS (quality priority
   `-prio_speed 0`, software fallback `-allow_sw 1`, ~12 Mbps at 1080p30),
   retrying through `libx264` CRF 18 when VideoToolbox is unavailable.
+
+### Apple Silicon acceleration (amended 2026-08-21)
+
+The target machine is a MacBook Pro M1 Pro (8–10-core CPU, unified memory,
+dedicated H.264/HEVC hardware codecs). The pipeline exploits it as follows:
+
+- **Hardware decode**: sources decode with `-hwaccel videotoolbox`
+  (`h264_videotoolbox` / `hevc_videotoolbox` decoders). Decoding N sources is
+  the usual pipeline bottleneck; the M1's video engine offloads it from the CPU.
+- **Hardware encode**: final render uses `h264_videotoolbox` (`-prio_speed 0`,
+  `-allow_sw 1`); an optional `hevc_videotoolbox` export profile gives smaller
+  files at the same quality.
+- **Avoid CPU round-trips**: `-hwaccel_output_format videotoolbox` keeps frames
+  in hardware surfaces through scale/format conversion where filters support
+  it; the M1's unified memory makes surface copies cheap anyway.
+- **Multi-core composition**: the performance cores run parallel segment
+  pre-processing (decode/trim per source via multiprocessing) and parallel
+  batch jobs (bounded by core count); per-frame blending stays vectorized
+  numpy (Accelerate-backed).
+- **Composition stays CPU**: the blend/overlay math is simple and
+  Accelerate-backed numpy is already fast on the M1. Metal GPU compute is
+  deferred until a real need (e.g. smart subject-tracking reframing)
+  justifies it — do not overpromise GPU composition.
 - **Upscaling**: `INTER_LANCZOS4` / `INTER_CUBIC` for camera views and crops.
 - **Worker model**: daemon worker + bounded two-frame queue (drops stale
   frames instead of blocking the UI) — chroma-tv Pattern D.
@@ -64,7 +87,8 @@ persistence and transactional publication.
 
 ### Trade-offs
 
-- CPU-bound composition; only final H.264 encoding is offloaded to VideoToolbox.
+- Frame composition stays CPU-bound (numpy/Accelerate); source **decode** and
+  final **encode** are offloaded to the M1's dedicated video engine.
 - The 9:16 export loses side content by design.
 - Non-standard codecs and variable framerates require an ffprobe pre-pass and
   normalization to 30 fps in the trimmer.
@@ -74,3 +98,5 @@ persistence and transactional publication.
 - A requirement forces moviepy/PyAV (e.g. exotic filters) or GPU composition.
 - Output resolution/aspect ratio must become user-configurable at render time.
 - Browser-only deployment becomes a requirement (see ADR-0002 "Revisit when").
+- Smart subject-tracking reframing becomes a product requirement → revisit the
+  Metal/GPU-composition deferral (M1 Neural Engine / Metal Performance Shaders).

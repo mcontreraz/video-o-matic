@@ -1,8 +1,11 @@
-"""FFmpeg encoding (Phase 6): raw frame pipe → VideoToolbox / libx264.
+"""FFmpeg encoding/decoding (Phase 6): raw frame pipe → VideoToolbox / libx264.
 
-chroma-tv Pattern C: preflight VideoToolbox, open an FFmpeg subprocess with a
-rawvideo stdin pipe, write BGR numpy frames, retry with libx264 on failure.
-Publish atomically: write to .tmp, fsync, rename.
+chroma-tv Pattern C, extended for Apple Silicon (ADR-0001):
+- Sources decode with `-hwaccel videotoolbox` (M1 hardware decode engine).
+- Final render encodes with `h264_videotoolbox` (`-prio_speed 0`,
+  `-allow_sw 1`), retrying with libx264 when the hardware encoder is
+  unavailable.
+- Publish atomically: write to .tmp, fsync, rename.
 """
 
 from __future__ import annotations
@@ -25,6 +28,18 @@ def preflight_videotoolbox() -> bool:
     return result.returncode == 0 and "h264_videotoolbox" in result.stdout
 
 
+def preflight_hw_decode() -> bool:
+    """True when FFmpeg exposes the videotoolbox hardware decoder (Apple Silicon)."""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-hwaccels"],
+            capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SEC,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0 and "videotoolbox" in result.stdout
+
+
 def encode_frames(
     frames,
     audio_wav: str | None,
@@ -37,6 +52,11 @@ def encode_frames(
     bitrate: str = "12M",
     audio_codec: str = "aac",
     audio_bitrate: str = "192k",
+    hwaccel: str | None = "videotoolbox",
 ) -> None:
-    """Phase 6: stream frames (BGR numpy) + optional audio into `out_path`."""
+    """Phase 6: stream frames (BGR numpy) + optional audio into `out_path`.
+
+    `hwaccel` is passed to the FFmpeg decode stage (`-hwaccel videotoolbox`
+    on Apple Silicon, ADR-0001); pass None to force software decoding.
+    """
     raise NotImplementedError("Phase 6 — encoder.encode_frames")

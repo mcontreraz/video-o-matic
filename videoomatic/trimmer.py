@@ -69,5 +69,9 @@ def probe(path: str | Path) -> MediaInfo | None:
 
 def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
                     out_path: str | Path) -> None:
-    """Phase 2: extract [start, start+duration] and normalize to target fps."""
+    """Phase 2: extract [start, start+duration] and normalize to target fps.
+
+    Decodes the source with `-hwaccel videotoolbox` on Apple Silicon
+    (ADR-0001): the M1's hardware video engine handles the decode.
+    """
     raise NotImplementedError("Phase 2 — trimmer.extract_segment (clip extraction)")

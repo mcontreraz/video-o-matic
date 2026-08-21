@@ -42,7 +42,7 @@ video editor (OpenCV + Tkinter + FFmpeg). Key architectural decisions we carry f
 | Pattern | chroma-tv | video-o-matic |
 |---|---|---|
 | Frame pipeline | Raw OpenCV → FFmpeg pipe | Same |
-| Hardware encode | VideoToolbox on macOS | Same |
+| Hardware decode+encode | VideoToolbox (M1 video engine) | Same — hwaccel decode + h264/hevc encode (ADR-0001) |
 | Director pattern | `MasterDirector` shared by preview + render | `Director` shared by preview + render |
 | Persistence | Versioned atomic JSON | Same |
 | UI/worker separation | Daemon workers, two-frame queue | Same (when GUI is added) |
@@ -231,6 +231,7 @@ INPUT: N videos + project config JSON
   │
   ├─ STEP 2: Trim
   │  • For each ClipConfig, extract [start_offset, start_offset+duration]
+  │  • Decode sources with -hwaccel videotoolbox (M1 hardware decode)
   │  • Write trimmed segments to temp directory as raw frames or temp MP4
   │  • Normalize to target fps (30) if source differs
   │
@@ -300,7 +301,7 @@ sec 0.0 ────────────────────────
 | Frame processing | OpenCV (`cv2`) | Direct numpy frame access, no abstraction overhead |
 | Image rendering | Pillow (`PIL`) | Text rendering, logo compositing |
 | Audio | `pydub` + `ffmpeg` | Audio mixing, ducking, normalization |
-| Encoding | FFmpeg (subprocess pipe) | Proven in chroma-tv; VideoToolbox HW on macOS |
+| Encoding/decoding | FFmpeg (subprocess pipe) | VideoToolbox HW decode+encode on Apple Silicon (ADR-0001) |
 | CLI | `argparse` | Stdlib, no extra deps |
 | GUI (Phase 2) | PySide6 (Qt), QSS theme, QGraphicsView timeline | In-process preview + real AV sync; ADR-0002 |
 | Testing | `pytest` | Standard |
@@ -341,7 +342,7 @@ faces/action centered).
 | # | Constraint | Source |
 |---|---|---|
 | C1 | OpenCV + FFmpeg only — no moviepy | chroma-tv ADR, raw frame-pipe pattern |
-| C2 | VideoToolbox HW encode on macOS, libx264 fallback | chroma-tv ADR |
+| C2 | VideoToolbox HW decode + encode on macOS (Apple Silicon), libx264 fallback | ADR-0001 |
 | C3 | Atomic file writes: temp → fsync → rename | chroma-tv ADR |
 | C4 | Director shared by preview and final render | chroma-tv ADR |
 | C5 | CLI-first for MVP; GUI is PySide6 (Qt) desktop | ADR-0002 |
@@ -358,6 +359,7 @@ faces/action centered).
 |---|---|---|
 | Variable framerate sources | Medium | ffprobe pre-pass; normalize to 30fps in trimmer |
 | Non-standard codecs | Medium | Decode via FFmpeg to raw frames before OpenCV processing |
+| CPU-bound decode of N sources | Medium | `-hwaccel videotoolbox` on Apple Silicon (ADR-0001) |
 | 9:16 crop loses content | Medium | Warn user; show crop preview (Phase 2); smart reframing (future) |
 | Memory pressure with many clips | Low | Stream frames through Director, never buffer full output |
 | FFmpeg pipe backpressure | Low | Threaded writer with bounded queue (chroma-tv pattern) |
