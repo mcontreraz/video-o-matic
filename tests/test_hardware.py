@@ -11,6 +11,7 @@ from videoomatic.hardware import (
     _HWACCELS,
     _pick_codec,
     _pick_hwaccel,
+    _supports_hevc,
     detect,
     resolve_codec,
 )
@@ -46,6 +47,15 @@ class TestCodecPickers(unittest.TestCase):
                          ("hevc_nvenc", True))
         self.assertEqual(_pick_codec("windows", {"libx265"}, prefer_hevc=True),
                          ("libx265", True))
+
+
+class TestHevcDetection(unittest.TestCase):
+    def test_videotoolbox_hevc_recognized(self):
+        # hevc_videotoolbox has no "265" in its name — must be matched by prefix
+        self.assertTrue(_supports_hevc({"hevc_videotoolbox", "h264_videotoolbox"}))
+        self.assertTrue(_supports_hevc({"libx265"}))
+        self.assertTrue(_supports_hevc({"hevc_nvenc"}))
+        self.assertFalse(_supports_hevc({"h264_nvenc", "libx264"}))
 
 
 class TestHwaccelPickers(unittest.TestCase):

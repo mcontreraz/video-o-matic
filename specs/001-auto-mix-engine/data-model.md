@@ -8,12 +8,19 @@
 - `wipe_direction`: `"left-right"` (default) | `"right-left"` | `"top-bottom"` |
   `"bottom-top"` — avance de la frontera del barrido.
 
+**Modelo de timeline (hallazgo #1 cerrado)**: secuencial — total = Σ duraciones de
+clips (sin reducción por solape). La ventana de blend de una transición en el corte
+C es `[C − td/2, C + td/2]`; fuera de ella solo existe el clip activo. Esto mantiene
+los snaps de BPM en posiciones acumuladas predecibles (SC-E10).
+
 ## Project — campos nuevos
 
 - `fade_in_sec: float = 0.0`, `fade_out_sec: float = 0.0` — fades globales desde/a
   negro en los bordes del master (FR-E17, SC-E14).
-- `sync_clip_audio_to_bpm: bool = False` — time-stretch del audio de cada clip al
-  BPM de la música (`atempo`, pitch preservado).
+- `sync_clip_audio_to_bpm: bool = False` — time-stretch del audio (ffmpeg `atempo`)
+  Y del video (`setpts`) de cada clip al BPM de la música con el mismo ratio: la
+  duración efectiva del clip = `duration_sec / ratio`, y el `Plan` la usa (A/V
+  sincronizados, hallazgo #4 cerrado).
 - `harmonize_to_key: bool = False` — pitch-shift del audio de cada clip a la key de
   la música (librosa `pitch_shift`, tempo preservado).
 
@@ -39,10 +46,10 @@ Producido por `Director.plan()` (ya implementado):
 - `total_duration_sec`.
 - `bpm`, `beat_count` (opcional, cuando hay `BeatInfo`).
 
-**Scoring de cortes (E7/FR-E16)**: el plan snap-ea a beats como hoy, pero cuando hay
-`onsets_sec` prefiere el **pico más cercano** dentro de una tolerancia (ej. ±0.15s o
-½ beat) si coincide con la ventana del corte — el corte cae en un beat o en un pico
-(SC-E13).
+**Scoring de cortes (E7/FR-E16)**: los cortes caen **siempre en el beat grid**
+(SC-E10). Cuando hay `onsets_sec`, el snap prefiere el **beat con onset** dentro de
+±½ beat (tie-break entre beats candidatos) — nunca se mueve un corte fuera del grid
+(hallazgo #5 cerrado).
 
 ## FrameWriter (protocolo)
 
@@ -85,17 +92,26 @@ render; la UI lo encola — ADR-0002).
 - `root`: dir temporal único por job (`tempfile.mkdtemp`).
 - `cleanup()`: elimina TODO al finalizar (éxito → solo quedan los publicados;
   fallo/cancel → no queda nada).
-- Publicación: escribir en el workspace → `publish()` mueve (os.replace) al destino.
+- `publish_all(outputs: dict[str, Path], dest_dir: Path) -> list[Path]`:
+  **commit con backup/rollback** (hallazgo #6 cerrado) —
+  1. para cada destino existente, moverlo a `<dest>.bak`;
+  2. `os.replace` de cada temporal al destino (con `fsync`);
+  3. si **cualquier** paso falla, restaurar los `.bak` y borrar los publicados;
+  4. eliminar `.bak` solo tras éxito total.
+  Dos `os.replace` consecutivos no son atómicos — el backup/rollback da el
+  comportamiento transaccional esperado (SC-E07).
 
 ## Audio maestro (mix)
 
-Pipeline de una pasada con filter graph FFmpeg (sample-accurate):
+Pipeline de **una pasada** con filter graph FFmpeg (sample-accurate) que escribe el
+WAV maestro **en el TempWorkspace** (hallazgo #7 cerrado — el encoder lo muxea desde
+ese archivo):
 
 1. `adelay` para posicionar VO intro/outro y BGM en el timeline.
 2. `volume` para ducking del audio fuente durante VO (`duck_source_db`).
 3. `amix` (inputs: fuente concat, VO, BGM) con normalize off.
 4. `loudnorm` / ganancia final → pico -1 dBFS.
-5. Salida WAV temporal (sin temp? — ver research.md) → mux en encode.
+5. Salida `master.wav` en el workspace → `encoder.encode_frames(..., audio_wav=...)`.
 
 ## Overlay por frame
 

@@ -2,6 +2,10 @@
 
 `probe()` is implemented (ffprobe JSON) because validation and the GUI both
 need media metadata. Segment extraction itself lands in Phase 2.
+
+**API cerrada (spec 001-auto-mix-engine)**: `extract_segment` es un generador
+de frames BGR streaming — sin archivo intermedio. La salida (encode/preview)
+es responsabilidad del `FrameWriter`, nunca del trimmer.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 FFPROBE_TIMEOUT_SEC = 30
 
@@ -68,10 +73,12 @@ def probe(path: str | Path) -> MediaInfo | None:
 
 
 def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
-                    out_path: str | Path) -> None:
-    """Phase 2: extract [start, start+duration] and normalize to target fps.
+                    *, fps: int = 30) -> Iterator["np.ndarray"]:
+    """Yield BGR frames for [start, start+duration], normalized to `fps`.
 
-    Decodes the source with `-hwaccel videotoolbox` on Apple Silicon
-    (ADR-0001): the M1's hardware video engine handles the decode.
+    Decodes with the hwaccel detected by `hardware.py` (videotoolbox /
+    d3d11va / vaapi) with automatic software fallback. Frames stream — memory
+    is bounded regardless of the source size. Validates that the requested
+    segment fits inside the source (raises ValueError otherwise).
     """
-    raise NotImplementedError("Phase 2 — trimmer.extract_segment (clip extraction)")
+    raise NotImplementedError("Phase 2 — trimmer.extract_segment (generator)")

@@ -109,7 +109,7 @@ class Project:
     """A full mix project: inputs, transition, overlays, VO, BGM, outputs."""
 
     name: str
-    sources: list[ClipConfig]
+    sources: tuple[ClipConfig, ...]   # immutable sequence of clips
     transition: TransitionConfig
     overlays: OverlayConfig
     voice_over: VoiceOverConfig
@@ -117,6 +117,11 @@ class Project:
     output_dir: str = "output"              # where to write results
     sync_to_bpm: bool = False               # snap generated cuts to the beat grid
     version: int = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        # Frozen dataclasses only block attribute assignment, not list mutation;
+        # coerce sources to a tuple so the project is truly immutable.
+        object.__setattr__(self, "sources", tuple(self.sources))
 
     def total_duration_sec(self) -> float:
         """Sum of clip durations (transitions overlap, not subtracted here)."""

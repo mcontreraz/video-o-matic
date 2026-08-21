@@ -64,6 +64,16 @@ class TestProject(unittest.TestCase):
         project = make_project()
         self.assertAlmostEqual(project.total_duration_sec(), 10.0)
 
+    def test_sources_are_immutable_tuple(self):
+        project = make_project()
+        self.assertIsInstance(project.sources, tuple)
+        with self.assertRaises(AttributeError):
+            project.sources.append(ClipConfig(source_path="c.mp4", duration_sec=1.0))  # type: ignore[attr-defined]
+
+    def test_sources_tuple_even_when_list_passed(self):
+        project = make_project(sources=[ClipConfig(source_path="a.mp4", duration_sec=2.0)])
+        self.assertIsInstance(project.sources, tuple)
+
 
 class TestOverlayConfig(unittest.TestCase):
     def test_bad_position_rejected(self):

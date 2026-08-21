@@ -100,7 +100,7 @@ def project_from_dict(data: JSON) -> Project:
 
     Future schema versions can add migration branches keyed on `data["version"]`.
     """
-    sources = [
+    sources = tuple(
         ClipConfig(
             source_path=s["source_path"],
             duration_sec=float(s["duration_sec"]),
@@ -108,7 +108,7 @@ def project_from_dict(data: JSON) -> Project:
             mute_source=bool(s.get("mute_source", False)),
         )
         for s in data.get("sources", [])
-    ]
+    )
     transition = TransitionConfig(
         kind=data.get("transition", {}).get("kind", "crossfade"),
         duration_sec=float(data.get("transition", {}).get("duration_sec", 0.5)),

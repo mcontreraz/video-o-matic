@@ -41,6 +41,7 @@ class TestProjectPersistence(unittest.TestCase):
             loaded = load_project(path)
             self.assertEqual(loaded.name, "mix")
             self.assertEqual(loaded.sources[0].duration_sec, 5.0)
+            self.assertIsInstance(loaded.sources, tuple)
             self.assertEqual(loaded.transition.kind, "cut")
             self.assertTrue(loaded.sync_to_bpm)
             self.assertEqual(loaded.version, 1)

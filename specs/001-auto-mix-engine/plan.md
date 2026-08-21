@@ -4,12 +4,16 @@
 
 ## Summary
 
-Construir el motor en 6 fases incrementales, cada una con tests, siguiendo los stubs
-ya existentes en `videoomatic/`. El Director (`renderer.py`) es la única pieza que
-orquesta: trim → compose → overlay → mix → encode → publicar, y **comparte la
-composición** entre `preview_frame(t)` y el render (ADR-0001 Pattern A, SC-E03).
-Todo el hardware pasa por `hardware.py` (ADR-0001 multi-plataforma); ningún codec
-macOS-only hardcodeado.
+Construir el motor en **7 fases incrementales (A–G)** — ver `tasks.md`, una tarea por
+turno, cada una con tests, siguiendo los stubs ya existentes en `videoomatic/`. El
+Director (`renderer.py`) es la única pieza que orquesta: trim → compose → overlay →
+mix → encode → publicar, y **comparte la composición** entre `preview_frame(t)` y el
+render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
+(ADR-0001 multi-plataforma); ningún codec macOS-only hardcodeado.
+
+**Mapeo con las fases del discovery (1–9)**: A→P2 (trimmer), B→P3 (composer),
+C→P4 (overlays), D→P5 (análisis de audio), E→P5 (mix), F→P6 (encoder+formats),
+G→P7–P9 (Director, CLI, integración).
 
 ## Technical Context
 
@@ -38,16 +42,18 @@ Post-design check: PASS. No se requieren excepciones constitucionales.
 
 ```text
 videoomatic/
-├── trimmer.py      # extract_segment → generador de frames (hwaccel)
+├── trimmer.py      # extract_segment → generador de frames BGR (hwaccel)
 ├── composer.py     # blends numpy + resolver clip activo por t
 ├── overlays.py     # texto PIL + logo PNG alfa por frame
-├── audio.py        # mix maestro vía filter graph FFmpeg
-├── encoder.py      # pipe FFmpeg + FrameWriter + publicación atómica
+├── analysis.py     # AudioAnalysis: bpm/beats/onsets/waveform/key (librosa)
+├── audio.py        # mix maestro vía filter graph FFmpeg → master.wav
+├── encoder.py      # pipe FFmpeg + FrameWriter + publicación
 ├── renderer.py     # Director.render + preview_frame + multi-format post-pass
 tests/
 ├── test_trimmer.py
 ├── test_composer.py
 ├── test_overlays.py
+├── test_analysis.py
 ├── test_audio.py
 ├── test_encoder.py
 └── test_integration.py   # end-to-end con fuentes sintéticas + ffprobe

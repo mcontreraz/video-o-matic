@@ -237,6 +237,11 @@ def resolve_codec(preferred: str, platform: str, encoders: set[str]) -> str:
     return codec
 
 
+def _supports_hevc(encoders: set[str]) -> bool:
+    """True when any encoder exposes HEVC (covers hevc_* and libx265)."""
+    return any(e.startswith("hevc_") or "265" in e for e in encoders)
+
+
 # --------------------------------------------------------------------------- #
 # Full detection (cached)
 # --------------------------------------------------------------------------- #
@@ -251,6 +256,13 @@ def detect() -> RenderCapabilities:
     ffmpeg_ok = bool(encoders or hwaccels)
     hwaccel = _pick_hwaccel(plat, hwaccels)
     codec, is_hevc = _pick_codec(plat, encoders)
+    if encoders and codec not in encoders:
+        # The software fallback itself is missing (unusual build): use any
+        # available H.264/HEVC encoder rather than reporting a ghost codec.
+        candidates = [e for e in encoders if "264" in e or "265" in e]
+        if candidates:
+            codec = sorted(candidates)[0]
+            is_hevc = _supports_hevc({codec})
     cores = _cpu_cores()
     return RenderCapabilities(
         platform=plat,
@@ -263,6 +275,6 @@ def detect() -> RenderCapabilities:
         hwaccel=hwaccel,
         encode_codec=codec,
         software_fallback="libx265" if is_hevc else "libx264",
-        supports_hevc=any("265" in e for e in encoders),
+        supports_hevc=_supports_hevc(encoders),
         parallel_workers=max(1, min(cores, 8)),
     )

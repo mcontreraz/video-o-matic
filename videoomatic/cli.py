@@ -88,6 +88,18 @@ def _cmd_validate(args) -> int:
             print(f"error: source file not found: {path}", file=sys.stderr)
         return EXIT_VALIDATION
 
+    # Optional assets: BGM, voice-over and logo are validated when set.
+    optional_assets = [
+        ("background music", project.background_music),
+        ("intro voice-over", project.voice_over.intro_path),
+        ("outro voice-over", project.voice_over.outro_path),
+        ("logo", project.overlays.logo_path),
+    ]
+    for label, path in optional_assets:
+        if path and not Path(path).is_file():
+            print(f"error: {label} file not found: {path}", file=sys.stderr)
+            return EXIT_VALIDATION
+
     print(f"project '{project.name}': {len(project.sources)} clip(s), "
           f"{project.total_duration_sec():.1f}s total, transition={project.transition.kind}")
 

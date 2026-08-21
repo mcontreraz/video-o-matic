@@ -1,5 +1,80 @@
 # Research — Motor de render
 
+## Modelo de timeline: secuencial con ventana centrada en el corte (hallazgo #1)
+
+**Decisión**: el timeline es **secuencial** — el clip i+1 inicia cuando termina el i
+(total = Σ duraciones, sin reducción por solape). La transición en el corte C se
+blendea en la ventana `[C − td/2, C + td/2]` (p=0→outgoing, p=1→incoming).
+
+**Rationale**: mantiene los snaps de BPM en posiciones acumuladas predecibles
+(SC-E10), cada clip conserva su duración configurada, y la duración total es
+determinista. La alternativa (solape real: clip i+1 inicia en `C − td`) reduce el
+total y desplaza todos los cortes posteriores, complicando el beat grid.
+
+**Alternativas**: solape con reducción de duración (rechazada); ventana `[C, C+td]`
+(asimétrica, rechazada por asimetría visual).
+
+## Detección de key: Krumhansl-Schmuckler sobre chroma (hallazgo #2)
+
+**Decisión**: librosa **no expone `estimate_key`** en su API documentada (verificado);
+la key se implementa en `analysis._estimate_key(chroma)` sobre
+`librosa.feature.chroma_cqt` con perfiles Krumhansl-Schmuckler (mayor/menor) —
+correlación de Pearson sobre los 12 bins y elección del máximo. Sin dependencia
+nueva; testable con escalas sintéticas.
+
+**Rationale**: patrón estándar de la comunidad (vgi-audio, coda) sobre features de
+librosa; evita una dependencia extra solo para key.
+
+**Alternativas**: `librosa.estimate_key` (no existe en la API — corregido), essentia
+`key` (dependencia pesada), heurísticas de energía por bin (menos precisas).
+
+## Sync A/V: estirar audio Y video con el mismo ratio (hallazgo #4)
+
+**Decisión**: `sync_clip_audio_to_bpm` estira el audio (`atempo`) **y** el video
+(`setpts=PTS/ratio`) del clip con el mismo ratio `target_bpm / source_bpm`; la
+duración efectiva del clip pasa a `duration_sec / ratio` y el `Plan` la usa.
+
+**Rationale**: atempo cambia la duración del audio; estirar solo audio desincronizaría
+A/V (hallazgo #4). Estirar ambos mantiene el sync y el clip "juega" a la velocidad del
+tempo objetivo (ratio 0.5–2.0 por instancia; encadenar para ratios mayores).
+
+**Alternativas**: solo audio (desync), loop/pad del audio al largo original (artificios
+de ritmo), recorte del video al nuevo largo (pierde contenido).
+
+## Cortes beats + picos: tie-break, nunca fuera del grid (hallazgo #5)
+
+**Decisión**: los cortes caen **siempre en el beat grid** (SC-E10). Los onsets son un
+**desempate** entre beats candidatos dentro de ±½ beat del snap — el beat con onset
+gana; si no hay onset cercano, se usa el beat más cercano.
+
+**Rationale**: elimina la ambigüedad de FR-E16 ("beat prefiriendo picos" vs "moverlo
+al onset"); la regla central (cortes en beats) nunca se rompe (SC-E13 = refinamiento
+de SC-E10, no contradicción).
+
+## Mix de audio: una pasada que escribe el WAV maestro en el workspace (hallazgo #7)
+
+**Decisión**: el filter graph (`adelay`/`volume`/`amix`/`loudnorm`) corre **una vez**
+y escribe `master.wav` en el `TempWorkspace`; el encoder lo muxea desde ese archivo.
+Nada de mezcla "en vivo" al pipe: los contratos de `audio.py`, `encoder.py` y
+`data-model.md` quedan consistentes (WAV intermedio como único contrato).
+
+**Rationale**: mux desde archivo es robusto y sample-accurate; elimina la
+contradicción documental (research decía "sin WAV temporal" mientras el código
+esperaba uno).
+
+## Publicación transaccional: commit con backup/rollback (hallazgo #6)
+
+**Decisión**: `TempWorkspace.publish_all()` hace commit multi-archivo con
+**backup/rollback**: `.bak` de destinos existentes → `os.replace` de todos → ante
+cualquier fallo, restaurar `.baks` y borrar publicados → `.bak` se eliminan solo al
+éxito total. (Dos `os.replace` consecutivos no son atómicos.)
+
+**Rationale**: SC-E07 (el usuario nunca ve un set parcial ni pierde salidas previas);
+espeja el patrón de chroma-tv (backup + restauración).
+
+**Alternativas**: publicación por directorio (carpeta por render, cambia el contrato
+de nombres), manifest de consistencia (más estado que mantener).
+
 ## Análisis de audio: librosa como capa única (vs aubio / essentia)
 
 **Decisión**: `analysis.py` usa **librosa ≥ 0.10.1** como capa única: `beat_track`
@@ -17,7 +92,8 @@ librosa+pydub (redundante).
 
 **Decisión**: el sync de audio de clips al BPM de la música (`sync_clip_audio_to_bpm`)
 usa **ffmpeg `atempo`** (time-stretch con pitch intacto, ratio 0.5–2.0 por instancia;
-se encadena para ratios mayores).
+se encadena para ratios mayores) **junto con `setpts` en el video** (mismo ratio —
+ver "Sync A/V" arriba).
 
 **Rationale**: ffmpeg ya está en la cadena (sin dependencia nueva), es sample-accurate
 y preserva la tonalidad — exactamente "aumentar tempo con key". El ratio se calcula
@@ -37,15 +113,6 @@ del clip (una vez por clip), no por frame.
 
 **Alternativas**: ffmpeg `asetrate + aresample` (cambio de pitch crudo, resamplea y
 cambia duración), librubberband (depende del build de ffmpeg).
-
-## Cortes beats + picos combinados
-
-**Decisión**: `Director.plan` snap-ea a beats (como hoy) y, con `onsets_sec`
-disponibles, re-ubica el corte al pico más cercano dentro de tolerancia (½ beat o
-±0.15 s) — el corte cae en un beat o en un pico (SC-E13).
-
-**Rationale**: los cortes en transients suenan naturales y "pegados" a la música;
-mantener el beat grid como ancla evita cortes arbitrarios.
 
 ## Transiciones de video: superposición, fades, barrido
 
@@ -125,9 +192,10 @@ flexibilidad futura de reframing inteligente).
 
 ## Publicación atómica multi-archivo
 
-**Decisión**: el render escribe ambos formatos en el workspace temporal y publica
-(tmp → fsync → rename) **solo si ambos tuvieron éxito**; si uno falla, ninguno se
-publica y el workspace se limpia.
+**Decisión**: el render escribe ambos formatos en el workspace temporal y publica con
+**commit + backup/rollback** (`publish_all`, ver decisión "Publicación transaccional"):
+solo si ambos formatos tuvieron éxito; si uno falla, ninguno se publica y los previos
+se restauran desde `.bak`.
 
 **Rationale**: SC-E07; el usuario nunca ve un set parcial de formatos.
 

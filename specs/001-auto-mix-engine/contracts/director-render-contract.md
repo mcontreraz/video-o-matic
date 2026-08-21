@@ -18,28 +18,33 @@
 
 - Acepta frames hasta `close()`; después de `close()` no acepta más.
 - `cancel()` aborta el pipe FFmpeg lo antes posible (best-effort).
-- `publish()` mueve el temporal a destino con `os.replace` (atómico) y devuelve el
-  path; devuelve `None` si fue cancelado o falló.
+- `publish()` mueve **su** temporal al destino con `os.replace` y devuelve el path;
+  devuelve `None` si fue cancelado o falló. El commit transaccional multi-archivo lo
+  orquesta `TempWorkspace.publish_all()` (backup/rollback, hallazgo #6).
 - Nunca publica un archivo incompleto (SC-E07).
 
 ## Flujo
 
 ```
 renderer: workspace = TempWorkspace()
-          writer = encoder.FrameWriter(workspace, profile, audio_wav, caps)
+          master_wav = audio.mix_master_audio(project, workspace)   # → master.wav
+          writer = encoder.FrameWriter(workspace, profile, master_wav, caps)
           result = director.render(writer, cancel_event, progress)
           if result.status == "completed" and all formats ok:
-              writer.publish() → outputs
+              workspace.publish_all(outputs, dest_dir)   # backup/rollback
           workspace.cleanup()   # sin restos en fallo/cancel
 ```
 
-## Multi-formato
+## Multi-formato y publicación
 
 - El Director renderiza **una sola vez** el master 16:9.
 - La salida 9:16 es un post-pass FFmpeg: center-crop `(656, 0, 607, 1080)` +
   scale a `1080×1920` (geometry.center_crop_box).
-- Publicación: todos los formatos se escriben en el workspace y se publican
-  **solo si todos tuvieron éxito** (transaccionalidad multi-archivo).
+- **`publish_all` (hallazgo #6)**: commit con backup/rollback — `.bak` de destinos
+  existentes → `os.replace` de todos → ante cualquier fallo, restaurar `.baks` y
+  borrar publicados → `.bak` se eliminan solo al éxito total. Dos `os.replace`
+  consecutivos no son atómicos; este commit da el comportamiento transaccional
+  esperado (SC-E07).
 
 ## Cancelación y limpieza
 

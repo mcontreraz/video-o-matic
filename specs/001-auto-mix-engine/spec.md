@@ -54,8 +54,10 @@ verificar duración total y blends en las ventanas de transición.
 
 1. **Given** transición cut, **When** se compone el frame en el corte, **Then** solo
    existe el clip entrante.
-2. **Given** crossfade 0.5s, **When** se compone t dentro de la ventana, **Then** el
-   frame es la mezcla alfa (p=0→outgoing, p=1→incoming).
+2. **Given** crossfade 0.5s en un corte en C, **When** t ∈ [C−0.25, C+0.25], **Then**
+   el frame es la mezcla alfa (p=0→outgoing, p=1→incoming); fuera de la ventana solo
+   existe el clip activo. El timeline es **secuencial**: total = Σ duraciones, sin
+   reducción por solape (hallazgo #1 cerrado).
 3. **Given** `sync_to_bpm`, **When** se planifica, **Then** los cortes caen en beats
    (Director.plan ya snap-ea; el composer debe respetar el plan).
 4. **Given** transición más larga que una toma, **When** se valida, **Then** se
@@ -175,7 +177,9 @@ pitch-shift preserva tempo).
   (videotoolbox/d3d11va/vaapi) con fallback software automático.
 - **FR-E03**: El trimmer MUST validar que el clip quepa en la fuente antes de renderizar.
 - **FR-E04**: El composer MUST resolver el clip activo y el blend de transición para
-  cualquier t, respetando el `Plan` del Director (incl. snaps de BPM).
+  cualquier t, respetando el `Plan` del Director (incl. snaps de BPM). El timeline es
+  **secuencial** (total = Σ duraciones) y la ventana de blend se **centra en el corte**
+  `[C − td/2, C + td/2]`.
 - **FR-E05**: El composer MUST soportar cut, crossfade (**superposición**),
   fade-to-black (**fades**) y wipe (**barrido**, dirección configurable), con duración
   de transición < duración de toma (validado). **Slide queda diferido** (registrado en
@@ -201,13 +205,16 @@ pitch-shift preserva tempo).
 - **FR-E13**: El análisis MUST producir `AudioAnalysis` (bpm, beats, downbeats,
   onsets/picos, waveform downsampled para UI, key) vía librosa; aubio solo como
   fallback de BPM.
-- **FR-E14**: Con `sync_clip_audio_to_bpm`, el audio de cada clip MUST
-  time-stretchearse al BPM de la música del project **preservando el pitch**
-  (ffmpeg `atempo`).
+- **FR-E14**: Con `sync_clip_audio_to_bpm`, el audio Y el video de cada clip MUST
+  time-stretchearse al BPM de la música con el **mismo ratio** (ffmpeg `atempo` +
+  `setpts`): el pitch se preserva, A/V permanecen sincronizados, y la duración
+  efectiva del clip cambia por el ratio — el `Plan` usa esa duración (hallazgo #4
+  cerrado).
 - **FR-E15**: Con `harmonize_to_key`, el audio de cada clip MUST pitch-shiftearse a
   la key detectada de la música **preservando el tempo** (librosa `pitch_shift`).
-- **FR-E16**: Los cortes generados MUST combinar beat grid + picos: cortes en beats
-  que prefieren picos/onsets dentro de una tolerancia.
+- **FR-E16**: Los cortes MUST caer **siempre en el beat grid** (SC-E10). Los
+  picos/onsets solo **desempatan** entre beats candidatos dentro de la tolerancia de
+  snap (ej. ±½ beat) — nunca mueven un corte fuera del grid (hallazgo #5 cerrado).
 
 ### Key Entities
 
@@ -233,9 +240,11 @@ pitch-shift preserva tempo).
 - **SC-E09**: El pico de memoria se mantiene acotado (streaming) para 20+ clips.
 - **SC-E10**: Con `sync_to_bpm`, cada corte cae en un beat (tolerancia 1 frame).
 - **SC-E11**: `time_stretch` al BPM objetivo: tempo ±1% del objetivo, pitch sin cambio
-  medible (frecuencia fundamental).
+  medible; duración efectiva del clip = original/ratio; A/V sincronizados (el video
+  usa el mismo ratio con `setpts`).
 - **SC-E12**: `pitch_shift` a la key objetivo: key ±1 semitono, tempo sin cambio.
-- **SC-E13**: Cada corte cae en un beat o en un pico (tolerancia 1 frame).
+- **SC-E13**: Cada corte cae en un beat (SC-E10); con picos disponibles, el snap
+  prefiere el beat con onset dentro de ±½ beat (tie-break, nunca fuera del grid).
 - **SC-E14**: Con fades globales configurados, el master funde desde negro en t=0
   (p=0) y a negro en `total - fade_out_sec` (p=0), con `fade_in_sec`/`fade_out_sec`.
 
@@ -244,7 +253,9 @@ pitch-shift preserva tempo).
 - Fuentes locales accesibles; espacio suficiente en disco.
 - FFmpeg/ffprobe disponibles (doctor verifica; si no, el render falla con mensaje claro).
 - El audio de BPM se detecta sobre el archivo de música/BGM del project.
-- **librosa ≥ 0.10.1** (requiere `librosa.estimate_key`); aubio solo fallback de BPM.
+- **librosa ≥ 0.10** para `chroma_cqt`; la detección de key se implementa sobre chroma
+  (perfiles Krumhansl-Schmuckler) — librosa **no expone `estimate_key`** (hallazgo #2
+  cerrado); aubio solo fallback de BPM.
 - El sync/armonización aplican al **audio de los clips** (no al video); son flags
   opcionales del project (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
 - La preview GUI (ADR-0002) consumirá `preview_frame` — el contrato Director no cambia.
