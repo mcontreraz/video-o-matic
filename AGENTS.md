@@ -31,6 +31,12 @@ Start with [`doc/discovery.md`](doc/discovery.md), in particular:
   fallback; `parallel_workers` derives from the core count.
 - Update `doc/discovery.md` when an architectural behavior changes.
 
+<!-- SPECKIT START -->
+The active feature plan is `specs/001-auto-mix-engine/plan.md` and its executable
+task list is `specs/001-auto-mix-engine/tasks.md`. Execute one task per turn
+(SDD incremental); each task leaves the suite green.
+<!-- SPECKIT END -->
+
 ## Validation
 
 Run before handing off changes:

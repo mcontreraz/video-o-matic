@@ -1,0 +1,24 @@
+# Quickstart and Acceptance Run — Motor de render
+
+Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde previa.
+
+1. Generar fuentes sintéticas:
+   ```bash
+   ffmpeg -y -f lavfi -i testsrc2=duration=10:size=640x360:rate=30 -pix_fmt yuv420p -c:v libx264 /tmp/s1.mp4
+   ffmpeg -y -f lavfi -i testsrc2=duration=8:size=1280x720:rate=30 -pix_fmt yuv420p -c:v libx264 /tmp/s2.mp4
+   ffmpeg -y -f lavfi -i testsrc2=duration=6:size=640x360:rate=30 -pix_fmt yuv420p -c:v libx264 /tmp/s3.mp4
+   ffmpeg -y -f lavfi -i "sine=frequency=440:duration=12" /tmp/tone.wav
+   ```
+2. Proyecto de prueba con 3 clips (5s/4s/3s), crossfade 0.5s, texto "MIX", BGM tone,
+   `sync_to_bpm: false` (sin audio real de música).
+3. `python -m videoomatic doctor` → confirmar codec/hwaccel de la máquina.
+4. `python -m videoomatic validate project.json` → sin errores.
+5. `python -m videoomatic render project.json` → 2 MP4 en `output/`.
+6. Verificar:
+   ```bash
+   ffprobe -v error -show_entries stream=codec_name,width,height -of csv output/<name>_full.mp4
+   ffprobe -v error -show_entries stream=codec_name,width,height -of csv output/<name>_short.mp4
+   ls output/                       # sin archivos .tmp
+   ```
+7. `python -m unittest discover -s tests -v` → suite completa verde.
+8. Marcar el checklist `checklists/requirements.md` como completado.

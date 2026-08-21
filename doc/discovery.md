@@ -85,6 +85,8 @@ video-o-matic/
 │   ├── discovery.md                    # This document
 │   ├── ADR-0001-core-architecture.md   # Core architecture decision
 │   └── ADR-0002-gui-pyside6.md         # GUI decision (PySide6)
+├── specs/
+│   └── 001-auto-mix-engine/            # Engine SDD (spec, plan, tasks)
 ├── tests/
 ├── requirements.txt
 └── README.md

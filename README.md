@@ -11,6 +11,9 @@ Architecture: see [`doc/discovery.md`](doc/discovery.md) and the ADRs —
 shared by preview/render, atomic persistence, VideoToolbox encoding, BPM core)
 and [`ADR-0002`](doc/ADR-0002-gui-pyside6.md) (PySide6 desktop GUI).
 
+Engine work follows SDD (Spec-Driven Development): see
+[`specs/001-auto-mix-engine/`](specs/001-auto-mix-engine/) (spec, plan, tasks).
+
 ## Status
 
 Scaffold (Phase 1 implemented, pipeline pending):
