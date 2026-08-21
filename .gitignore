@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Media & outputs
+output/
+*.mp4
+*.wav
+
+# Local state (per chroma-tv pattern)
+config/app_settings.json
+
+# macOS
+.DS_Store

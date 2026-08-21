@@ -1,0 +1,213 @@
+"""argparse CLI entry point (Phase 8 scaffold).
+
+Subcommands:
+  validate <project.json>   check project semantics + source files (ffprobe)
+  analyze  <audio>          detect BPM / beat grid (librosa or aubio)
+  plan     <project.json>   show the generated cut timeline (Director.plan)
+  render   <project.json>   full render (pending Phase 7)
+  batch    <projects...>    batch render (pending Phase 7)
+  gui                       launch the PySide6 desktop app (Phase 2 / ADR-0002)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .bpm import detect_beat_info
+from .formats import profile_by_name
+from .models import Project, ValidationError
+from .persistence import load_project
+from .renderer import Director
+from .trimmer import probe
+
+# Exit codes: 0 ok, 1 validation/analysis failure, 2 pending pipeline phases.
+EXIT_OK = 0
+EXIT_VALIDATION = 1
+EXIT_PENDING = 2
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="videoomatic",
+        description="video-o-matic: automatic BPM-synced music-video mix compiler",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="validate a project JSON")
+    p_val.add_argument("project_json")
+    p_val.add_argument("--no-probe", action="store_true", help="skip ffprobe of sources")
+
+    p_an = sub.add_parser("analyze", help="detect BPM and beat times of an audio file")
+    p_an.add_argument("audio")
+    p_an.add_argument("--json", action="store_true", help="print machine-readable output")
+
+    p_plan = sub.add_parser("plan", help="show the generated cut timeline")
+    p_plan.add_argument("project_json")
+    p_plan.add_argument("--audio", help="audio file to detect BPM from (for sync_to_bpm)")
+
+    p_render = sub.add_parser("render", help="render a project (pending Phase 7)")
+    p_render.add_argument("project_json")
+    p_render.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+    p_render.add_argument("--output-dir")
+
+    p_batch = sub.add_parser("batch", help="render several projects (pending Phase 7)")
+    p_batch.add_argument("projects", nargs="+")
+    p_batch.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+
+    sub.add_parser("gui", help="launch the PySide6 desktop GUI (Phase 2, ADR-0002)")
+    return parser
+
+
+def _load_or_exit(path: str) -> Project:
+    try:
+        return load_project(path)
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        print(f"error: cannot load project {path}: {exc}", file=sys.stderr)
+        raise SystemExit(EXIT_VALIDATION) from exc
+
+
+def _cmd_validate(args) -> int:
+    project = _load_or_exit(args.project_json)
+    try:
+        project.validate()
+    except ValidationError as exc:
+        print(f"invalid project: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    missing = [c.source_path for c in project.sources if not Path(c.source_path).is_file()]
+    if missing:
+        for path in missing:
+            print(f"error: source file not found: {path}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    print(f"project '{project.name}': {len(project.sources)} clip(s), "
+          f"{project.total_duration_sec():.1f}s total, transition={project.transition.kind}")
+
+    if args.no_probe:
+        return EXIT_OK
+
+    problems = 0
+    for clip in project.sources:
+        info = probe(clip.source_path)
+        if info is None:
+            print(f"  ! {clip.source_path}: could not probe (ffprobe unavailable?)")
+            problems += 1
+            continue
+        line = (f"  · {Path(clip.source_path).name}: {info.width}x{info.height} @ "
+                f"{info.fps} fps, {info.duration_sec:.1f}s, "
+                f"audio={'yes' if info.has_audio else 'no'}")
+        if info.variable_fps:
+            line += " [variable fps — will normalize]"
+        print(line)
+        if info.duration_sec < clip.start_offset_sec + clip.duration_sec:
+            print(f"    ! clip longer than source: asks {clip.duration_sec}s from "
+                  f"{clip.start_offset_sec}s but source is {info.duration_sec:.1f}s")
+            problems += 1
+    return EXIT_VALIDATION if problems else EXIT_OK
+
+
+def _cmd_analyze(args) -> int:
+    try:
+        info = detect_beat_info(args.audio)
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+    if args.json:
+        print(json.dumps({
+            "bpm": info.bpm,
+            "beats": list(info.beats_sec),
+            "downbeats": list(info.downbeats_sec),
+            "bars": info.bars,
+        }, indent=2))
+    else:
+        print(f"BPM: {info.bpm:.2f}")
+        print(f"beats: {len(info.beats_sec)} (first: {', '.join(f'{b:.2f}s' for b in info.beats_sec[:8])} ...)")
+        print(f"downbeats (bar starts): {len(info.downbeats_sec)}")
+    return EXIT_OK
+
+
+def _cmd_plan(args) -> int:
+    project = _load_or_exit(args.project_json)
+    try:
+        project.validate()
+    except ValidationError as exc:
+        print(f"invalid project: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    beat_info = None
+    if project.sync_to_bpm:
+        if not args.audio:
+            print("project has sync_to_bpm; pass --audio <file> to detect BPM", file=sys.stderr)
+            return EXIT_VALIDATION
+        try:
+            beat_info = detect_beat_info(args.audio)
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_VALIDATION
+
+    profile = profile_by_name("youtube")
+    plan = Director(project, profile).plan(beat_info)
+    print(f"plan '{plan.project_name}': {plan.total_duration_sec:.2f}s "
+          f"({plan.transition_kind} {plan.transition_duration_sec}s)"
+          + (f", BPM {plan.bpm}" if plan.bpm else ""))
+    for cut in plan.cuts:
+        snap = " [snapped]" if cut.snapped else ""
+        print(f"  clip {cut.index + 1}: {cut.start_sec:7.2f}s → "
+              f"{cut.start_sec + cut.duration_sec:7.2f}s{snap}")
+    for note in plan.notes:
+        print(f"  note: {note}")
+    return EXIT_OK
+
+
+def _cmd_render(args) -> int:
+    project = _load_or_exit(args.project_json)
+    try:
+        project.validate()
+    except ValidationError as exc:
+        print(f"invalid project: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+    plan = Director(project, profile_by_name("youtube")).plan()
+    print(f"plan ok: '{plan.project_name}' — {plan.total_duration_sec:.2f}s")
+    print("render pipeline is pending (Phase 7 — renderer.Director.render).",
+          file=sys.stderr)
+    return EXIT_PENDING
+
+
+def _cmd_batch(args) -> int:
+    for project_path in args.projects:
+        project = _load_or_exit(project_path)
+        try:
+            project.validate()
+        except ValidationError as exc:
+            print(f"invalid project {project_path}: {exc}", file=sys.stderr)
+            return EXIT_VALIDATION
+    print(f"batch ok: {len(args.projects)} project(s) validated")
+    print("batch render pipeline is pending (Phase 7).", file=sys.stderr)
+    return EXIT_PENDING
+
+
+def _cmd_gui(args) -> int:
+    from .gui import run
+    return run()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    handlers = {
+        "validate": _cmd_validate,
+        "analyze": _cmd_analyze,
+        "plan": _cmd_plan,
+        "render": _cmd_render,
+        "batch": _cmd_batch,
+        "gui": _cmd_gui,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

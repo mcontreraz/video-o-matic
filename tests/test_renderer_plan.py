@@ -1,0 +1,85 @@
+"""Tests for videoomatic.renderer — Director.plan (cut timeline + BPM snapping)."""
+
+import unittest
+
+from videoomatic.models import (
+    BeatInfo,
+    ClipConfig,
+    ExportProfile,
+    OverlayConfig,
+    Project,
+    TransitionConfig,
+    VoiceOverConfig,
+)
+from videoomatic.renderer import Director
+
+YOUTUBE = ExportProfile(name="youtube", width=1920, height=1080)
+
+
+def make_project(sync_to_bpm=False):
+    return Project(
+        name="plan-test",
+        sources=[ClipConfig(source_path="a.mp4", duration_sec=5.0),
+                 ClipConfig(source_path="b.mp4", duration_sec=3.0)],
+        transition=TransitionConfig(kind="crossfade", duration_sec=0.5),
+        overlays=OverlayConfig(),
+        voice_over=VoiceOverConfig(),
+        sync_to_bpm=sync_to_bpm,
+    )
+
+
+class TestPlan(unittest.TestCase):
+    def test_basic_cuts(self):
+        plan = Director(make_project(), YOUTUBE).plan()
+        self.assertEqual(plan.project_name, "plan-test")
+        self.assertEqual(len(plan.cuts), 2)
+        self.assertEqual(plan.cuts[0].start_sec, 0.0)
+        self.assertEqual(plan.cuts[1].start_sec, 5.0)
+        self.assertAlmostEqual(plan.total_duration_sec, 8.0)
+        self.assertEqual(plan.transition_kind, "crossfade")
+
+    def test_no_bpm_no_snap_when_not_requested(self):
+        beats = BeatInfo(bpm=120.0, beats_sec=(1.0, 1.5, 2.0), downbeats_sec=(1.0,))
+        plan = Director(make_project(sync_to_bpm=False), YOUTUBE).plan(beats)
+        self.assertEqual(plan.cuts[1].start_sec, 5.0)
+        self.assertFalse(plan.cuts[1].snapped)
+
+    def test_sync_to_bpm_snaps_and_notes(self):
+        # beats every 0.5s covering the whole timeline (0..7s)
+        beats = BeatInfo(bpm=120.0,
+                         beats_sec=tuple(round(i * 0.5, 1) for i in range(15)),
+                         downbeats_sec=(0.0,))
+        plan = Director(make_project(sync_to_bpm=True), YOUTUBE).plan(beats)
+        # second cut starts at 5.0 → nearest beat is 5.0 (already aligned)
+        self.assertEqual(plan.cuts[1].start_sec, 5.0)
+        self.assertFalse(plan.cuts[1].snapped)
+        self.assertEqual(plan.bpm, 120.0)
+
+    def test_snap_moves_cut(self):
+        beats = BeatInfo(bpm=120.0,
+                         beats_sec=tuple(round(i * 0.5, 1) for i in range(15)),
+                         downbeats_sec=(0.0,))
+        project = make_project(sync_to_bpm=True)
+        # force a clip whose cut lands off-grid: 4.6s duration
+        project = Project(
+            name="plan-test",
+            sources=[ClipConfig(source_path="a.mp4", duration_sec=4.6),
+                     ClipConfig(source_path="b.mp4", duration_sec=3.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(),
+            voice_over=VoiceOverConfig(),
+            sync_to_bpm=True,
+        )
+        plan = Director(project, YOUTUBE).plan(beats)
+        self.assertTrue(plan.cuts[1].snapped)
+        self.assertEqual(plan.cuts[1].start_sec, 4.5)  # nearest beat to 4.6
+        self.assertTrue(any("snapped" in n for n in plan.notes))
+
+    def test_plan_without_beats_when_sync_enabled(self):
+        plan = Director(make_project(sync_to_bpm=True), YOUTUBE).plan(None)
+        self.assertEqual(plan.cuts[1].start_sec, 5.0)
+        self.assertIsNone(plan.bpm)
+
+
+if __name__ == "__main__":
+    unittest.main()

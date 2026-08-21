@@ -1,0 +1,42 @@
+# video-o-matic Agent Guide
+
+Start with [`doc/discovery.md`](doc/discovery.md), in particular:
+
+- chroma-tv ADR-0001 patterns we carry forward (Director shared by preview and
+  render, atomic persistence, VideoToolbox encoding, worker + bounded queue)
+- ADR-0002: GUI is **PySide6** (Qt); Tkinter and web UI are recorded as rejected
+- Implementation phases (1–9) in section 10
+
+## Product facts
+
+- **No chroma key / green screens / corner-pinning.** video-o-matic is an
+  *automatic* music-video mix compiler: N clips + transitions + **automatic
+  BPM/beat detection** (librosa/aubio) + overlays + voice-over → 16:9 and 9:16
+  exports.
+- The beat grid is the core: cuts snap to detected beats when
+  `Project.sync_to_bpm` is set; the GUI draws the beat ruler from `BeatInfo`.
+
+## Working rules
+
+- Pipeline modules must stay import-safe without heavy deps: `numpy`, `cv2`,
+  `librosa`, `PySide6` are imported lazily inside functions, never at module
+  top level (except stubs that need them).
+- Data contracts are frozen dataclasses in `models.py`; validate semantically
+  at use time (file existence belongs to the CLI validate step).
+- Write JSON atomically (temp → fsync → rename); publish media transactionally.
+- Preview and final render must use the same `Director` (renderer.py).
+- No `moviepy`, no `PyAV` (see doc section 6).
+- Update `doc/discovery.md` when an architectural behavior changes.
+
+## Validation
+
+Run before handing off changes:
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q videoomatic tests
+```
+
+For multimedia changes, render a short source and inspect it with `ffprobe`.
+For GUI changes, verify the app launches with `python -m videoomatic gui`
+(PySide6 must be installed).
