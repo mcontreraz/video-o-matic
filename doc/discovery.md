@@ -5,6 +5,11 @@
 - **Status**: Plan accepted, pending implementation
 - **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21); web UI and Tkinter recorded as rejected
 
+### Documents
+
+- [ADR-0001 — Core architecture](doc/ADR-0001-core-architecture.md) (chroma-tv patterns without the chroma domain)
+- [ADR-0002 — PySide6 (Qt) desktop GUI](doc/ADR-0002-gui-pyside6.md) (Tkinter and web UI rejected)
+
 ---
 
 ## 1. What is video-o-matic?
@@ -31,7 +36,8 @@ the GUI draws the beat ruler from the same `BeatInfo`.
 ## 2. Reference: chroma-tv ADR-0001
 
 The architecture inherits proven patterns from chroma-tv, a desktop corner-pinning
-video editor (OpenCV + Tkinter + FFmpeg). Key architectural decisions we carry forward:
+video editor (OpenCV + Tkinter + FFmpeg). Key architectural decisions we carry forward
+(our adaptation is recorded in [ADR-0001](doc/ADR-0001-core-architecture.md)):
 
 | Pattern | chroma-tv | video-o-matic |
 |---|---|---|
@@ -75,7 +81,9 @@ video-o-matic/
 │   ├── app_settings.json     # Editor preferences
 │   └── export_profiles.json  # Format definitions
 ├── doc/
-│   └── discovery.md          # This document
+│   ├── discovery.md                    # This document
+│   ├── ADR-0001-core-architecture.md   # Core architecture decision
+│   └── ADR-0002-gui-pyside6.md         # GUI decision (PySide6)
 ├── tests/
 ├── requirements.txt
 └── README.md
@@ -473,76 +481,20 @@ def atomic_write(path: str, data: dict) -> None:
 
 ## 14. ADR-0002: PySide6 (Qt) desktop GUI
 
-- **Status**: Accepted
-- **Date**: 2026-08-21 (amended from the web-UI draft)
-- **Supersedes**: the Tkinter GUI assumptions in sections 2, 3, 6 and constraint C5,
-  and the earlier web-UI (React + FastAPI + pywebview) draft of this ADR
+- **Status**: Accepted — full decision recorded in
+  [`doc/ADR-0002-gui-pyside6.md`](doc/ADR-0002-gui-pyside6.md)
+- **Supersedes**: the Tkinter GUI assumptions in sections 2, 3, 6 and constraint
+  C5, and the earlier web-UI (React + FastAPI + pywebview) draft
 
-### Context
+**Summary**: PySide6 (Qt) desktop GUI — in-process preview (shared `Director` →
+`QImage` → `QPixmap`), real AV-synced playback via `QMediaPlayer`, `QGraphicsView`
+timeline with the beat grid, QSS theme from the prototype's Material 3 tokens.
 
-video-o-matic is an **automatic, BPM-synced music-video mixer**: the timeline is a
-review/configure surface for generated cuts, not a manual NLE. Key constraints:
+**Rejected**:
+- **Tkinter** — no audio playback engine, hand-rolled timeline interactions,
+  prototype style out of reach.
+- **Web UI (React + FastAPI + pywebview)** — bridge layer adds ~100–300 ms
+  latency, fragile audio sync, two codebases, heaviest packaging.
 
-- The pipeline is Python (OpenCV + FFmpeg + librosa/aubio) and must remain the
-  single owner of all heavy work; the CLI is the MVP entry point.
-- The build is agentic, so team familiarity with a toolkit is not a deciding factor.
-- A polished web prototype exists (Tailwind / Material 3, VEGAS-style timeline);
-  it serves as the design reference (layout, colors, track types), not as the
-  implementation to port.
-- chroma-tv (ADR-0001) is the architecture reference: Director shared by preview
-  and render, daemon worker + two-frame queue, atomic persistence, transactional
-  publication, VideoToolbox encoding.
-
-### Decision
-
-- **GUI toolkit**: PySide6 (Qt) — a single-language Python desktop app.
-- **Preview**: frames flow in-process from the shared `Director` →
-  `QImage` → `QPixmap` (Pattern A), consumed from a bounded `queue(2)` by a
-  `QTimer` on the UI thread (Pattern D adapted).
-- **Audio**: `QMediaPlayer` + `QAudioOutput` give real AV-synced preview with
-  seek — the core UX for hearing cuts land on beats.
-- **Timeline**: `QGraphicsView` scene with graphics items (clips, transitions,
-  envelopes, playhead); the beat grid is drawn from beat times produced by the
-  BPM detector (librosa/aubio), with snap-to-beat for generated cuts.
-- **Styling**: a `gui_theme.py` QSS theme mapping the prototype's Material 3
-  tokens (surface `#10131a`, primary/secondary/tertiary accents, 4px density).
-- **Worker model**: QThread + signals/slots replaces Tk's `root.after` polling.
-- The CLI (`cli.py`) remains the MVP entry point; GUI and CLI share the same
-  pipeline modules.
-
-### Considered and rejected
-
-1. **Tkinter** — rejected. Three gaps that matter for this product:
-   - No audio playback engine: synced video+audio preview must be hand-built
-     (thread + ffplay/simpleaudio), fragile for a music tool.
-   - Timeline interactions (clip drag/resize, envelopes, snap-to-beat, zoom,
-     synced track-header scroll) would be hand-rolled canvas event code with
-     more edge cases; `QGraphicsView` provides them natively.
-   - The prototype's Material 3 style is out of reach; `customtkinter` only
-     approximates the look and leaves the audio/timeline gaps intact.
-   - Wins (small footprint, stdlib) do not offset the above for this product.
-2. **Web UI (React + FastAPI + pywebview)** — the earlier draft of this ADR,
-   rejected. It requires a full bridge layer (HTTP/SSE/MJPEG/WebAudio) with
-   ~100–300 ms preview latency, fragile audio sync, two codebases, and the
-   most complex packaging of all candidates. The prototype survives as the
-   design reference; the implementation is native Qt instead.
-
-### Consequences
-
-- One language, one codebase; in-process preview with real AV sync via Qt
-  multimedia; no bridge layer.
-- Packaged app is larger than a Tkinter build (~100–200 MB with PyInstaller) —
-  accepted.
-- The web prototype is not ported literally; it guides layout, colors and track
-  types (V1 video / V2 overlays / A1 audio) and the timeline visual language.
-- chroma-tv patterns port directly (Director, worker + bounded queue, atomic
-  persistence, transactional publication); only the widget layer changes.
-- BPM detection feeds both the CLI (cut validation) and the GUI (beat grid,
-  snap-to-beat).
-
-### Revisit when
-
-- A browser-only deployment (no Python on the machine) becomes a requirement →
-  reconsider the rejected web path.
-- The product pivots to heavy manual multitrack editing → Qt scales without
-  rework.
+The web prototype survives as the design reference (layout, colors, track
+types), not as the implementation to port.

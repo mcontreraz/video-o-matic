@@ -1,0 +1,76 @@
+# ADR-0001: Core architecture — chroma-tv patterns without the chroma domain
+
+- **Status**: Accepted
+- **Date**: 2026-07-25 (with the discovery document)
+- **Last amended**: 2026-08-21 (BPM core as pipeline STEP 0)
+- **Reference**: chroma-tv ADR-0001 (`chroma-tv/docs/ADR-0001-architecture.md`)
+
+## Context
+
+video-o-matic is an **automatic, BPM-synced music-video mix compiler**: given N
+input videos and a music track, it detects the BPM, extracts a configurable
+duration from each clip, sequences them with transitions aligned to the beat
+grid, applies text/logo overlays, mixes voice-over, and exports in 16:9
+(YouTube) and 9:16 (TikTok/Shorts). The MVP is **CLI-first**; a GUI lands in
+Phase 2 (see ADR-0002).
+
+The architecture inherits proven patterns from chroma-tv, a desktop
+corner-pinning video editor (OpenCV + Tkinter + FFmpeg) whose ADR-0001 records
+a raw-frame-pipe pipeline, hardware encoding, a shared Director, atomic
+persistence and transactional publication.
+
+## Decision
+
+- **Language**: Python 3.11+, single `videoomatic/` package.
+- **Frame pipeline**: raw OpenCV → FFmpeg subprocess pipe. **No moviepy, no
+  PyAV** — the raw pipe gives full control with no abstraction overhead.
+- **Director pattern**: one `Director` shared by preview and final render, so
+  preview and output can never diverge.
+- **Persistence**: versioned atomic JSON — write `.tmp`, `fsync`, `os.replace`
+  (temp → rename). Media outputs publish transactionally the same way.
+- **Encoding**: FFmpeg pipe → `h264_videotoolbox` on macOS (quality priority
+  `-prio_speed 0`, software fallback `-allow_sw 1`, ~12 Mbps at 1080p30),
+  retrying through `libx264` CRF 18 when VideoToolbox is unavailable.
+- **Upscaling**: `INTER_LANCZOS4` / `INTER_CUBIC` for camera views and crops.
+- **Worker model**: daemon worker + bounded two-frame queue (drops stale
+  frames instead of blocking the UI) — chroma-tv Pattern D.
+- **CLI-first**: `python -m videoomatic validate|analyze|plan|render|batch`.
+- **Multi-format export**: render once at 16:9 as the canonical master; the
+  9:16 export center-crops to 607×1080 and scales to 1080×1920 (warn the user
+  that side content is lost).
+- **BPM core (amended 2026-08-21)**: automatic BPM/beat detection
+  (`bpm.py`, librosa preferred, aubio fallback) is pipeline STEP 0; when
+  `Project.sync_to_bpm` is set, generated cut times snap to the detected beat
+  grid. The same `BeatInfo` drives the GUI beat ruler.
+
+## What we do NOT carry from chroma-tv
+
+- Corner-pinning and chroma-key detection (chroma-tv's core domain; video-o-matic
+  has no green screens).
+- Tkinter GUI — superseded by ADR-0002 (PySide6).
+- Batch profile assignment (video-o-matic has a different batch model: one
+  project per mix, N sources per project).
+
+## Consequences
+
+### Positive
+
+- One language, one codebase; every heavy pattern is already proven in
+  chroma-tv and portable.
+- Preview and render share one composition implementation.
+- Interrupted writes or failed renders can never corrupt stored projects or
+  previously published media.
+- BPM-synced cuts are deterministic and testable (Director.plan + BeatInfo.snap).
+
+### Trade-offs
+
+- CPU-bound composition; only final H.264 encoding is offloaded to VideoToolbox.
+- The 9:16 export loses side content by design.
+- Non-standard codecs and variable framerates require an ffprobe pre-pass and
+  normalization to 30 fps in the trimmer.
+
+## Revisit when
+
+- A requirement forces moviepy/PyAV (e.g. exotic filters) or GPU composition.
+- Output resolution/aspect ratio must become user-configurable at render time.
+- Browser-only deployment becomes a requirement (see ADR-0002 "Revisit when").

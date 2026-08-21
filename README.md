@@ -6,9 +6,10 @@ sequences them with transitions aligned to the beat grid, applies text/logo
 overlays, mixes voice-over, and exports in two formats: **16:9 (YouTube)** and
 **9:16 (TikTok/Shorts)**.
 
-Architecture: see [`doc/discovery.md`](doc/discovery.md) — chroma-tv ADR-0001
-patterns (Director shared by preview/render, atomic persistence, VideoToolbox
-encoding) + ADR-0002 (PySide6 desktop GUI).
+Architecture: see [`doc/discovery.md`](doc/discovery.md) and the ADRs —
+[`ADR-0001`](doc/ADR-0001-core-architecture.md) (chroma-tv patterns: Director
+shared by preview/render, atomic persistence, VideoToolbox encoding, BPM core)
+and [`ADR-0002`](doc/ADR-0002-gui-pyside6.md) (PySide6 desktop GUI).
 
 ## Status
 
