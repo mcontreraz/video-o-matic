@@ -240,6 +240,7 @@ class ClipAnalysis:
     audio_energy_envelope: tuple[float, ...] = ()
     regions: tuple[ClipRegion, ...] = ()
     warnings: tuple[str, ...] = ()
+    sample_interval_sec: float = 0.25  # envelope cadence (T004 review: no magic constant)
 
     def __post_init__(self) -> None:
         # Deep immutability (P2 review): coerce every collection to tuple.
@@ -278,6 +279,10 @@ class ClipAnalysis:
                     "ClipAnalysis region exceeds source duration "
                     f"({region.end_sec} > {self.duration_sec})"
                 )
+        if not (math.isfinite(self.sample_interval_sec) and self.sample_interval_sec > 0):
+            raise ValidationError(
+                "ClipAnalysis.sample_interval_sec must be finite and > 0"
+            )
 
 
 @dataclass(frozen=True)
