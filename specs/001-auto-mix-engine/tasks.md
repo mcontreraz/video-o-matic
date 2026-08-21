@@ -21,7 +21,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   lazy + tests con arrays sintéticos
 - [x] T003 [MVP] Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
   memoria acotada, warnings de decode y cache atómico por fingerprint/schema/backend
-- [ ] T004 [MVP] Generación/ranking determinista de candidatos que caben completos:
+- [x] T004 [MVP] Generación/ranking determinista de candidatos que caben completos:
   scoring versionado, tie-break score→confidence→tiempo, fallback earliest-usable→0,
   sin acortar `duration_sec`
 - [ ] T005 [MVP] API pura `select_clip_range(analysis, config)`: fixed siempre gana;
