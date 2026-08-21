@@ -156,6 +156,26 @@ class TestSparseSampler(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 15)  # far before sleep(60) ends
         self.assertEqual(frames, [])  # sleep writes no frames
 
+    def test_timeout_with_full_queue_leaks_no_reader_thread(self):
+        # review PR #3: a fast producer + slow consumer fills the queue; on
+        # timeout the reader thread must NOT stay blocked on a full queue
+        import sys
+        import threading
+
+        before = {t.ident for t in threading.enumerate()}
+
+        def on_frame(i, frame):
+            time.sleep(0.01)  # slow consumer → queue(maxsize=4) fills
+
+        producer = [sys.executable, "-c",
+                    "import sys\nwhile True:\n    sys.stdout.write('x' * 65536)"]
+        with self.assertRaises(_SamplingTimeout):
+            _run_frame_pipe(producer, 8, 8, deadline_sec=0.8, on_frame=on_frame)
+        time.sleep(0.5)  # let the reader unwind
+        leaked = [t for t in threading.enumerate()
+                  if t.ident not in before and t.is_alive()]
+        self.assertEqual(leaked, [])
+
 
 @unittest.skipUnless(_HAVE_FFMPEG, "ffmpeg/ffprobe required")
 class TestScaleFilter(unittest.TestCase):

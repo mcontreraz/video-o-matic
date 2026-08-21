@@ -219,13 +219,17 @@ def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
                     on_frame: "Callable[[int, np.ndarray], None]") -> tuple[int, str]:
     """Run a rawvideo pipe, calling `on_frame(index, bgr)` per complete frame.
 
-    Timeout-safe and **portable** (review PR #3 follow-ups): a daemon reader
-    thread drains stdout into a bounded queue, and the main loop consumes with
-    `queue.get(timeout=...)` — so the wall-clock deadline is enforced even
-    while FFmpeg is silent or stalled mid-frame, without `select()`/non-
-    blocking pipes (which are not portable to Windows). stderr goes to a temp
-    file (cannot deadlock). On timeout the process is `terminate()`d, then
-    `wait(timeout=10)`, then `kill()` as a last resort.
+    Timeout-safe, **portable** and leak-free (review PR #3): a daemon reader
+    thread drains stdout into a bounded queue; the main loop consumes with
+    `queue.get(timeout=...)` so the wall-clock deadline holds without
+    `select()`/non-blocking pipes (not portable to Windows). stderr goes to a
+    temp file (cannot deadlock). On timeout the process is `terminate()`d,
+    then `wait(timeout=10)`, then `kill()` as a last resort.
+
+    **No reader-thread leak**: every `put` is bounded by `timeout=0.25` and
+    re-checks an `abort` event, so a full queue at deadline cannot strand the
+    reader; EOF is delivered via an `eof` event (the main loop drains any
+    queued frames once EOF is seen).
 
     Returns `(returncode, stderr_text)`; raises `_SamplingTimeout` on deadline.
     """
@@ -234,25 +238,37 @@ def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
     with tempfile.TemporaryFile() as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
         frame_bytes = out_w * out_h * 3
-        frames: "queue.Queue[np.ndarray | None]" = queue.Queue(maxsize=4)
+        frames: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=4)
+        abort = threading.Event()
+        eof = threading.Event()
+
+        def _put(frame: "np.ndarray") -> bool:
+            """Queue a frame; False when aborted (never blocks forever)."""
+            while not abort.is_set():
+                try:
+                    frames.put(frame, timeout=0.25)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _reader() -> None:
             # Blocking reads live only in this daemon thread; the main loop
-            # never blocks longer than its queue timeout. A None sentinel
-            # signals EOF immediately after the last frame.
+            # never blocks longer than its queue timeout.
             try:
                 buf = b""
-                while True:
+                while not abort.is_set():
                     chunk = proc.stdout.read(65536)
                     if not chunk:
                         break
                     buf += chunk
                     while len(buf) >= frame_bytes:
-                        frames.put(np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
-                                   .reshape(out_h, out_w, 3))
+                        frame = np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
                         buf = buf[frame_bytes:]
+                        if not _put(frame.reshape(out_h, out_w, 3)):
+                            return
             finally:
-                frames.put(None)
+                eof.set()
 
         threading.Thread(target=_reader, daemon=True).start()
         deadline = time.monotonic() + deadline_sec
@@ -265,12 +281,21 @@ def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
                 try:
                     item = frames.get(timeout=min(0.25, remaining))
                 except queue.Empty:
-                    continue  # re-check the deadline
-                if item is None:
-                    break
+                    if eof.is_set():
+                        # drain whatever the reader already queued
+                        while True:
+                            try:
+                                item = frames.get_nowait()
+                            except queue.Empty:
+                                break
+                            on_frame(index, item)
+                            index += 1
+                        break
+                    continue
                 on_frame(index, item)
                 index += 1
         except _SamplingTimeout:
+            abort.set()
             proc.terminate()
             try:
                 proc.wait(timeout=10)
