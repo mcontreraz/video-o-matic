@@ -1,5 +1,52 @@
 # Research — Motor de render
 
+## Análisis de audio: librosa como capa única (vs aubio / essentia)
+
+**Decisión**: `analysis.py` usa **librosa ≥ 0.10.1** como capa única: `beat_track`
+(BPM/beats), `onset_detect` (picos), `estimate_key` (tonalidad) y waveform desde
+`librosa.load`. `aubio` queda solo como fallback de BPM (no cubre key/chroma).
+
+**Rationale**: una dependencia cubre las 5 necesidades (BPM, beats, picos, waveform,
+key) con una API coherente; aubio es más rápido pero incompleto; essentia agrega peso
+sin ganancia real para este alcance.
+
+**Alternativas**: aubio solo (falta key), essentia (más lento de instalar, APIs duras),
+librosa+pydub (redundante).
+
+## Time-stretch preservando key: ffmpeg `atempo` vs librosa `time_stretch`
+
+**Decisión**: el sync de audio de clips al BPM de la música (`sync_clip_audio_to_bpm`)
+usa **ffmpeg `atempo`** (time-stretch con pitch intacto, ratio 0.5–2.0 por instancia;
+se encadena para ratios mayores).
+
+**Rationale**: ffmpeg ya está en la cadena (sin dependencia nueva), es sample-accurate
+y preserva la tonalidad — exactamente "aumentar tempo con key". El ratio se calcula
+como `target_bpm / source_bpm` (source_bpm detectado si no se pasa).
+
+**Alternativas**: `librosa.effects.time_stretch` (phase vocoder en CPU, calidad ok pero
+costo y fuera de la cadena ffmpeg).
+
+## Pitch-shift preservando tempo: librosa `pitch_shift` (armonización)
+
+**Decisión**: `harmonize_to_key` usa **`librosa.effects.pitch_shift`** con `n_steps`
+en semitonos entre la key detectada y la key objetivo de la música (círculo de
+quintas para elegir la más cercana).
+
+**Rationale**: semitone-accurate y preserva el tempo; es pre-procesamiento del audio
+del clip (una vez por clip), no por frame.
+
+**Alternativas**: ffmpeg `asetrate + aresample` (cambio de pitch crudo, resamplea y
+cambia duración), librubberband (depende del build de ffmpeg).
+
+## Cortes beats + picos combinados
+
+**Decisión**: `Director.plan` snap-ea a beats (como hoy) y, con `onsets_sec`
+disponibles, re-ubica el corte al pico más cercano dentro de tolerancia (½ beat o
+±0.15 s) — el corte cae en un beat o en un pico (SC-E13).
+
+**Rationale**: los cortes en transients suenan naturales y "pegados" a la música;
+mantener el beat grid como ancla evita cortes arbitrarios.
+
 ## Decodificación: pipe rawvideo de FFmpeg vs cv2.VideoCapture
 
 **Decisión**: decodificar fuentes con un subproceso FFmpeg (`-hwaccel` de

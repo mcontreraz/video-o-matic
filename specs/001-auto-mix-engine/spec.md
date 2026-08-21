@@ -14,8 +14,9 @@ render. Incluye: `trimmer` (extracción), `composer` (secuencia + transiciones +
 BPM), `overlays` (texto/logo), `audio` (mix VO + ducking + BGM + normalización),
 `encoder` (pipe FFmpeg + publicación atómica) y `renderer.Director` (orquestación).
 
-**Fuera de alcance**: GUI PySide6 (ADR-0002, fase GUI), detección de BPM (ya
-implementada en `bpm.py`), smart reframing, TTS.
+**Fuera de alcance**: GUI PySide6 (ADR-0002, fase GUI), smart reframing, TTS.
+El análisis de audio (BPM → `AudioAnalysis` completo: waveform, picos, key) SÍ está
+en alcance y expande el `bpm.py` actual a una capa de análisis única (`analysis.py`).
 
 ## User Stories & Testing *(mandatory)*
 
@@ -136,6 +137,30 @@ frame para el mismo t, y que el render sea cancelable con progreso.
 3. **Given** progreso, **When** se renderiza, **Then** el callback reporta 0→100 sin
    saltos hacia atrás.
 
+### User Story E7 - Análisis de audio: waveform, picos, key y sync (Priority: P1)
+
+Como usuario musical, quiero que el motor analice la música (BPM, beats, picos,
+waveform, **tonalidad**) y que el audio de los clips se **sincronice al BPM** de la
+música (beat-matching) y/o se **armonice a su key**, sin distorsionar el otro eje.
+
+**Why**: un mix musical suena "pegado" cuando los clips calzan con el tempo y la
+tonalidad de la música.
+
+**Independent Test**: tonos sintéticos de BPM y frecuencia conocidos → verificar
+`AudioAnalysis` (bpm, onsets, key) y transformaciones (atempo preserva pitch;
+pitch-shift preserva tempo).
+
+**Acceptance Scenarios**:
+
+1. **Given** una pista de música, **When** se ejecuta `analyze_audio()`, **Then** se
+   obtienen bpm, beats, downbeats, onsets (picos), waveform downsampled y key.
+2. **Given** `sync_clip_audio_to_bpm`, **When** se renderiza, **Then** el audio de cada
+   clip se time-stretchea al BPM de la música **sin cambiar su tonalidad**.
+3. **Given** `harmonize_to_key`, **When** se renderiza, **Then** la tonalidad del audio
+   de cada clip se ajusta a la key de la música **sin cambiar el tempo**.
+4. **Given** beats y picos detectados, **When** se planifican cortes, **Then** los
+   cortes caen en beats **prefiriendo picos cercanos** (SC-E13).
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -165,6 +190,16 @@ frame para el mismo t, y que el render sea cancelable con progreso.
   (mismo Director).
 - **FR-E12**: El render MUST ser cancelable (threading.Event) con callback de progreso
   0–100 y memoria acotada (streaming, sin buffer completo).
+- **FR-E13**: El análisis MUST producir `AudioAnalysis` (bpm, beats, downbeats,
+  onsets/picos, waveform downsampled para UI, key) vía librosa; aubio solo como
+  fallback de BPM.
+- **FR-E14**: Con `sync_clip_audio_to_bpm`, el audio de cada clip MUST
+  time-stretchearse al BPM de la música del project **preservando el pitch**
+  (ffmpeg `atempo`).
+- **FR-E15**: Con `harmonize_to_key`, el audio de cada clip MUST pitch-shiftearse a
+  la key detectada de la música **preservando el tempo** (librosa `pitch_shift`).
+- **FR-E16**: Los cortes generados MUST combinar beat grid + picos: cortes en beats
+  que prefieren picos/onsets dentro de una tolerancia.
 
 ### Key Entities
 
@@ -189,12 +224,19 @@ frame para el mismo t, y que el render sea cancelable con progreso.
 - **SC-E08**: La salida 9:16 equivale al center-crop (656,0,607,1080) del master.
 - **SC-E09**: El pico de memoria se mantiene acotado (streaming) para 20+ clips.
 - **SC-E10**: Con `sync_to_bpm`, cada corte cae en un beat (tolerancia 1 frame).
+- **SC-E11**: `time_stretch` al BPM objetivo: tempo ±1% del objetivo, pitch sin cambio
+  medible (frecuencia fundamental).
+- **SC-E12**: `pitch_shift` a la key objetivo: key ±1 semitono, tempo sin cambio.
+- **SC-E13**: Cada corte cae en un beat o en un pico (tolerancia 1 frame).
 
 ## Assumptions
 
 - Fuentes locales accesibles; espacio suficiente en disco.
 - FFmpeg/ffprobe disponibles (doctor verifica; si no, el render falla con mensaje claro).
 - El audio de BPM se detecta sobre el archivo de música/BGM del project.
+- **librosa ≥ 0.10.1** (requiere `librosa.estimate_key`); aubio solo fallback de BPM.
+- El sync/armonización aplican al **audio de los clips** (no al video); son flags
+  opcionales del project (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
 - La preview GUI (ADR-0002) consumirá `preview_frame` — el contrato Director no cambia.
 - El mix de audio se hace con el filter graph de FFmpeg (sample-accurate); pydub queda
   como utilidad de pre-procesamiento.

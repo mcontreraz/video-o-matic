@@ -32,6 +32,13 @@ Chequeo del spec antes de cerrar la feature (Phase F, T021).
 - [ ] FR-E11 preview_frame(t) == render (mismo Director)
 - [ ] FR-E12 cancelable + progreso 0–100 + memoria acotada
 
+## Análisis y sync (E7)
+
+- [ ] FR-E13 `analyze_audio()` → AudioAnalysis (bpm/beats/downbeats/onsets/waveform/key)
+- [ ] FR-E14 `sync_clip_audio_to_bpm` → atempo preservando pitch
+- [ ] FR-E15 `harmonize_to_key` → pitch_shift preservando tempo
+- [ ] FR-E16 cortes beats + picos combinados
+
 ## Success criteria
 
 - [ ] SC-E01 trim ±1 frame
@@ -44,3 +51,6 @@ Chequeo del spec antes de cerrar la feature (Phase F, T021).
 - [ ] SC-E08 9:16 == crop (656,0,607,1080)
 - [ ] SC-E09 memoria acotada (20+ clips)
 - [ ] SC-E10 cortes BPM en beats (tol 1 frame)
+- [ ] SC-E11 time-stretch: tempo ±1% objetivo, pitch sin cambio
+- [ ] SC-E12 pitch-shift: key ±1 semitono, tempo sin cambio
+- [ ] SC-E13 cada corte en beat o pico (tol 1 frame)

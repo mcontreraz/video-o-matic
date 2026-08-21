@@ -1,5 +1,24 @@
 # Data Model — Motor de render
 
+## AudioAnalysis (análisis completo del audio)
+
+Producido por `analysis.analyze_audio()` (extiende `bpm.py`):
+
+- `duration_sec`, `sample_rate`.
+- `bpm`, `beats_sec`, `downbeats_sec` (de `bpm.py`/librosa).
+- `onsets_sec`: picos/transients (`librosa.onset.onset_detect`) — candidatos de corte.
+- `waveform`: envelope downsampled (RMS por columna, `waveform_points`) para la UI.
+- `key: str | None` — `librosa.estimate_key` (ej. "C major"), None si no detectable.
+
+## Project — campos nuevos (Fase D)
+
+- `sync_clip_audio_to_bpm: bool = False` — time-stretch del audio de cada clip al
+  BPM de la música (`atempo`, pitch preservado).
+- `harmonize_to_key: bool = False` — pitch-shift del audio de cada clip a la key de
+  la música (librosa `pitch_shift`, tempo preservado).
+
+Ambos entran en `persistence` (to/from dict, defaults False → carga tolerante).
+
 ## SegmentPlan
 
 Producido por `Director.plan()` (ya implementado):
@@ -9,7 +28,10 @@ Producido por `Director.plan()` (ya implementado):
 - `total_duration_sec`.
 - `bpm`, `beat_count` (opcional, cuando hay `BeatInfo`).
 
-Uso: el composer resuelve para cada `t` el/los clips activos y la ventana de blend.
+**Scoring de cortes (E7/FR-E16)**: el plan snap-ea a beats como hoy, pero cuando hay
+`onsets_sec` prefiere el **pico más cercano** dentro de una tolerancia (ej. ±0.15s o
+½ beat) si coincide con la ventana del corte — el corte cae en un beat o en un pico
+(SC-E13).
 
 ## FrameWriter (protocolo)
 

@@ -4,8 +4,8 @@ opencv-python>=4.8
 Pillow>=10.0
 pydub>=0.25
 
-# BPM / beat detection (either works; librosa preferred)
-librosa>=0.10
+# BPM / beat detection + analysis (waveform, onsets, key) — estimate_key needs >=0.10.1
+librosa>=0.10.1
 
 # GUI (Phase 2, ADR-0002)
 PySide6>=6.6
