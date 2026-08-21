@@ -4,7 +4,10 @@ Synthetic numpy arrays only: black, white, flat, checkerboard and shifted
 frames. No media files, no cv2, no ffmpeg.
 """
 
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -149,6 +152,23 @@ class TestComposite(unittest.TestCase):
         frame = np.full((4, 4, 3), 200, dtype=np.uint8)
         metrics = frame_pair_metrics(frame, frame)
         self.assertAlmostEqual(metrics["motion"], 0.0)
+
+
+class TestImportSafety(unittest.TestCase):
+    def test_module_imports_without_numpy(self):
+        # AGENTS rule: module import must not require numpy (lazy import inside
+        # functions; types only under TYPE_CHECKING).
+        code = (
+            "import sys; sys.modules['numpy'] = None; "
+            "import videoomatic.clip_analysis as m; print(m.METRICS_VERSION)"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, cwd=repo_root, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("t002-1", result.stdout)
 
 
 if __name__ == "__main__":

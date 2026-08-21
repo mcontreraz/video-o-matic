@@ -112,9 +112,8 @@ Advanced users retain an offset field under details.
 
 Create `clip_analysis.py`. It probes metadata once, then samples low-resolution
 frames and mono audio without decoding the full-resolution video into memory.
-Optional/heavy dependencies (`cv2`, optional audio libraries) are imported
-inside functions only. **numpy is a core dependency** (requirements.txt) and is
-imported at module level — explicit decision recorded in PR #2.
+Heavy dependencies (`numpy`, `cv2`, optional audio libraries) are imported
+inside functions only.
 
 The first implementation uses explainable signals:
 
@@ -295,8 +294,7 @@ Do not introduce ML models during these steps.
 - Corrupt/missing caches recover by reanalysis.
 - Analysis failure still produces a valid fallback plan when the source fits.
 - Preview and render use the identical persisted `SelectedClipRange`.
-- Module imports remain safe without OpenCV or audio-analysis packages (numpy
-  is a core dependency — PR #2).
+- Module imports remain safe without numpy, OpenCV or audio-analysis packages.
 
 ## Consequences
 

@@ -18,10 +18,9 @@ Start with [`doc/discovery.md`](doc/discovery.md), in particular:
 
 ## Working rules
 
-- Pipeline modules must stay import-safe without heavy deps: `cv2`, `librosa`,
-  `PySide6` are imported lazily inside functions, never at module top level.
-  **numpy is a core dependency** (requirements.txt) and may be imported at
-  module level — explicit decision recorded in PR #2 / ADR-0004 §3.
+- Pipeline modules must stay import-safe without heavy deps: `numpy`, `cv2`,
+  `librosa`, `PySide6` are imported lazily inside functions, never at module
+  top level (except stubs that need them).
 - Data contracts are frozen dataclasses in `models.py`; validate semantically
   at use time (file existence belongs to the CLI validate step).
 - Write JSON atomically (temp → fsync → rename); publish media transactionally.
