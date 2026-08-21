@@ -151,6 +151,9 @@ class TestSparseSampler(unittest.TestCase):
             frames.append(i)
 
         start = time.monotonic()
+        # TODO(tdeuda): "sleep" no existe en Windows — deuda técnica aceptada
+        # (PR #3 review); al soportar Windows, reemplazar por un proceso
+        # portable que no finaliza (p.ej. [sys.executable, "-c", "while True: pass"]).
         with self.assertRaises(_SamplingTimeout):
             _run_frame_pipe(["sleep", "60"], 8, 8, deadline_sec=1.0, on_frame=on_frame)
         self.assertLess(time.monotonic() - start, 15)  # far before sleep(60) ends
