@@ -26,7 +26,8 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 
 ## Overlays (E3)
 
-- [ ] FR-E06 texto PIL + logo PNG alfa, posiciones y `text_duration_sec`
+- [ ] FR-E06 texto PIL + N imágenes PNG alfa (`OverlayConfig.images`) por frame:
+  rect normalizado, aspect, opacidad, ventana y z-order (ADR-0006)
 
 ## Mix de audio (E4, ADR-0003)
 
