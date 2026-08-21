@@ -14,12 +14,16 @@ render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
 **El audio se rige por ADR-0003 y ADR-0005** (analysis / mix_planner / audio separados,
 `TransitionPlan` + `TempoMatchPlan` persistidos, ratio target/source, phase lock,
 reloj de muestras, loudness EBU R128, gate de licencia)
-en **dos tramos**: tramo 1 = core distributable (T017–T026); tramo 2 = Pedalboard/
-Rubber Band opcional y GPL-gated (T027).
+en **dos tramos**: tramo 1 = core distributable (T018–T027); tramo 2 = Pedalboard/
+Rubber Band opcional y GPL-gated (T028).
 
 **La ingesta se rige por ADR-0004**: análisis sparse + selección determinista de un
 rango útil por clip, persistido como `SelectedClipRange`; fixed offset sigue siendo
 override. La inteligencia permanece oculta en el flujo simple.
+
+**Los overlays se rigen por ADR-0006** (WYSIWYG): N imágenes PNG flotantes con rect
+normalizado, opacidad, timing y z-order, compuestas en el Director compartido
+(preview == render estructural, SC-E25/E26).
 
 **Mapeo con discovery**: A→ingesta/selección, B→P2 trimmer, C→P3 composer,
 D→P4 overlays, E→P5 análisis+planning, F→P5 mix, G→P6 encoder, H→P7–P9 integración.
@@ -54,7 +58,7 @@ videoomatic/
 ├── clip_analysis.py # sampling sparse + ClipAnalysis/SelectedClipRange (ADR-0004)
 ├── trimmer.py      # extract_segment → generador de frames BGR (hwaccel)
 ├── composer.py     # blends numpy + resolver clip activo por t
-├── overlays.py     # texto PIL + logo PNG alfa por frame
+├── overlays.py     # texto PIL + N imágenes WYSIWYG (rect normalizado, ADR-0006)
 ├── analysis.py     # protocolo analizador + librosa (AudioAnalysis, KeyEstimate)
 ├── mix_planner.py  # TransitionPlan + TempoMatchPlan puros (ADR-0003/ADR-0005)
 ├── audio.py        # mix float32 + DSP (tramo 1 atempo/librosa; tramo 2 pedalboard)

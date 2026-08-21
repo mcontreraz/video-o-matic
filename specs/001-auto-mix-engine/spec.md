@@ -5,8 +5,8 @@
 **Status**: Approved (pending implementation)
 **Input**: discovery doc (phases 2–7), ADR-0001 (patrones + hardware multi-plataforma),
 ADR-0002 (preview compartida), ADR-0003 (audio de alta fidelidad), ADR-0004
-(selección automática de regiones), ADR-0005 (BPM/ratio/phase lock), stubs existentes
-en `videoomatic/`
+(selección automática de regiones), ADR-0005 (BPM/ratio/phase lock), ADR-0006
+(overlays WYSIWYG), stubs existentes en `videoomatic/`
 
 ## Alcance
 
@@ -105,23 +105,32 @@ verificar duración total y blends en las ventanas de transición.
 6. **Given** `fade_in_sec`/`fade_out_sec`, **When** t está en los bordes del mix,
    **Then** el master funde desde/a negro (SC-E14).
 
-### User Story E3 - Overlays de texto y logo (Priority: P2)
+### User Story E3 - Overlays: texto + imágenes PNG flotantes WYSIWYG (Priority: P2)
 
-Como usuario, quiero que texto (PIL) y logo (PNG alfa) se compongan por frame en las
-posiciones/duración configuradas.
+Como usuario, quiero que texto (PIL) y **N imágenes PNG flotantes** (logo, marcas de
+agua, stickers) se compongan por frame en rectángulos normalizados que coloco
+arrastrando en el preview — **lo que veo en el preview es lo que se renderiza en el
+master** (WYSIWYG, ADR-0006).
 
-**Why**: identidad visual del mix (título + suscripción).
+**Why**: identidad visual del mix (título + logo + suscripción) sin edición manual.
 
-**Independent Test**: frame con texto "MIX" bottom-center y logo top-right →
-verificar píxeles del texto y del logo sobre el fondo.
+**Independent Test**: frame con texto "MIX" y 2 imágenes (z-order distinto, opacidad
+0.5, ventana de tiempo) → verificar píxeles y paridad preview==render (SC-E25).
 
 **Acceptance Scenarios**:
 
 1. **Given** texto con `text_duration_sec`, **When** t está fuera de la ventana,
    **Then** no hay píxeles de texto.
-2. **Given** PNG con alfa, **When** se compone, **Then** el logo respeta transparencia
-   (sin caja negra).
-3. **Given** posición inválida, **When** se valida, **Then** se rechaza (models).
+2. **Given** PNG con alfa, **When** se compone, **Then** respeta transparencia
+   (sin caja negra) y `opacity`.
+3. **Given** rect normalizado persistido (x, y, width), **When** se previsualiza y se
+   renderiza, **Then** la imagen aparece en el mismo rect (paridad píxel a píxel).
+4. **Given** 2 imágenes con z_order distinto, **When** se componen, **Then** la de
+   mayor z_order queda encima.
+5. **Given** ventana `start_sec`/`end_sec`, **When** t está fuera, **Then** la imagen
+   no aparece.
+6. **Given** un proyecto legacy con `logo_*`, **When** se carga, **Then** migra a
+   `images[0]` y la salida visual no cambia (SC-E26).
 
 ### User Story E4 - Mix de audio (VO + ducking + BGM) (Priority: P1)
 
@@ -130,8 +139,8 @@ BGM opcional, nivelado a -14 LUFS y limitado a -1 dBTP.
 
 **Why**: el audio ES el timing (mix musical); VO de CTA.
 
-**Independent Test**: tonos sintéticos (sine) → mix → verificar pico -1 dBFS ±0.5 y
-duración total.
+**Independent Test**: tonos sintéticos (sine) → mix → verificar loudness (-14 LUFS
+objetivo, true peak ≤ -1 dBTP) y duración total.
 
 **Acceptance Scenarios**:
 
@@ -248,11 +257,13 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   Pedalboard/Rubber Band (tramo 2) → ffmpeg `rubberband` → `atempo` (tramo 1) → sin
   transformación con warning. El modo estricto falla antes de renderizar si la
   calidad no puede honrarse; el best-effort registra la degradación en el resultado.
-- **FR-E06**: Los overlays MUST componer texto (PIL → numpy RGBA) y logo (PNG alfa)
-  por frame con posiciones y `text_duration_sec`.
-- **FR-E07**: El mix de audio MUST concatenar audio de clips, aplicar intro/outro VO
-  con ducking (`duck_source_db`), mezclar BGM a volumen reducido y normalizar a
-  -1 dBFS de pico.
+- **FR-E06**: Los overlays MUST componer texto (PIL → numpy RGBA) y una lista de
+  imágenes PNG alfa (`OverlayConfig.images`) por frame, cada una con rect normalizado
+  (x, y, width; altura por aspect del PNG), opacidad, ventana de tiempo y z-order
+  (ADR-0006).
+- **FR-E07**: El mix de audio MUST integrar audio de clips (ya transformado por sync/
+  armonización si aplica), VO intro/outro con ducking (`duck_source_db`), BGM a
+  volumen reducido, nivelado a -14 LUFS y limitado a -1 dBTP (ADR-0003; FR-E18).
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente
   (tmp → fsync → rename).
@@ -304,6 +315,9 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - **FR-E26**: `SelectedClipRange` MUST persistirse en el automix plan y ser compartido
   por trim, preview y render. “Otro momento” elige el siguiente candidato persistido,
   nunca una selección aleatoria (ADR-0004).
+- **FR-E27**: La posición de cada imagen overlay MUST persistirse como rect normalizado
+  en el project y renderizarse **idéntica** en preview y master (WYSIWYG, ADR-0006);
+  los campos legacy `logo_*` MUST migrar a `images[0]` preservando la salida visual.
 
 ### Key Entities
 
@@ -312,6 +326,8 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - **BeatAnchor / TempoSegment**: mapeo sample-accurate source → output.
 - **ClipAnalysis / ClipRegion**: observaciones sparse y candidatos rankeados.
 - **SelectedClipRange**: decisión source start/duration, modo, score y razones.
+- **ImageOverlay**: imagen PNG flotante con rect normalizado, opacidad, timing y
+  z-order (WYSIWYG, ADR-0006).
 - **FrameWriter**: protocolo de escritura de frames (encode/guardado).
 - **RenderRequest**: snapshot de project + perfil + paths de salida.
 - **RenderResult**: estado, paths, frames, duración, codec usado.
@@ -325,7 +341,8 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   el mismo índice de frame.
 - **SC-E04**: El render es determinista: mismos inputs → mismos frames (sin aleatoriedad
   salvo la semilla de secuencia ya existente).
-- **SC-E05**: El pico del mix final es -1 dBFS ± 0.5.
+- **SC-E05**: El master final mantiene true peak ≤ -1 dBTP y loudness dentro de 0.5 LU
+  del objetivo (detallado en SC-E16).
 - **SC-E06**: Ambos MP4 pasan `ffprobe`: video según cadena de hardware, audio AAC,
   duración correcta.
 - **SC-E07**: Fallo/cancelación deja 0 archivos temporales y no modifica MP4 previos.
@@ -360,6 +377,10 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - **SC-E23**: Cache corrupto se recupera; fallo de análisis produce fallback válido
   cuando la fuente cabe.
 - **SC-E24**: Preview y render consumen el mismo `SelectedClipRange` persistido.
+- **SC-E25**: Cada imagen overlay aparece en el mismo rect normalizado (paridad píxel
+  a píxel dentro de redondeo) en `preview_frame` y en el frame del render (ADR-0006).
+- **SC-E26**: Un proyecto v1 con `logo_*` carga, migra a `images[0]` y produce la
+  misma salida visual (mismos píxeles).
 
 ## Assumptions
 
@@ -377,6 +398,9 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   opcionales (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
 - La selección automática cambia solo el rango fuente; nunca acorta la duración
   solicitada ni convierte video-o-matic en un editor manual.
+- Los overlays de imagen se posicionan en **espacio normalizado del frame de salida**
+  (ADR-0006); el post-pass 9:16 puede recortarlos por diseño (lo que se ve en el
+  preview 16:9 es lo que se renderiza).
 - La preview GUI (ADR-0002) consumirá `preview_frame` — el contrato Director no cambia.
 - El mix de audio se hace con el filter graph de FFmpeg (sample-accurate); pydub queda
   como utilidad de pre-procesamiento.

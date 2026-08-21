@@ -10,6 +10,8 @@
   regions without adding mandatory controls (2026-08-21)
 - **Tempo-sync decision**: ADR-0005 — explicit BPM ratio, sample-accurate phase
   lock and beat-to-beat drift correction (2026-08-21)
+- **Overlay decision**: ADR-0006 — WYSIWYG floating PNG overlays with normalized
+  rects, preview == render (2026-08-21)
 
 ### Documents
 
@@ -22,6 +24,9 @@
   (sparse clip analysis, deterministic range selection and simple UX)
 - [ADR-0005 — BPM ratio and phase lock](ADR-0005-bpm-phase-lock-and-tempo-ratio.md)
   (target/source ratio, downbeat anchors, variable-tempo mapping and safe fallback)
+- [ADR-0006 — WYSIWYG floating PNG overlays](ADR-0006-wysiwyg-floating-overlays.md)
+  (ImageOverlay list, normalized rects, opacity/timing/z-order, structural
+  preview == render)
 
 ---
 

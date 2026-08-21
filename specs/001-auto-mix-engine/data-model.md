@@ -255,8 +255,29 @@ exactamente una vez en el mux final):
 5. `master.wav` (PCM lossless) en el TempWorkspace → `encoder.encode_frames(
    ..., audio_wav=...)` → AAC una vez.
 
-## Overlay por frame
+## Overlay por frame (ADR-0006 — WYSIWYG)
 
-- Texto: PIL `ImageDraw` → RGBA numpy → alpha composite sobre el frame.
-- Logo: PNG RGBA redimensionado (`logo_scale`) → alpha composite en `logo_position`.
-- Timing: `text_duration_sec=None` → todo el video; si no, solo la ventana configurada.
+```python
+@dataclass(frozen=True)
+class ImageOverlay:
+    path: str                  # PNG con alfa
+    x: float                   # normalizado 0..1, top-left origin
+    y: float                   # normalizado 0..1, top-left origin
+    width: float               # normalizado 0..1; height = width * PNG aspect
+    opacity: float = 1.0
+    start_sec: float | None = None   # None = todo el video
+    end_sec: float | None = None
+    z_order: int = 0
+```
+
+- `OverlayConfig.images: tuple[ImageOverlay, ...] = ()` — lista de imágenes flotantes.
+- **Legacy**: `logo_path / logo_position / logo_scale` se leen para sintetizar
+  `images[0]` (rect derivado del anchor + scale); al guardar se escribe `images` y los
+  campos legacy se reescriben desde `images[0]` (compat de lectura). La migración
+  preserva la salida visual (SC-E26).
+- **Render**: rect normalizado → rect en píxeles del frame de salida; resize con
+  aspect del PNG (nunca distorsiona); alpha composite por z_order; ventana
+  start/end; `opacity` escala el canal alfa. Texto: PIL `ImageDraw` → RGBA numpy →
+  alpha composite; `text_duration_sec=None` → todo el video.
+- **WYSIWYG**: la posición persistida se compone en `preview_frame` y en el render
+  (mismo Director) → paridad píxel a píxel (SC-E25).

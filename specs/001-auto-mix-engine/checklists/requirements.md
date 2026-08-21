@@ -57,6 +57,8 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] FR-E16 cortes siempre en beat grid; onsets como tie-break (SC-E10/E13)
 - [ ] FR-E21 ratio único target/source + TempoMatchPlan sample-accurate + cap 6%
 - [ ] FR-E22 validación de todos los beats + mapa variable; sin downbeats fabricados
+- [ ] FR-E27 rect normalizado persistido por overlay + render idéntico en preview/master;
+  legacy `logo_*` migra a `images[0]` (ADR-0006)
 
 ## Success criteria
 
@@ -85,3 +87,5 @@ ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] SC-E22 rango cabe, conserva duración y memoria acotada
 - [ ] SC-E23 cache corrupto/fallo de análisis recupera con fallback
 - [ ] SC-E24 preview/render consumen el mismo SelectedClipRange
+- [ ] SC-E25 overlay en el mismo rect normalizado en preview y master (paridad píxel)
+- [ ] SC-E26 proyecto v1 con `logo_*` migra a `images[0]` con salida visual idéntica

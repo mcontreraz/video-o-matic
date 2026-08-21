@@ -1,13 +1,13 @@
 # Tasks: Motor de render automático
 
 **Input**: `spec.md`, `data-model.md`, `research.md`, `plan.md`, ADR-0003,
-ADR-0004, ADR-0005
+ADR-0004, ADR-0005, ADR-0006
 
 **Regla de ejecución**: una tarea por turno (SDD incremental). Cada tarea deja la
 suite verde. Las tareas marcadas `[P]` son prerequisito de las siguientes de su fase.
-Las tareas se renumeraron antes de iniciar implementación para insertar ADR-0004 como
-Phase A. **El audio se rige por ADR-0003/ADR-0005**: tramo 1 core T017–T026; tramo 2
-opcional T027 (Pedalboard/Rubber Band, license-gated).
+Las tareas se renumeraron antes de iniciar implementación para insertar ADR-0004
+(Phase A) y ADR-0006 (Phase D). **El audio se rige por ADR-0003/ADR-0005**: tramo 1
+core T018–T027; tramo 2 opcional T028 (Pedalboard/Rubber Band, license-gated).
 
 ## Phase A — Ingesta + selección automática (ADR-0004, FR-E23..E26)
 
@@ -50,84 +50,93 @@ opcional T027 (Pedalboard/Rubber Band, license-gated).
 - [ ] T013 Tests `test_composer.py`: blends p=0/0.5/1, ventanas, fades globales,
   dirección de wipe y límites (SC-E02/E03/E04/E14)
 
-## Phase D — Overlays (spec E3, FR-E06)
+## Phase D — Overlays WYSIWYG (spec E3, FR-E06/E27; ADR-0006)
 
 - [ ] T014 [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
-- [ ] T015 Logo PNG alfa (scale + posición) y timing `text_duration_sec`
-- [ ] T016 Tests `test_overlays.py`: píxeles, transparencia y ventana de tiempo
+- [ ] T015 [P] Contrato `ImageOverlay` + `OverlayConfig.images` + persistence
+  tolerante + migración legacy `logo_*` → `images[0]` (rect derivado del anchor +
+  scale; reescritura al guardar) + tests (ADR-0006; SC-E26)
+- [ ] T016 `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
+  aspect del PNG (nunca distorsiona), `opacity`, ventana start/end, z-order
+  (ADR-0006; SC-E25)
+- [ ] T017 Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
+  9:16, z-order, ventana de tiempo, migración legacy con salida idéntica y paridad
+  preview==render del overlay (SC-E25/E26)
 
 ## Phase E — Análisis + planning (spec E7, ADR-0003/0005; FR-E13/E19/E21/E22)
 
-- [ ] T017 [P] Contratos frozen `KeyEstimate`, `AudioAnalysis`, `BeatAnchor`,
+- [ ] T018 [P] Contratos frozen `KeyEstimate`, `AudioAnalysis`, `BeatAnchor`,
   `TempoSegment`, `TempoMatchPlan`, `TransitionPlan` + persistence tolerante + tests
-- [ ] T018 [P] `analysis.py`: protocolo + librosa (beat map real, tempo local/variable,
+- [ ] T019 [P] `analysis.py`: protocolo + librosa (beat map real, tempo local/variable,
   confianza beat/downbeat, onsets, phrase, chroma, waveform, audible bounds);
   `beats[::4]` confianza downbeat cero; `_estimate_key` key-profile, nunca
   `librosa.estimate_key`
-- [ ] T019 Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
-- [ ] T020 Cache de análisis por fingerprint + schema/backend version (FR-E19)
-- [ ] T021 [P] `mix_planner.py`: integra `SelectedClipRange`; scoring frase→downbeat→
+- [ ] T020 Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
+- [ ] T021 Cache de análisis por fingerprint + schema/backend version (FR-E19)
+- [ ] T022 [P] `mix_planner.py`: integra `SelectedClipRange`; scoring frase→downbeat→
   fase→key→loudness→costo; ratio target/source, anchors 48 kHz, mapa beat-a-beat,
   caps 6%/2 semitonos y fallback; persiste `TransitionPlan` + `TempoMatchPlan`
-- [ ] T022 CLI `analyze --json` completo; `doctor` reporta backends + license mode
-- [ ] T023 Tests `test_analysis.py`/`test_planner.py`: clicks/tonos/escalas, ratios
+- [ ] T023 CLI `analyze --json` completo; `doctor` reporta backends + license mode
+- [ ] T024 Tests `test_analysis.py`/`test_planner.py`: clicks/tonos/escalas, ratios
   124↔128, cada beat ≤10 ms, tempo variable sin deriva, heuristic downbeat=0, key,
   determinismo/cache y SelectedClipRange persistido (SC-E15/E17..E24)
 
 ## Phase F — Mix + DSP (spec E4, ADR-0003/0005; FR-E14/E15/E18/E20)
 
-- [ ] T024 [P] `audio.py` float32 48 kHz: decode una vez, equal-power, EQ de graves,
+- [ ] T025 [P] `audio.py` float32 48 kHz: decode una vez, equal-power, EQ de graves,
   gain LUFS, ceiling -1 dBTP, `master.wav` PCM, AAC una vez en mux
-- [ ] T025 Tramo 1: adapter `atempo` + `librosa.pitch_shift`, caps, VO/BGM; fixture de
+- [ ] T026 Tramo 1: adapter `atempo` + `librosa.pitch_shift`, caps, VO/BGM; fixture de
   clicks MUST medir cada beat después de `atempo`. Si excede 10 ms, el backend se
   declara incapaz para ese plan: solo se permite trim de latencia fija comprobada,
   nunca corrección que oculte drift; strict falla y normal usa corte/fade
-- [ ] T026 [P] Linked A/V mapping: invertir `TempoMatchPlan` por segmentos, sample
+- [ ] T027 [P] Linked A/V mapping: invertir `TempoMatchPlan` por segmentos, sample
   clock 48 kHz vs frame clock, redondeo persistido para preview==render
-- [ ] T027 **Tramo 2 opcional GPL-gated**: Pedalboard/Rubber Band combinado + fallback
+- [ ] T028 **Tramo 2 opcional GPL-gated**: Pedalboard/Rubber Band combinado + fallback
   observable. Test contractual MUST medir duración y spacing de clicks con 1.032258
   para demostrar que el adapter implementa el `playback_rate` canónico aun si la API
   usa una convención inversa; variable tempo, strict/best-effort y failure modes
-- [ ] T028 Tests `test_audio.py`: true peak/LUFS, ducking, A/V sync, 0 encodes lossy,
+- [ ] T029 Tests `test_audio.py`: true peak/LUFS, ducking, A/V sync, 0 encodes lossy,
   phase lock real por backend y EQ complementaria de graves
 
 ## Phase G — Encode (spec E5, FR-E08)
 
-- [ ] T029 [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
+- [ ] T030 [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
   `master.wav` + `FrameWriter`
-- [ ] T030 Fallback hw→software (libx264) y preflight
-- [ ] T031 Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
+- [ ] T031 Fallback hw→software (libx264) y preflight
+- [ ] T032 Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
-- [ ] T032 [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
+- [ ] T033 [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
   cancelación, progreso y limpieza
-- [ ] T033 Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
+- [ ] T034 Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
   backup/rollback en TempWorkspace
-- [ ] T034 Wiring CLI `render`/`batch` (reemplaza exit 2)
-- [ ] T035 Tests end-to-end: selección automática evita black/freeze; fixed override;
-  2–3 clips + tonos, sync/harmonize, ambos MP4, ffprobe, mismo SelectedClipRange/
-  TransitionPlan/TempoMatchPlan en preview y render, cancel/rollback. Caso obligatorio:
-  BGM musical es target y audio incidental de un clip NO se convierte en ancla
-- [ ] T036 Acceptance según quickstart + actualizar README/discovery
+- [ ] T035 Wiring CLI `render`/`batch` (reemplaza exit 2)
+- [ ] T036 Tests end-to-end: selección automática evita black/freeze; fixed override;
+  overlays WYSIWYG idénticos en preview y master (SC-E25/E26); 2–3 clips + tonos,
+  sync/harmonize, ambos MP4, ffprobe, mismo SelectedClipRange/TransitionPlan/
+  TempoMatchPlan en preview y render, cancel/rollback. Caso obligatorio: BGM musical
+  es target y audio incidental de un clip NO se convierte en ancla
+- [ ] T037 Acceptance según quickstart + actualizar README/discovery
 
 ## Dependencies & Execution Order
 
-A y B pueden comenzar tras sus `[P]`; C/D son independientes. **E** consume los
-contratos/resultados de A y precede a F. G depende del contrato FrameWriter. H integra
-todo al final. T027 puede quedar fuera del MVP core, pero cualquier plan que requiera
-tempo variable o que no cumpla fase con `atempo` debe degradar explícitamente; nunca
-se declara sincronizado sin satisfacer SC-E19.
+A y B pueden comenzar tras sus `[P]`; C/D son independientes (D no depende de A/B/C).
+**E** consume los contratos/resultados de A y precede a F. G depende del contrato
+FrameWriter. H integra todo al final. T028 puede quedar fuera del MVP core, pero
+cualquier plan que requiera tempo variable o que no cumpla fase con `atempo` debe
+degradar explícitamente; nunca se declara sincronizado sin satisfacer SC-E19.
 
 ## Parallel Opportunities
 
 - Dentro de cada fase, tareas que tocan el mismo archivo son secuenciales.
-- T002 (métricas), T007 (trim), T010 (blends) y T014 (overlays) tocan módulos distintos.
-- T018 (librosa) y T019 (R128) son independientes.
+- T002 (métricas), T007 (trim), T010 (blends) y T014/T016 (overlays) tocan módulos
+  distintos.
+- T019 (librosa) y T020 (R128) son independientes.
 
 ## Implementation Strategy
 
-Construir de abajo hacia arriba: selección útil → trim → composición → overlays →
-análisis/planning → DSP → encode → Director. La integración valida que la inteligencia
-permanece invisible: ingesta de videos, automix, preview y render, sin controles DJ ni
-edición obligatoria.
+Construir de abajo hacia arriba: selección útil → trim → composición → overlays
+WYSIWYG → análisis/planning → DSP → encode → Director. La integración valida que la
+inteligencia permanece invisible: ingesta de videos, automix, preview y render, sin
+controles DJ ni edición obligatoria.

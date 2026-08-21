@@ -151,6 +151,26 @@ espeja el patrón de chroma-tv (backup + restauración).
 **Alternativas**: publicación por directorio (cambia el contrato de nombres),
 manifest de consistencia (más estado que mantener).
 
+## Overlays WYSIWYG: rect normalizado + Director compartido (ADR-0006)
+
+**Decisión**: los overlays de imagen se modelan como `ImageOverlay` con **rect
+normalizado** (x, y, width; altura por aspect del PNG) en espacio del frame de salida,
+opacidad, ventana de tiempo y z-order. La posición se persiste en el project y se
+compone dentro de `Director.preview_frame` — el mismo camino que usa el render
+(ADR-0001 Pattern A) ⇒ **paridad píxel a píxel** (SC-E25) sin sincronización extra.
+
+Los campos legacy `logo_*` se leen para sintetizar `images[0]` y se reescriben al
+guardar (migración con salida visual idéntica, SC-E26). El post-pass 9:16 recorta el
+master, por lo que los overlays fuera del crop se recortan por diseño.
+
+**Rationale**: coordenadas normalizadas = independencia de resolución y WYSIWYG
+estructural; el costo por frame es un alpha composite numpy (despreciable). El
+arrastre en la GUI (ADR-0002) solo escribe el rect normalizado.
+
+**Alternativas**: anchors fijos + escala (no dan posición libre), coordenadas en
+píxeles (dependen de resolución/formato), overlay por formato (futuro, ADR-0006
+"Revisit when").
+
 ## Transiciones de video: superposición, fades, barrido
 
 **Decisión**: en el Director (numpy), 4 transiciones + fades globales:

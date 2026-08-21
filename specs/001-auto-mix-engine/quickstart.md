@@ -13,6 +13,15 @@ suite verde previa.
    ```
 2. Proyecto de prueba con 3 clips (5s/4s/3s), crossfade 0.5s, texto "MIX", BGM tone,
    `sync_to_bpm: false` (sin audio real de música).
+3. Generar PNG de overlay con alfa y colocarlo en el project con rect normalizado
+   (ADR-0006):
+   ```bash
+   python3 -c "from PIL import Image; im=Image.new('RGBA',(200,100),(255,0,0,160)); im.save('/tmp/logo.png')"
+   ```
+   → `overlays.images: [{"path": "/tmp/logo.png", "x": 0.05, "y": 0.05, "width": 0.2,
+   "opacity": 1.0}]` → verificar el mismo rect en preview y en ambos MP4 (SC-E25);
+   y un project legacy con `logo_path/logo_position/logo_scale` → migra a `images[0]`
+   con salida idéntica (SC-E26).
 3. `python -m videoomatic doctor` → confirmar codec/hwaccel + backends de audio
    disponibles + license mode (ADR-0003).
 4. `python -m videoomatic analyze tone.wav --json` → verificar bpm+confianza,
