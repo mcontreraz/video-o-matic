@@ -14,6 +14,7 @@ from pathlib import Path
 
 from videoomatic.clip_analysis import (
     SampleConfig,
+    _scale_filter,
     analyzer_version,
     sample_clip,
 )
@@ -119,6 +120,48 @@ class TestSparseSampler(unittest.TestCase):
     def test_missing_source_raises(self):
         with self.assertRaises(FileNotFoundError):
             sample_clip(self.dir / "does-not-exist.mp4")
+
+    def test_visual_end_uses_full_bucket(self):
+        # review PR #3: a fully usable clip must report its complete range,
+        # not the last sample's timestamp
+        analysis = sample_clip(self.dir / "sharp.mp4")
+        self.assertAlmostEqual(analysis.visual_end_sec, analysis.duration_sec, delta=0.3)
+
+    def test_cache_respects_sample_config(self):
+        # review PR #3: a different SampleConfig must produce a different
+        # cache key (not the same cached samples)
+        cache = self.dir / "cache-cfg"
+        cache.mkdir()
+        a1 = sample_clip(self.dir / "sharp.mp4", cache_dir=cache)  # 250 ms
+        a2 = sample_clip(self.dir / "sharp.mp4", cache_dir=cache,
+                         config=SampleConfig(interval_sec=1.0))
+        self.assertNotEqual(a1.analyzer_version, a2.analyzer_version)
+        self.assertLess(len(a2.motion_envelope), len(a1.motion_envelope))
+        self.assertEqual(len(list(cache.glob("clip-*.json"))), 2)
+
+
+@unittest.skipUnless(_HAVE_FFMPEG, "ffmpeg/ffprobe required")
+class TestScaleFilter(unittest.TestCase):
+    def test_landscape_long_edge_capped(self):
+        # review PR #3: the cap applies to the long edge
+        _, w, h = _scale_filter(640, 360, 320)
+        self.assertLessEqual(max(w, h), 320)
+        self.assertEqual((w, h), (320, 180))
+
+    def test_portrait_long_edge_capped(self):
+        _, w, h = _scale_filter(360, 640, 320)
+        self.assertLessEqual(max(w, h), 320)
+        self.assertEqual((w, h), (180, 320))
+
+    def test_small_source_not_upscaled(self):
+        _, w, h = _scale_filter(160, 90, 320)
+        self.assertEqual((w, h), (160, 90))
+
+    def test_dimensions_are_even(self):
+        for width, height in ((639, 361), (361, 639), (100, 57)):
+            _, w, h = _scale_filter(width, height, 320)
+            self.assertEqual(w % 2, 0)
+            self.assertEqual(h % 2, 0)
 
 
 if __name__ == "__main__":

@@ -16,8 +16,11 @@ audio-driven scoring and semantic quality are post-MVP (P001).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,9 +53,32 @@ DARK_VISUAL_BOUND_THRESHOLD = 0.9  # dark_ratio above this = unusable lead/tail
 BOUNDARY_MOTION_THRESHOLD = 0.05   # motion peak above this = scene candidate
 
 
-def analyzer_version() -> str:
-    """Cache-relevant analyzer identity (ADR-0004 §7)."""
-    return f"clip-{METRICS_VERSION}-sampler-{SAMPLER_VERSION}"
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_version() -> str:
+    """FFmpeg version for the cache key (backend identity, ADR-0004 §7)."""
+    try:
+        out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
+        first = out.stdout.splitlines()[0] if out.stdout else "unknown"
+        parts = first.split()
+        return parts[2] if len(parts) > 2 else "unknown"
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return "unknown"
+
+
+def analyzer_version(config: SampleConfig | None = None) -> str:
+    """Cache-relevant analyzer identity (ADR-0004 §7).
+
+    Includes metric/sampler versions, a deterministic signature of the
+    effective `SampleConfig` and the FFmpeg backend version — a change in any
+    of them invalidates cached analysis.
+    """
+    cfg = config or SampleConfig()
+    cfg_sig = hashlib.sha256(
+        f"{cfg.max_long_edge}|{cfg.interval_sec}|"
+        f"{cfg.refine_window_sec}|{cfg.refine_rate_fps}".encode()
+    ).hexdigest()[:12]
+    return (f"clip-{METRICS_VERSION}-sampler-{SAMPLER_VERSION}"
+            f"-cfg-{cfg_sig}-ffmpeg-{_ffmpeg_version()}")
 
 
 def to_gray(frame: "np.ndarray") -> "np.ndarray":
@@ -166,14 +192,21 @@ class SampleConfig:
 
 
 def _scale_filter(width: int, height: int, max_long_edge: int) -> tuple[str, int, int]:
-    """ffmpeg scale expression + expected output (w, h) with even dims."""
-    if width >= height:
-        out_h = min(height, max_long_edge)
-        out_w = max(2, round(out_h * width / height / 2) * 2)
-        return f"scale=-2:{out_h}", out_w, out_h
-    out_w = min(width, max_long_edge)
-    out_h = max(2, round(out_w * height / width / 2) * 2)
-    return f"scale={out_w}:-2", out_w, out_h
+    """ffmpeg scale expression + expected output (w, h) with even dims.
+
+    The cap applies to the **long** edge: `max(out_w, out_h) <= max_long_edge`
+    (review PR #3). Aspect is preserved; dims are kept even.
+    """
+    if width >= height:  # landscape: long edge is the width
+        out_w = min(width, max_long_edge)
+        out_w = max(2, out_w - (out_w % 2))
+        out_h = max(2, round(out_w * height / width / 2) * 2)
+        return f"scale={out_w}:-2", out_w, out_h
+    # portrait: long edge is the height
+    out_h = min(height, max_long_edge)
+    out_h = max(2, out_h - (out_h % 2))
+    out_w = max(2, round(out_h * width / height / 2) * 2)
+    return f"scale=-2:{out_h}", out_w, out_h
 
 
 def _sample_coarse(source: Path, config: SampleConfig,
@@ -188,52 +221,73 @@ def _sample_coarse(source: Path, config: SampleConfig,
         "-vf", f"{scale},fps={fps:.4f}",
         "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     frame_bytes = out_w * out_h * 3
 
     times: list[float] = []
     motion: list[float] = []
     dark: list[float] = []
     sharp: list[float] = []
+    warnings: list[str] = []
     prev = None
     i = 0
-    try:
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
-            gray = to_gray(frame)
-            dark.append(dark_ratio(gray))
-            sharp.append(laplacian_variance(gray))
-            if prev is None:
-                motion.append(0.0)
-            else:
-                motion.append(frame_difference(to_gray(prev), gray))
-            prev = frame
-            times.append(round(i * config.interval_sec, 3))
-            i += 1
+    # stderr goes to a temp file so a chatty/corrupt source can never deadlock
+    # the reader (review PR #3); a wall-clock deadline guards slow decodes.
+    deadline = time.monotonic() + max(30.0, info.duration_sec * 2.0 + 30.0)
+    timed_out = False
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    break
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
+                gray = to_gray(frame)
+                dark.append(dark_ratio(gray))
+                sharp.append(laplacian_variance(gray))
+                if prev is None:
+                    motion.append(0.0)
+                else:
+                    motion.append(frame_difference(to_gray(prev), gray))
+                prev = frame
+                times.append(round(i * config.interval_sec, 3))
+                i += 1
+        finally:
+            proc.stdout.close()
+        if timed_out:
+            proc.terminate()
         proc.wait()
-        stderr = proc.stderr.read().decode(errors="replace").strip()
-    finally:
-        proc.stdout.close()
-        proc.stderr.close()
-    warnings: list[str] = []
+        errf.seek(0)
+        stderr = errf.read().decode(errors="replace").strip()
+    if timed_out:
+        warnings.append("sampling timed out; partial results")
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg sampling failed ({source}): {stderr[:300]}")
-    if stderr:
+        if not times:
+            raise RuntimeError(f"ffmpeg sampling failed ({source}): {stderr[:300]}")
+        warnings.append(f"decode failure (rc={proc.returncode}): {stderr[:300]}")
+    elif stderr:
         warnings.append(f"decode warnings: {stderr[:300]}")
     return times, motion, dark, sharp, warnings
 
 
 def _visual_bounds(dark: list[float], times: list[float], duration_sec: float,
-                   warnings: list[str]) -> tuple[float, float]:
-    """First/last timestamp with a usable (non-near-black) frame."""
+                   interval_sec: float, warnings: list[str]) -> tuple[float, float]:
+    """First/last usable (non-near-black) bounds, bucket-aligned (review PR #3).
+
+    The end is the **end of the last usable sample's bucket**
+    (`last + interval_sec`, clamped to the source duration) so a fully usable
+    clip reports its complete range instead of losing the final interval.
+    """
     usable = [t for t, d in zip(times, dark) if d < DARK_VISUAL_BOUND_THRESHOLD]
     if not usable:
         warnings.append("no usable (non-black) visual content found")
         return 0.0, duration_sec
-    return usable[0], usable[-1]
+    start = usable[0]
+    end = min(usable[-1] + interval_sec, duration_sec)
+    return start, end
 
 
 def _refine_boundaries(source: Path, config: SampleConfig, info,
@@ -263,26 +317,30 @@ def _refine_boundaries(source: Path, config: SampleConfig, info,
             "-vf", f"{scale},fps={config.refine_rate_fps}",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
         ]
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError:
-            return tuple()
+        # stderr to a temp file (no deadlock); boundaries are optional
+        # heuristics, so a failed window is skipped, not fatal (review PR #3).
         frame_bytes = out_w * out_h * 3
-        prev = None
-        dense_motion: list[float] = []
-        try:
-            while True:
-                buf = proc.stdout.read(frame_bytes)
-                if len(buf) < frame_bytes:
-                    break
-                frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
-                if prev is not None:
-                    dense_motion.append(frame_difference(to_gray(prev), to_gray(frame)))
-                prev = frame
-            proc.wait()
-        finally:
-            proc.stdout.close()
-            proc.stderr.close()
+        with tempfile.TemporaryFile() as errf:
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+            except OSError:
+                return tuple()
+            prev = None
+            dense_motion: list[float] = []
+            try:
+                while True:
+                    buf = proc.stdout.read(frame_bytes)
+                    if len(buf) < frame_bytes:
+                        break
+                    frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
+                    if prev is not None:
+                        dense_motion.append(frame_difference(to_gray(prev), to_gray(frame)))
+                    prev = frame
+                proc.wait()
+            finally:
+                proc.stdout.close()
+            if proc.returncode != 0:
+                continue  # window failed → skip; boundaries are best-effort
         for j in range(1, len(dense_motion) - 1):
             if (dense_motion[j] > BOUNDARY_MOTION_THRESHOLD
                     and dense_motion[j] >= dense_motion[j - 1]
@@ -337,7 +395,7 @@ def sample_clip(source: str | Path, config: SampleConfig | None = None,
         raise FileNotFoundError(f"cannot probe source (ffprobe unavailable?): {src}")
 
     fingerprint = _fast_fingerprint(src)
-    version = analyzer_version()
+    version = analyzer_version(config)
     if cache_dir is not None:
         cache_path = _cache_path(Path(cache_dir), fingerprint, version)
         cached = _load_cached(cache_path)
@@ -347,7 +405,8 @@ def sample_clip(source: str | Path, config: SampleConfig | None = None,
     times, motion, dark, sharp, warnings = _sample_coarse(src, config, info)
     if not times:
         raise RuntimeError(f"no frames decoded from {src} (decode failed?)")
-    visual_start, visual_end = _visual_bounds(dark, times, info.duration_sec, warnings)
+    visual_start, visual_end = _visual_bounds(dark, times, info.duration_sec,
+                                               config.interval_sec, warnings)
     scene_boundaries = _refine_boundaries(src, config, info, times, motion)
     if not info.has_audio:
         warnings.append("source has no audio stream (audible bounds set to full range)")
