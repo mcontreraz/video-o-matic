@@ -1,5 +1,26 @@
 # Research — Motor de render
 
+## Adopción de ADR-0003 (tramos 1/2)
+
+**Decisión**: el audio se rige por [ADR-0003](../doc/ADR-0003-high-fidelity-audio-automix.md).
+Ejecución en dos tramos:
+
+- **Tramo 1 (core, este spec)**: protocolo de análisis + backend librosa (con
+  key-profile correlation y confianza) + probe EBU R128 (ffmpeg `ebur128`/`loudnorm`)
+  + `mix_planner.py` puro/determinista (scoring frase/downbeat/key/loudness, caps
+  6% tempo / 2 semitonos) + mix float32 (equal-power, ganancia desde LUFS, ceiling
+  -1 dBTP, AAC una vez) + `atempo`/`librosa.pitch_shift` como transformación interina
+  explícita.
+- **Tramo 2 (opcional, license-gated)**: Pedalboard/Rubber Band como transformación
+  combinada preferida (una sola llamada tempo+pitch, `high_quality=True`), con
+  cadena de fallback observable (Pedalboard → ffmpeg `rubberband` → `atempo` → sin
+  transformación + warning) y failure-mode tests (pedalboard tiene issues conocidos:
+  [#267](https://github.com/spotify/pedalboard/issues/267), [#340](https://github.com/spotify/pedalboard/issues/340)).
+
+**Rationale**: el core es distributable sin restricciones GPL; la calidad DSP es un
+upgrade opcional detrás del mismo protocolo. Modo estricto falla antes de render si la
+calidad no se puede honrar; best-effort registra la degradación (FR-E20).
+
 ## Modelo de timeline: secuencial con ventana centrada en el corte (hallazgo #1)
 
 **Decisión**: el timeline es **secuencial** — el clip i+1 inicia cuando termina el i
@@ -14,32 +35,43 @@ total y desplaza todos los cortes posteriores, complicando el beat grid.
 **Alternativas**: solape con reducción de duración (rechazada); ventana `[C, C+td]`
 (asimétrica, rechazada por asimetría visual).
 
-## Detección de key: Krumhansl-Schmuckler sobre chroma (hallazgo #2)
+## Detección de key: key-profile correlation sobre chroma (ADR-0003, hallazgo #2)
 
 **Decisión**: librosa **no expone `estimate_key`** en su API documentada (verificado);
 la key se implementa en `analysis._estimate_key(chroma)` sobre
-`librosa.feature.chroma_cqt` con perfiles Krumhansl-Schmuckler (mayor/menor) —
-correlación de Pearson sobre los 12 bins y elección del máximo. Sin dependencia
-nueva; testable con escalas sintéticas.
+`librosa.feature.chroma_cqt` con **perfiles Krumhansl-Schmuckler** (mayor/menor) —
+correlación de Pearson sobre los 12 bins, devolviendo `KeyEstimate(tonic, mode,
+confidence)`. Sin dependencia nueva; testable con escalas sintéticas. Un análisis
+incierto produce `confidence` baja — el planner la respeta (desactiva pitch-shift,
+elige corte limpio/fade corto en vez de forzar beatmatch).
 
-**Rationale**: patrón estándar de la comunidad (vgi-audio, coda) sobre features de
-librosa; evita una dependencia extra solo para key.
+**Alternativas**: `librosa.estimate_key` (no existe — corregido), essentia `key`
+(AGPL, opcional detrás del protocolo), heurísticas de energía por bin (menos precisas).
 
-**Alternativas**: `librosa.estimate_key` (no existe en la API — corregido), essentia
-`key` (dependencia pesada), heurísticas de energía por bin (menos precisas).
+## Análisis de audio: protocolo + librosa como backend por defecto + cache
 
-## Sync A/V: estirar audio Y video con el mismo ratio (hallazgo #4)
+**Decisión**: `analysis.py` expone un **protocolo de analizador**; el backend por
+defecto usa librosa ≥ 0.10 (beat map desde timestamps reales, onsets, phrases,
+chroma, waveform downsampled, audible start/end). aubio solo como fallback de BPM;
+essentia opcional detrás del protocolo (AGPL). Los datos no disponibles se representan
+con baja confianza, nunca fabricados.
 
-**Decisión**: `sync_clip_audio_to_bpm` estira el audio (`atempo`) **y** el video
-(`setpts=PTS/ratio`) del clip con el mismo ratio `target_bpm / source_bpm`; la
-duración efectiva del clip pasa a `duration_sec / ratio` y el `Plan` la usa.
+**Cache (FR-E19)**: resultados cacheados atómicamente con fingerprint del contenido +
+schema version + backend version; un cache de otro backend/versión no se reutiliza.
 
-**Rationale**: atempo cambia la duración del audio; estirar solo audio desincronizaría
-A/V (hallazgo #4). Estirar ambos mantiene el sync y el clip "juega" a la velocidad del
-tempo objetivo (ratio 0.5–2.0 por instancia; encadenar para ratios mayores).
+**Alternativas**: aubio solo (sin key/chroma), essentia como default (peso + AGPL).
 
-**Alternativas**: solo audio (desync), loop/pad del audio al largo original (artificios
-de ritmo), recorte del video al nuevo largo (pierde contenido).
+## Sync A/V: segmento media vinculado con caps (ADR-0003, hallazgo #4)
+
+**Decisión**: la corrección de tempo del `TransitionPlan` aplica al **segmento media
+vinculado** (audio Y video) con **reloj de muestras** (48 kHz integer) vs **frames**
+(FPS del perfil) y **cap del 6%** por defecto; `harmonize_to_key` puede cambiar pitch
+sin cambiar duración. El usuario que quiera timing de video intacto debe mutear el
+clip o desactivar el sync (ADR-0003 §5). El redondeo se registra en el plan para que
+preview y render reproduzcan exactamente los mismos índices.
+
+**Alternativas**: solo audio (desync), loop/pad del audio (artificios de ritmo),
+recorte del video (pierde contenido).
 
 ## Cortes beats + picos: tie-break, nunca fuera del grid (hallazgo #5)
 
@@ -47,20 +79,32 @@ de ritmo), recorte del video al nuevo largo (pierde contenido).
 **desempate** entre beats candidatos dentro de ±½ beat del snap — el beat con onset
 gana; si no hay onset cercano, se usa el beat más cercano.
 
-**Rationale**: elimina la ambigüedad de FR-E16 ("beat prefiriendo picos" vs "moverlo
-al onset"); la regla central (cortes en beats) nunca se rompe (SC-E13 = refinamiento
-de SC-E10, no contradicción).
+**Rationale**: elimina la ambigüedad de FR-E16; la regla central (cortes en beats)
+nunca se rompe (SC-E13 = refinamiento de SC-E10, no contradicción).
 
-## Mix de audio: una pasada que escribe el WAV maestro en el workspace (hallazgo #7)
+## Mix de audio: float32, loudness EBU R128, AAC una vez (ADR-0003, hallazgo #7)
 
-**Decisión**: el filter graph (`adelay`/`volume`/`amix`/`loudnorm`) corre **una vez**
-y escribe `master.wav` en el `TempWorkspace`; el encoder lo muxea desde ese archivo.
-Nada de mezcla "en vivo" al pipe: los contratos de `audio.py`, `encoder.py` y
-`data-model.md` quedan consistentes (WAV intermedio como único contrato).
+**Decisión**: el mix opera en **float32 a 48 kHz** — una decodificación por fuente, a
+lo sumo una transformación combinada por segmento, crossfade **equal-power** por
+defecto, EQ complementaria de graves durante solape musical, **ganancia desde loudness
+integrated** (no peak por pista), **ceiling -1 dBTP**, objetivo **-14 LUFS**
+(configurable por perfil), PCM lossless solo como intermedio inevitable (`master.wav`
+en el TempWorkspace), **AAC exactamente una vez** en el mux final (FR-E18).
 
-**Rationale**: mux desde archivo es robusto y sample-accurate; elimina la
-contradicción documental (research decía "sin WAV temporal" mientras el código
-esperaba uno).
+**Rationale**: cierra la contradicción previa (research decía "sin WAV temp" mientras
+el código esperaba uno) y adopta el estándar de loudness de streaming; sample peak
+dBFS ≠ true peak dBTP.
+
+## DSP: tramo 1 `atempo`/`librosa` interino, tramo 2 Pedalboard preferido (FR-E20)
+
+**Decisión**: cadena de backends explícita y observable — Pedalboard/Rubber Band
+(tramo 2, combinado tempo+pitch en una llamada) → ffmpeg `rubberband` → `atempo`
+(tramo 1, tempo-only) → sin transformación con warning. El pitch nunca cae
+silenciosamente en `asetrate` (cambia duración). Modo estricto falla antes de render;
+best-effort registra la degradación en el resultado.
+
+**Rationale**: ffmpeg ya está en la cadena para el core distributable; Pedalboard da
+calidad superior pero es GPLv3-gated (ADR-0003 §8).
 
 ## Publicación transaccional: commit con backup/rollback (hallazgo #6)
 
@@ -72,47 +116,8 @@ cualquier fallo, restaurar `.baks` y borrar publicados → `.bak` se eliminan so
 **Rationale**: SC-E07 (el usuario nunca ve un set parcial ni pierde salidas previas);
 espeja el patrón de chroma-tv (backup + restauración).
 
-**Alternativas**: publicación por directorio (carpeta por render, cambia el contrato
-de nombres), manifest de consistencia (más estado que mantener).
-
-## Análisis de audio: librosa como capa única (vs aubio / essentia)
-
-**Decisión**: `analysis.py` usa **librosa ≥ 0.10.1** como capa única: `beat_track`
-(BPM/beats), `onset_detect` (picos), `estimate_key` (tonalidad) y waveform desde
-`librosa.load`. `aubio` queda solo como fallback de BPM (no cubre key/chroma).
-
-**Rationale**: una dependencia cubre las 5 necesidades (BPM, beats, picos, waveform,
-key) con una API coherente; aubio es más rápido pero incompleto; essentia agrega peso
-sin ganancia real para este alcance.
-
-**Alternativas**: aubio solo (falta key), essentia (más lento de instalar, APIs duras),
-librosa+pydub (redundante).
-
-## Time-stretch preservando key: ffmpeg `atempo` vs librosa `time_stretch`
-
-**Decisión**: el sync de audio de clips al BPM de la música (`sync_clip_audio_to_bpm`)
-usa **ffmpeg `atempo`** (time-stretch con pitch intacto, ratio 0.5–2.0 por instancia;
-se encadena para ratios mayores) **junto con `setpts` en el video** (mismo ratio —
-ver "Sync A/V" arriba).
-
-**Rationale**: ffmpeg ya está en la cadena (sin dependencia nueva), es sample-accurate
-y preserva la tonalidad — exactamente "aumentar tempo con key". El ratio se calcula
-como `target_bpm / source_bpm` (source_bpm detectado si no se pasa).
-
-**Alternativas**: `librosa.effects.time_stretch` (phase vocoder en CPU, calidad ok pero
-costo y fuera de la cadena ffmpeg).
-
-## Pitch-shift preservando tempo: librosa `pitch_shift` (armonización)
-
-**Decisión**: `harmonize_to_key` usa **`librosa.effects.pitch_shift`** con `n_steps`
-en semitonos entre la key detectada y la key objetivo de la música (círculo de
-quintas para elegir la más cercana).
-
-**Rationale**: semitone-accurate y preserva el tempo; es pre-procesamiento del audio
-del clip (una vez por clip), no por frame.
-
-**Alternativas**: ffmpeg `asetrate + aresample` (cambio de pitch crudo, resamplea y
-cambia duración), librubberband (depende del build de ffmpeg).
+**Alternativas**: publicación por directorio (cambia el contrato de nombres),
+manifest de consistencia (más estado que mantener).
 
 ## Transiciones de video: superposición, fades, barrido
 
@@ -129,7 +134,8 @@ cambia duración), librubberband (depende del build de ffmpeg).
   sin implementar en esta iteración (no es parte de las "básicas").
 
 **Rationale**: ADR-0001 Pattern A — numpy dentro del Director mantiene preview==render
-(SC-E03). Todas comparten la firma `blend(outgoing, incoming, p)`.
+(SC-E03). Las curvas visuales son independientes de las curvas de audio, pero ambas
+viven en el mismo `TransitionPlan`/timeline del Director (ADR-0003 §7).
 
 **Alternativas**: `xfade`/`gegl` de FFmpeg post-proceso (rompe SC-E03); slide con
 geometry (futuro).
@@ -142,42 +148,24 @@ numpy (BGR) de forma *streaming*.
 
 **Rationale**: consistente con chroma-tv Pattern C y con `hardware.py` (hwaccel
 videotoolbox/d3d11va/vaapi con fallback); OpenCV no tiene backend de hw decode
-portable y `cv2.VideoCapture` no expone hwaccel de forma fiable multi-plataforma.
+portable.
 
 **Alternativas**: cv2.VideoCapture (simple, sin hw), PyAV (rechazado en ADR-0001).
 
 ## Almacenamiento intermedio del trim: frames en vivo vs temp MP4
 
 **Decisión**: `extract_segment` devuelve un **generador de frames** (sin archivo
-intermedio) en el flujo normal; la variante `out_path` escribe un temp MP4 solo
-cuando un consumidor lo pide (ej. preview de segmento).
+intermedio) en el flujo normal; la salida (encode/preview) es responsabilidad del
+`FrameWriter`, nunca del trimmer (hallazgo #3 cerrado).
 
-**Rationale**: memoria acotada (SC-E09) y cero I/O intermedio; el composer consume
-el generador directamente.
-
-**Alternativas**: temp MP4 por clip (más I/O y disco, útil solo para reuso).
+**Rationale**: memoria acotada (SC-E09) y cero I/O intermedio.
 
 ## Transiciones: numpy en el Director vs xfade de FFmpeg post-proceso
 
-**Decisión**: blends implementados en numpy dentro de `Director.preview_frame`
-(crossfade/fade-to-black/wipe/slide con alpha/geometry).
+**Decisión**: blends implementados en numpy dentro de `Director.preview_frame`.
 
-**Rationale**: ADR-0001 Pattern A — preview y render comparten la misma
-composición; xfade post-proceso rompería la paridad preview=render.
-
-**Alternativas**: filtro `xfade` en el encode (rompe SC-E03).
-
-## Mix de audio: filter graph de FFmpeg en una pasada vs pydub
-
-**Decisión**: el mix maestro se construye con un solo `filter_complex` de FFmpeg
-(`adelay`, `volume` para ducking, `amix` sin normalizar, `loudnorm` a -1 dBFS),
-sample-accurate y sin WAV temporal en el flujo normal.
-
-**Rationale**: pydub delega en FFmpeg de todas formas (round-trips extra);
-`amix`/`adelay` dan delays exactos a nivel de muestra; menos archivos temporales
-(SC-E07). pydub queda como utilidad de pre-procesamiento de VO.
-
-**Alternativas**: pydub + temp WAV (doc original; más I/O, delays menos exactos).
+**Rationale**: ADR-0001 Pattern A — preview y render comparten la misma composición;
+xfade post-proceso rompería la paridad preview=render (SC-E03).
 
 ## Multi-formato: master único + post-pass vs re-render por formato
 
@@ -187,23 +175,10 @@ como post-pass de FFmpeg, la salida 9:16 se obtiene con center-crop
 
 **Rationale**: mitad del costo de composición; el crop es determinista (SC-E08).
 
-**Alternativas**: segunda pasada completa del Director por formato (más costo, más
-flexibilidad futura de reframing inteligente).
-
-## Publicación atómica multi-archivo
-
-**Decisión**: el render escribe ambos formatos en el workspace temporal y publica con
-**commit + backup/rollback** (`publish_all`, ver decisión "Publicación transaccional"):
-solo si ambos formatos tuvieron éxito; si uno falla, ninguno se publica y los previos
-se restauran desde `.bak`.
-
-**Rationale**: SC-E07; el usuario nunca ve un set parcial de formatos.
-
 ## Cancelación y progreso
 
 **Decisión**: `threading.Event` de cancelación chequeado por frame + callback
 `RenderEvent` con progreso 0–100 (basado en frames). El writer recibe la cancelación
-y aborta el pipe FFmpeg.
+y aborta el pipe FFmpeg. El GUI encolará los eventos (ADR-0002).
 
-**Rationale**: patrón chroma-tv (worker + cola); el GUI encolará los eventos
-(ADR-0002).
+**Rationale**: patrón chroma-tv (worker + cola).

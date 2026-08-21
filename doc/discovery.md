@@ -6,6 +6,8 @@
 - **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21); web UI and Tkinter recorded as rejected
 - **Audio decision**: ADR-0003 — sample-accurate, high-fidelity automix with
   deterministic analysis/planning and Pedalboard/Rubber Band DSP (2026-08-21)
+- **Clip-selection decision**: ADR-0004 — automatically choose usable source
+  regions without adding mandatory controls (2026-08-21)
 
 ### Documents
 
@@ -14,6 +16,8 @@
 - [ADR-0003 — High-fidelity audio automix](ADR-0003-high-fidelity-audio-automix.md)
   (Mixxx-inspired analysis/planning, sample clock, Pedalboard/Rubber Band DSP,
   loudness and license gate)
+- [ADR-0004 — Automatic usable clip regions](ADR-0004-automatic-usable-clip-regions.md)
+  (sparse clip analysis, deterministic range selection and simple UX)
 
 ---
 

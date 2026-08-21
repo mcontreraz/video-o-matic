@@ -18,6 +18,13 @@ BPM), `overlays` (texto/logo), `audio` (mix VO + ducking + BGM + normalización)
 El análisis de audio (BPM → `AudioAnalysis` completo: waveform, picos, key) SÍ está
 en alcance y expande el `bpm.py` actual a una capa de análisis única (`analysis.py`).
 
+**El audio se rige por [ADR-0003](../doc/ADR-0003-high-fidelity-audio-automix.md)**:
+análisis / planificación / ejecución separados, `TransitionPlan` persistido, reloj
+de muestras vs frames, loudness EBU R128 (-14 LUFS, -1 dBTP) y gate de licencia.
+Este spec implementa el **tramo 1** (core): analysis + `mix_planner` + `atempo` /
+`librosa` + `loudnorm`. El **tramo 2** (Pedalboard/Rubber Band) es opcional y
+license-gated, detrás del mismo protocolo.
+
 ## User Stories & Testing *(mandatory)*
 
 ### User Story E1 - Extraer clips exactos (Priority: P1)
@@ -145,27 +152,33 @@ frame para el mismo t, y que el render sea cancelable con progreso.
 
 ### User Story E7 - Análisis de audio: waveform, picos, key y sync (Priority: P1)
 
-Como usuario musical, quiero que el motor analice la música (BPM, beats, picos,
-waveform, **tonalidad**) y que el audio de los clips se **sincronice al BPM** de la
-música (beat-matching) y/o se **armonice a su key**, sin distorsionar el otro eje.
+Como usuario musical, quiero que el motor analice la música con **confianza y
+mediciones reales** (BPM variable, beats, picos, phrases, waveform, tonalidad,
+loudness) y que el audio de los clips se **sincronice al BPM** de la música
+(beat-matching) y/o se **armonice a su key**, de forma conservadora (caps) y sin
+romper A/V (ADR-0003).
 
 **Why**: un mix musical suena "pegado" cuando los clips calzan con el tempo y la
-tonalidad de la música.
+tonalidad de la música — sin forzar beatmatches falsos.
 
-**Independent Test**: tonos sintéticos de BPM y frecuencia conocidos → verificar
-`AudioAnalysis` (bpm, onsets, key) y transformaciones (atempo preserva pitch;
-pitch-shift preserva tempo).
+**Independent Test**: tonos/clicks sintéticos de BPM y frecuencia conocidos →
+verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
+`TransitionPlan` (caps, fases ≤10 ms, A/V sync).
 
 **Acceptance Scenarios**:
 
 1. **Given** una pista de música, **When** se ejecuta `analyze_audio()`, **Then** se
-   obtienen bpm, beats, downbeats, onsets (picos), waveform downsampled y key.
-2. **Given** `sync_clip_audio_to_bpm`, **When** se renderiza, **Then** el audio de cada
-   clip se time-stretchea al BPM de la música **sin cambiar su tonalidad**.
-3. **Given** `harmonize_to_key`, **When** se renderiza, **Then** la tonalidad del audio
-   de cada clip se ajusta a la key de la música **sin cambiar el tempo**.
+   obtienen bpm+confianza, beat map desde timestamps, downbeats, onsets, phrases,
+   waveform downsampled, `KeyEstimate` (tonic/mode/confidence) y loudness
+   (LUFS + true peak).
+2. **Given** `sync_clip_audio_to_bpm`, **When** se planifica, **Then** el `TransitionPlan`
+   aplica el tempo al **segmento media vinculado** (audio+video) con cap del 6% y A/V
+   en sync dentro de un frame; con confianza baja elige corte limpio o fade corto.
+3. **Given** `harmonize_to_key`, **When** se planifica, **Then** el pitch-shift aplica
+   con cap de 2 semitonos y se desactiva si la confianza de key es baja; el tempo se
+   preserva.
 4. **Given** beats y picos detectados, **When** se planifican cortes, **Then** los
-   cortes caen en beats **prefiriendo picos cercanos** (SC-E13).
+   cortes caen en beats (tie-break con onsets, nunca fuera del grid — FR-E16).
 
 ## Requirements *(mandatory)*
 
@@ -186,6 +199,17 @@ pitch-shift preserva tempo).
   `TRANSITION_KINDS` para compatibilidad, sin implementar en esta iteración).
 - **FR-E17**: El master MUST aplicar fades globales de entrada/salida
   (`fade_in_sec`/`fade_out_sec` del project) fundiendo desde/a negro en los bordes.
+- **FR-E18**: El mix maestro MUST operar en float32 (PCM lossless solo como
+  intermedio inevitable), ganancia desde **loudness integrated**, crossfade
+  equal-power por defecto, **ceiling -1 dBTP** y objetivo de **-14 LUFS** integrados
+  (configurable por perfil); AAC se codifica exactamente **una vez** en el mux final.
+- **FR-E19**: Análisis y planificación MUST ser deterministas y cacheados con
+  fingerprint del contenido + schema version + backend version (un cache de otro
+  backend/versión no se reutiliza).
+- **FR-E20**: La cadena de backends DSP MUST ser explícita y observable (ADR-0003):
+  Pedalboard/Rubber Band (tramo 2) → ffmpeg `rubberband` → `atempo` (tramo 1) → sin
+  transformación con warning. El modo estricto falla antes de renderizar si la
+  calidad no puede honrarse; el best-effort registra la degradación en el resultado.
 - **FR-E06**: Los overlays MUST componer texto (PIL → numpy RGBA) y logo (PNG alfa)
   por frame con posiciones y `text_duration_sec`.
 - **FR-E07**: El mix de audio MUST concatenar audio de clips, aplicar intro/outro VO
@@ -202,16 +226,22 @@ pitch-shift preserva tempo).
   (mismo Director).
 - **FR-E12**: El render MUST ser cancelable (threading.Event) con callback de progreso
   0–100 y memoria acotada (streaming, sin buffer completo).
-- **FR-E13**: El análisis MUST producir `AudioAnalysis` (bpm, beats, downbeats,
-  onsets/picos, waveform downsampled para UI, key) vía librosa; aubio solo como
-  fallback de BPM.
-- **FR-E14**: Con `sync_clip_audio_to_bpm`, el audio Y el video de cada clip MUST
-  time-stretchearse al BPM de la música con el **mismo ratio** (ffmpeg `atempo` +
-  `setpts`): el pitch se preserva, A/V permanecen sincronizados, y la duración
-  efectiva del clip cambia por el ratio — el `Plan` usa esa duración (hallazgo #4
-  cerrado).
-- **FR-E15**: Con `harmonize_to_key`, el audio de cada clip MUST pitch-shiftearse a
-  la key detectada de la música **preservando el tempo** (librosa `pitch_shift`).
+- **FR-E13**: El análisis MUST producir `AudioAnalysis` completo (ADR-0003): bpm con
+  confianza, beat map desde timestamps reales (no tempo constante), downbeats,
+  onsets, phrase boundaries, waveform downsampled, `KeyEstimate` (tonic/mode/
+  confidence vía key-profile correlation sobre chroma — **nunca
+  `librosa.estimate_key`**), loudness integrated (EBU R128), true peak, audible
+  start/end. Backend por defecto: librosa; aubio solo fallback de BPM; lo no
+  disponible se representa como baja confianza, nunca fabricado.
+- **FR-E14**: Con `sync_clip_audio_to_bpm`, la corrección de tempo se planifica en
+  `mix_planner.py` (puro/determinista) con **cap del 6% por defecto** y aplica al
+  **segmento media vinculado** (audio Y video — reloj de muestras ADR-0003): A/V
+  sincronizados dentro de un frame; con confianza baja el plan elige corte limpio o
+  fade corto en vez de forzar un beatmatch.
+- **FR-E15**: Con `harmonize_to_key`, el pitch-shift se planifica con **cap de 2
+  semitonos** y se desactiva si la confianza de key está bajo el umbral configurado;
+  preserva el tempo. Tramo 1: `librosa.pitch_shift` como interino explícito; tramo 2:
+  Pedalboard/Rubber Band preferido (ADR-0003).
 - **FR-E16**: Los cortes MUST caer **siempre en el beat grid** (SC-E10). Los
   picos/onsets solo **desempatan** entre beats candidatos dentro de la tolerancia de
   snap (ej. ±½ beat) — nunca mueven un corte fuera del grid (hallazgo #5 cerrado).
@@ -239,23 +269,32 @@ pitch-shift preserva tempo).
 - **SC-E08**: La salida 9:16 equivale al center-crop (656,0,607,1080) del master.
 - **SC-E09**: El pico de memoria se mantiene acotado (streaming) para 20+ clips.
 - **SC-E10**: Con `sync_to_bpm`, cada corte cae en un beat (tolerancia 1 frame).
-- **SC-E11**: `time_stretch` al BPM objetivo: tempo ±1% del objetivo, pitch sin cambio
-  medible; duración efectiva del clip = original/ratio; A/V sincronizados (el video
-  usa el mismo ratio con `setpts`).
-- **SC-E12**: `pitch_shift` a la key objetivo: key ±1 semitono, tempo sin cambio.
+- **SC-E11**: Tempo solicitado dentro de 1%; drift de pitch ≤ 10 cents cuando el pitch
+  se mantiene; A/V vinculados sincronizados dentro de un frame de salida.
+- **SC-E12**: Pitch shift solicitado dentro de 10 cents; drift de duración ≤ un bloque
+  de audio cuando el tempo se mantiene.
 - **SC-E13**: Cada corte cae en un beat (SC-E10); con picos disponibles, el snap
   prefiere el beat con onset dentro de ±½ beat (tie-break, nunca fuera del grid).
 - **SC-E14**: Con fades globales configurados, el master funde desde negro en t=0
   (p=0) y a negro en `total - fade_out_sec` (p=0), con `fade_in_sec`/`fade_out_sec`.
+- **SC-E15**: Con confianza alta, el error de fase beat/downbeat de las transiciones es
+  ≤ 10 ms.
+- **SC-E16**: La loudness integrada final está dentro de 0.5 LU del objetivo y el true
+  peak no excede -1 dBTP.
+- **SC-E17**: Análisis y planificación repetidos son deterministas y cache-versioned;
+  preview y render consumen el mismo `TransitionPlan` persistido.
 
 ## Assumptions
 
 - Fuentes locales accesibles; espacio suficiente en disco.
 - FFmpeg/ffprobe disponibles (doctor verifica; si no, el render falla con mensaje claro).
 - El audio de BPM se detecta sobre el archivo de música/BGM del project.
-- **librosa ≥ 0.10** para `chroma_cqt`; la detección de key se implementa sobre chroma
-  (perfiles Krumhansl-Schmuckler) — librosa **no expone `estimate_key`** (hallazgo #2
-  cerrado); aubio solo fallback de BPM.
+- **librosa ≥ 0.10** para `chroma_cqt`; key vía key-profile correlation
+  (Krumhansl-Schmuckler) — librosa **no expone `estimate_key`**; aubio solo fallback
+  de BPM.
+- El audio se rige por ADR-0003; este spec implementa el **tramo 1** (core):
+  analysis + `mix_planner` + `atempo`/`librosa` + `loudnorm`; Pedalboard/Rubber Band
+  (tramo 2) es opcional, GPLv3-gated, detrás del mismo protocolo.
 - El sync/armonización aplican al **audio de los clips** (no al video); son flags
   opcionales del project (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
 - La preview GUI (ADR-0002) consumirá `preview_frame` — el contrato Director no cambia.

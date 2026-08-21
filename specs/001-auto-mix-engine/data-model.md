@@ -27,15 +27,66 @@ los snaps de BPM en posiciones acumuladas predecibles (SC-E10).
 Todos entran en `persistence` (to/from dict, defaults tolerantes → carga sin romper
 proyectos previos).
 
-## AudioAnalysis (análisis completo del audio)
+## AudioAnalysis + contratos de análisis (ADR-0003)
 
-Producido por `analysis.analyze_audio()` (extiende `bpm.py`):
+Contratos frozen en `models.py` (tuples, nunca listas mutables):
 
-- `duration_sec`, `sample_rate`.
-- `bpm`, `beats_sec`, `downbeats_sec` (de `bpm.py`/librosa).
-- `onsets_sec`: picos/transients (`librosa.onset.onset_detect`) — candidatos de corte.
-- `waveform`: envelope downsampled (RMS por columna, `waveform_points`) para la UI.
-- `key: str | None` — `librosa.estimate_key` (ej. "C major"), None si no detectable.
+```python
+@dataclass(frozen=True)
+class KeyEstimate:
+    tonic: str | None          # "C", "G#"... None si no detectable
+    mode: str | None           # "major" | "minor" | None
+    confidence: float          # 0..1
+
+@dataclass(frozen=True)
+class AudioAnalysis:
+    duration_sec: float
+    sample_rate: int
+    bpm: float | None
+    tempo_confidence: float
+    beats_sec: tuple[float, ...]          # beat map desde timestamps reales
+    downbeats_sec: tuple[float, ...]
+    onsets_sec: tuple[float, ...]
+    phrase_boundaries_sec: tuple[float, ...]
+    waveform: tuple[float, ...]           # envelope downsampled para la UI
+    key: KeyEstimate
+    integrated_lufs: float | None         # EBU R128
+    true_peak_dbtp: float | None
+    audible_start_sec: float
+    audible_end_sec: float
+    backend: str                          # "librosa" | "aubio" | "essentia"
+    backend_version: str
+```
+
+`BeatInfo` (bpm.py) queda como **vista de compatibilidad**; el planning nuevo consume
+`AudioAnalysis`. Cache de análisis: fingerprint del contenido + schema version +
+backend version (FR-E19); un cache de otro backend/versión no se reutiliza.
+
+## TransitionPlan (mix_planner.py — puro, determinista, persistido)
+
+```python
+@dataclass(frozen=True)
+class TransitionPlan:
+    outgoing_index: int
+    incoming_index: int
+    outgoing_start_sec: float
+    incoming_start_sec: float
+    duration_sec: float
+    duration_bars: int
+    tempo_ratio: float        # cap 6% por defecto
+    pitch_shift_semitones: float   # cap 2 semitonos; 0 si key incierta
+    gain_out_db: float
+    gain_in_db: float
+    curve: str                # "equal-power" por defecto
+    confidence: float
+    notes: tuple[str, ...] = ()
+```
+
+**Reloj de muestras vs frames (ADR-0003)**: el audio usa posiciones de muestra enteras
+a 48 kHz canónicos; el video usa posiciones de frame enteras al FPS del perfil. Los
+segundos son solo representación de intercambio. Beats/fades de audio se redondean
+una vez a índices de muestra; los cortes visuales se redondean al frame más cercano;
+el planner registra los redondeos para que preview y render los reproduzcan igual.
 
 ## SegmentPlan
 
@@ -101,17 +152,22 @@ render; la UI lo encola — ADR-0002).
   Dos `os.replace` consecutivos no son atómicos — el backup/rollback da el
   comportamiento transaccional esperado (SC-E07).
 
-## Audio maestro (mix)
+## Audio maestro (mix, ADR-0003)
 
-Pipeline de **una pasada** con filter graph FFmpeg (sample-accurate) que escribe el
-WAV maestro **en el TempWorkspace** (hallazgo #7 cerrado — el encoder lo muxea desde
-ese archivo):
+Pipeline en float32 a 48 kHz (una sola transformación por segmento, una sola
+decodificación por fuente, PCM lossless solo como intermedio inevitable, AAC
+exactamente una vez en el mux final):
 
-1. `adelay` para posicionar VO intro/outro y BGM en el timeline.
-2. `volume` para ducking del audio fuente durante VO (`duck_source_db`).
-3. `amix` (inputs: fuente concat, VO, BGM) con normalize off.
-4. `loudnorm` / ganancia final → pico -1 dBFS.
-5. Salida `master.wav` en el workspace → `encoder.encode_frames(..., audio_wav=...)`.
+1. `mix_planner.py` produce el `TransitionPlan` (puro, determinista, persistido).
+2. `audio.py` ejecuta el plan: decodifica cada fuente una vez, aplica a lo sumo una
+   transformación combinada tempo/pitch por segmento (tramo 1: `atempo` + opcional
+   `librosa.pitch_shift`; tramo 2: Pedalboard/Rubber Band).
+3. Crossfade **equal-power** por defecto; EQ complementaria de graves durante solape
+   de música para evitar suma de bajos.
+4. Ganancia desde **loudness integrated** (EBU R128), ceiling final **-1 dBTP**,
+   objetivo **-14 LUFS** integrados (configurable por perfil).
+5. `master.wav` (PCM lossless) en el TempWorkspace → `encoder.encode_frames(
+   ..., audio_wav=...)` → AAC una vez.
 
 ## Overlay por frame
 

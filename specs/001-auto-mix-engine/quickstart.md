@@ -1,6 +1,8 @@
 # Quickstart and Acceptance Run — Motor de render
 
-Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde previa.
+El audio se rige por ADR-0003 (tramo 1 = core, sin Pedalboard; tramo 2 opcional y
+GPL-gated). Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde
+previa.
 
 1. Generar fuentes sintéticas:
    ```bash
@@ -11,9 +13,10 @@ Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde previa.
    ```
 2. Proyecto de prueba con 3 clips (5s/4s/3s), crossfade 0.5s, texto "MIX", BGM tone,
    `sync_to_bpm: false` (sin audio real de música).
-3. `python -m videoomatic doctor` → confirmar codec/hwaccel de la máquina.
-4. `python -m videoomatic analyze tone.wav --json` → verificar bpm/onsets/waveform/key
-   (E7).
+3. `python -m videoomatic doctor` → confirmar codec/hwaccel + backends de audio
+   disponibles + license mode (ADR-0003).
+4. `python -m videoomatic analyze tone.wav --json` → verificar bpm+confianza,
+   onsets/phrase, key y loudness (E7).
 5. `python -m videoomatic validate project.json` → sin errores.
 6. `python -m videoomatic render project.json` → 2 MP4 en `output/`.
 7. Verificar:
@@ -22,5 +25,7 @@ Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde previa.
    ffprobe -v error -show_entries stream=codec_name,width,height -of csv output/<name>_short.mp4
    ls output/                       # sin archivos .tmp
    ```
+   Y loudness del master: `ffmpeg -i output/<name>_full.mp4 -af ebur128 -f null -` →
+   integrated ≈ -14 LUFS, true peak ≤ -1 dBTP (SC-E16).
 8. `python -m unittest discover -s tests -v` → suite completa verde.
 9. Marcar el checklist `checklists/requirements.md` como completado.

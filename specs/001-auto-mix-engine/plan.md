@@ -11,8 +11,13 @@ mix → encode → publicar, y **comparte la composición** entre `preview_frame
 render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
 (ADR-0001 multi-plataforma); ningún codec macOS-only hardcodeado.
 
+**El audio se rige por ADR-0003** (analysis / mix_planner / audio separados,
+`TransitionPlan` persistido, reloj de muestras, loudness EBU R128, gate de licencia)
+en **dos tramos**: tramo 1 = core distributable (T011–T020); tramo 2 = Pedalboard/
+Rubber Band opcional y GPL-gated (T021).
+
 **Mapeo con las fases del discovery (1–9)**: A→P2 (trimmer), B→P3 (composer),
-C→P4 (overlays), D→P5 (análisis de audio), E→P5 (mix), F→P6 (encoder+formats),
+C→P4 (overlays), D→P5 (análisis+planning), E→P5 (mix), F→P6 (encoder+formats),
 G→P7–P9 (Director, CLI, integración).
 
 ## Technical Context
@@ -45,8 +50,9 @@ videoomatic/
 ├── trimmer.py      # extract_segment → generador de frames BGR (hwaccel)
 ├── composer.py     # blends numpy + resolver clip activo por t
 ├── overlays.py     # texto PIL + logo PNG alfa por frame
-├── analysis.py     # AudioAnalysis: bpm/beats/onsets/waveform/key (librosa)
-├── audio.py        # mix maestro vía filter graph FFmpeg → master.wav
+├── analysis.py     # protocolo analizador + librosa (AudioAnalysis, KeyEstimate)
+├── mix_planner.py  # TransitionPlan puro/determinista (ADR-0003)
+├── audio.py        # mix float32 + DSP (tramo 1 atempo/librosa; tramo 2 pedalboard)
 ├── encoder.py      # pipe FFmpeg + FrameWriter + publicación
 ├── renderer.py     # Director.render + preview_frame + multi-format post-pass
 tests/
@@ -54,6 +60,7 @@ tests/
 ├── test_composer.py
 ├── test_overlays.py
 ├── test_analysis.py
+├── test_planner.py
 ├── test_audio.py
 ├── test_encoder.py
 └── test_integration.py   # end-to-end con fuentes sintéticas + ffprobe
