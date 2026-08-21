@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -74,11 +75,73 @@ def probe(path: str | Path) -> MediaInfo | None:
 
 def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
                     *, fps: int = 30) -> Iterator["np.ndarray"]:
-    """Yield BGR frames for [start, start+duration], normalized to `fps`.
+    """Yield BGR frames for [start, start+duration], normalized to `fps` (T007).
 
     Decodes with the hwaccel detected by `hardware.py` (videotoolbox /
-    d3d11va / vaapi) with automatic software fallback. Frames stream — memory
-    is bounded regardless of the source size. Validates that the requested
-    segment fits inside the source (raises ValueError otherwise).
+    d3d11va / vaapi) with automatic software fallback. Frames stream one at a
+    time — memory is bounded regardless of the source size. Validates that the
+    requested segment fits inside the source (raises ValueError otherwise).
+
+    Accuracy: `-ss`/`-t` are output-seeked (frame-accurate). A `fps` filter is
+    applied only when the source rate differs from the target.
     """
-    raise NotImplementedError("Phase 2 — trimmer.extract_segment (generator)")
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    src = Path(source)
+    if duration_sec <= 0:
+        raise ValueError("duration_sec must be > 0")
+    if start_sec < 0:
+        raise ValueError("start_sec must be >= 0")
+
+    info = probe(src)
+    if info is None:
+        raise FileNotFoundError(f"cannot probe source (ffprobe unavailable?): {src}")
+    if start_sec + duration_sec > info.duration_sec + 1e-6:
+        raise ValueError(
+            f"segment [{start_sec:.3f}, {start_sec + duration_sec:.3f}) does not fit "
+            f"source duration {info.duration_sec:.3f}s"
+        )
+
+    from .hardware import detect  # lazy: AGENTS.md import rule
+
+    hwaccel = detect().hwaccel
+    cmd = ["ffmpeg", "-v", "error"]
+    if hwaccel:
+        cmd += ["-hwaccel", hwaccel]
+    cmd += ["-i", str(src), "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec:.6f}"]
+    if info.fps and abs(info.fps - fps) > 1e-6:
+        cmd += ["-vf", f"fps={fps}"]
+    cmd += ["-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
+
+    frame_bytes = info.width * info.height * 3
+    errf = tempfile.TemporaryFile()  # stderr to file → no pipe deadlock
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+
+    def gen():
+        err = ""
+        try:
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                yield np.frombuffer(buf, dtype=np.uint8).reshape(info.height, info.width, 3)
+            proc.wait()
+            errf.seek(0)
+            err = errf.read().decode(errors="replace").strip()
+        except GeneratorExit:
+            # early close (caller stopped iterating): reap ffmpeg + release fds
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    proc.kill()
+                    proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+            errf.close()
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg segment extraction failed: {err[:300]}")
+
+    return gen()
