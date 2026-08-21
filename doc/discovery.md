@@ -71,6 +71,7 @@ video-o-matic/
 │   ├── overlays.py           # Per-frame text/logo rendering (PIL → numpy → cv2)
 │   ├── audio.py              # Voice-over mixing, ducking, normalization
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → beat grid
+│   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
 │   ├── encoder.py            # FFmpeg pipe with VideoToolbox + software fallback
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
 │   ├── renderer.py           # Director: orchestrates full pipeline
@@ -302,6 +303,7 @@ sec 0.0 ────────────────────────
 | Image rendering | Pillow (`PIL`) | Text rendering, logo compositing |
 | Audio | `pydub` + `ffmpeg` | Audio mixing, ducking, normalization |
 | Encoding/decoding | FFmpeg (subprocess pipe) | VideoToolbox HW decode+encode on Apple Silicon (ADR-0001) |
+| Hardware discovery | stdlib + ffmpeg probes (`hardware.py`) | Per-platform codec/hwaccel selection (videotoolbox/nvenc/amf/qsv/vaapi), software fallback (ADR-0001) |
 | CLI | `argparse` | Stdlib, no extra deps |
 | GUI (Phase 2) | PySide6 (Qt), QSS theme, QGraphicsView timeline | In-process preview + real AV sync; ADR-0002 |
 | Testing | `pytest` | Standard |
@@ -350,6 +352,7 @@ faces/action centered).
 | C7 | Source videos: any resolution, any codec | User spec |
 | C8 | Two output formats from one project config | User spec |
 | C9 | Export filenames from project name | User spec; differs from chroma-tv's source-stem pattern |
+| C10 | Multi-platform: macOS / Windows / Linux with per-platform acceleration, software fallback | ADR-0001 (hardware.py) |
 
 ---
 
@@ -360,6 +363,7 @@ faces/action centered).
 | Variable framerate sources | Medium | ffprobe pre-pass; normalize to 30fps in trimmer |
 | Non-standard codecs | Medium | Decode via FFmpeg to raw frames before OpenCV processing |
 | CPU-bound decode of N sources | Medium | `-hwaccel videotoolbox` on Apple Silicon (ADR-0001) |
+| Platform encoder differences | Low | `hardware.py` selects from FFmpeg's real encoder list; `doctor` command; software fallback always available |
 | 9:16 crop loses content | Medium | Warn user; show crop preview (Phase 2); smart reframing (future) |
 | Memory pressure with many clips | Low | Stream frames through Director, never buffer full output |
 | FFmpeg pipe backpressure | Low | Threaded writer with bounded queue (chroma-tv pattern) |

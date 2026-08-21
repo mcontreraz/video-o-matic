@@ -3,6 +3,7 @@
 Subcommands:
   validate <project.json>   check project semantics + source files (ffprobe)
   analyze  <audio>          detect BPM / beat grid (librosa or aubio)
+  doctor                    report detected hardware / render capabilities
   plan     <project.json>   show the generated cut timeline (Director.plan)
   render   <project.json>   full render (pending Phase 7)
   batch    <projects...>    batch render (pending Phase 7)
@@ -45,6 +46,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="detect BPM and beat times of an audio file")
     p_an.add_argument("audio")
     p_an.add_argument("--json", action="store_true", help="print machine-readable output")
+
+    sub.add_parser("doctor", help="report detected hardware / render capabilities")
 
     p_plan = sub.add_parser("plan", help="show the generated cut timeline")
     p_plan.add_argument("project_json")
@@ -109,6 +112,24 @@ def _cmd_validate(args) -> int:
                   f"{clip.start_offset_sec}s but source is {info.duration_sec:.1f}s")
             problems += 1
     return EXIT_VALIDATION if problems else EXIT_OK
+
+
+def _cmd_doctor(args) -> int:
+    from .hardware import detect, ffmpeg_encoders, ffmpeg_hwaccels
+
+    caps = detect()
+    print(f"video-o-matic {__version__} — hardware doctor")
+    print(caps.summary())
+    encoders = sorted(e for e in ffmpeg_encoders() if "264" in e or "265" in e)
+    hwaccels = sorted(ffmpeg_hwaccels())
+    if encoders:
+        print(f"  encoders:    {', '.join(encoders)}")
+    if hwaccels:
+        print(f"  hwaccels:    {', '.join(hwaccels)}")
+    if not caps.ffmpeg_available:
+        print("  ! ffmpeg not found — install it or renders will fail", file=sys.stderr)
+        return EXIT_VALIDATION
+    return EXIT_OK
 
 
 def _cmd_analyze(args) -> int:
@@ -201,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "validate": _cmd_validate,
         "analyze": _cmd_analyze,
+        "doctor": _cmd_doctor,
         "plan": _cmd_plan,
         "render": _cmd_render,
         "batch": _cmd_batch,

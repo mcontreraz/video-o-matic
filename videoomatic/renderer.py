@@ -96,10 +96,18 @@ class Director:
         """Compose the frame at `time_sec` — shared by GUI preview and render."""
         raise NotImplementedError("Phase 7 — renderer.Director.preview_frame")
 
-    def render(self, writer, cancel_event=None) -> dict:
+    def render(self, writer, cancel_event=None, workers: int | None = None) -> dict:
         """Walk every frame through preview_frame and stream to `writer`.
 
         `writer` is a FrameWriter (encoder pipe); `cancel_event` is a
-        threading.Event checked between frames. Returns a RenderResult dict.
+        threading.Event checked between frames. `workers` defaults to the
+        host's detected parallelism (hardware.detect) and drives the parallel
+        segment pre-processing (decode/trim per source). Returns a
+        RenderResult dict.
         """
-        raise NotImplementedError("Phase 7 — renderer.Director.render")
+        from .hardware import detect
+
+        workers = workers or detect().parallel_workers
+        raise NotImplementedError(
+            f"Phase 7 — renderer.Director.render (workers={workers})"
+        )

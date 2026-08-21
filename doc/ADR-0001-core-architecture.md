@@ -32,6 +32,26 @@ persistence and transactional publication.
   `-prio_speed 0`, software fallback `-allow_sw 1`, ~12 Mbps at 1080p30),
   retrying through `libx264` CRF 18 when VideoToolbox is unavailable.
 
+### Multi-platform acceleration (amended 2026-08-21)
+
+video-o-matic is **multi-platform**: macOS (Apple Silicon + Intel), Windows and
+Linux. A single discovery module (`hardware.py`) detects the host at runtime
+and picks the best FFmpeg path from **what FFmpeg actually exposes** (encoder
+and hwaccel lists), never from hardcoded GPU assumptions:
+
+- **macOS**: `videotoolbox` hwaccel decode + `h264_videotoolbox` /
+  `hevc_videotoolbox` encode.
+- **Windows**: `d3d11va` hwaccel; `h264_nvenc` (NVIDIA) → `h264_amf` (AMD) →
+  `h264_qsv` (Intel) → `libx264` (+ HEVC equivalents).
+- **Linux**: `vaapi` hwaccel; `h264_nvenc` → `h264_vaapi` → `libx264`
+  (+ HEVC equivalents).
+- Every chain ends in a software encoder, so renders work on any machine;
+  `hardware.resolve_codec()` maps a macOS-specific preference in a profile to
+  the best available equivalent on other platforms.
+- `parallel_workers = min(cores, 8)` drives segment pre-processing and batch
+  jobs on every platform.
+- `python -m videoomatic doctor` prints the detected capabilities.
+
 ### Apple Silicon acceleration (amended 2026-08-21)
 
 The target machine is a MacBook Pro M1 Pro (8–10-core CPU, unified memory,
@@ -65,6 +85,10 @@ dedicated H.264/HEVC hardware codecs). The pipeline exploits it as follows:
   (`bpm.py`, librosa preferred, aubio fallback) is pipeline STEP 0; when
   `Project.sync_to_bpm` is set, generated cut times snap to the detected beat
   grid. The same `BeatInfo` drives the GUI beat ruler.
+- **Multi-platform (amended 2026-08-21)**: host discovery via `hardware.py`
+  selects the per-platform FFmpeg codec/hwaccel chain with a software
+  fallback; `parallel_workers` derives from the core count (see the
+  "Multi-platform acceleration" section below).
 
 ## What we do NOT carry from chroma-tv
 

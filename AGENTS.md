@@ -26,6 +26,9 @@ Start with [`doc/discovery.md`](doc/discovery.md), in particular:
 - Write JSON atomically (temp → fsync → rename); publish media transactionally.
 - Preview and final render must use the same `Director` (renderer.py).
 - No `moviepy`, no `PyAV` (see doc section 6).
+- **Multi-platform**: never hardcode a macOS-only encoder. Route codec/hwaccel
+  through `hardware.py` (`detect()` / `resolve_codec()`) with a software
+  fallback; `parallel_workers` derives from the core count.
 - Update `doc/discovery.md` when an architectural behavior changes.
 
 ## Validation

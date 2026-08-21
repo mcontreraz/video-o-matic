@@ -19,6 +19,7 @@ Scaffold (Phase 1 implemented, pipeline pending):
 |---|---|---|
 | `models.py` / `persistence.py` | 1 | ✅ implemented |
 | `formats.py` / `geometry.py` / `bpm.py` | 1 / 2b | ✅ implemented |
+| `hardware.py` (multi-platform discovery) | 1 | ✅ implemented |
 | `trimmer.py` (probe) | 2 | 🟡 probe done, extraction pending |
 | `composer.py` / `overlays.py` / `audio.py` / `encoder.py` | 3–6 | ⏳ stubs |
 | `renderer.py` (Director) | 7 | 🟡 `plan()` done, render pending |
@@ -36,12 +37,25 @@ pip install -r requirements.txt
 ## CLI
 
 ```bash
+python -m videoomatic doctor                       # hardware / render capabilities
 python -m videoomatic validate project.json      # semantics + ffprobe sources
 python -m videoomatic analyze music.mp3          # BPM / beat grid
 python -m videoomatic plan project.json --audio music.mp3   # cut timeline (BPM snap)
 python -m videoomatic render project.json        # pending Phase 7
 python -m videoomatic gui                        # PySide6 desktop (Phase 2)
 ```
+
+## Platforms
+
+Multi-platform (ADR-0001): `hardware.py` detects the host at runtime and picks
+the best FFmpeg path from what FFmpeg actually exposes, with a software
+fallback on every platform:
+
+- **macOS**: `videotoolbox` decode + `h264_videotoolbox`/`hevc_videotoolbox` encode
+- **Windows**: `d3d11va` hwaccel; `h264_nvenc` → `h264_amf` → `h264_qsv` → `libx264`
+- **Linux**: `vaapi` hwaccel; `h264_nvenc` → `h264_vaapi` → `libx264`
+
+Run `python -m videoomatic doctor` to see what your machine offers.
 
 ## Example project
 

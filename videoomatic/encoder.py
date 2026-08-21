@@ -48,15 +48,23 @@ def encode_frames(
     width: int,
     height: int,
     fps: int,
-    codec: str = "h264_videotoolbox",
+    codec: str | None = None,
     bitrate: str = "12M",
     audio_codec: str = "aac",
     audio_bitrate: str = "192k",
-    hwaccel: str | None = "videotoolbox",
+    hwaccel: str | None = None,
 ) -> None:
     """Phase 6: stream frames (BGR numpy) + optional audio into `out_path`.
 
-    `hwaccel` is passed to the FFmpeg decode stage (`-hwaccel videotoolbox`
-    on Apple Silicon, ADR-0001); pass None to force software decoding.
+    `codec` / `hwaccel` default to the host's detected capabilities
+    (hardware.detect — per-platform: videotoolbox / nvenc / amf / qsv / vaapi,
+    software fallback). Pass None explicitly or a concrete ffmpeg name.
     """
-    raise NotImplementedError("Phase 6 — encoder.encode_frames")
+    from .hardware import detect
+
+    caps = detect()
+    codec = codec or caps.encode_codec
+    hwaccel = hwaccel if hwaccel is not None else caps.hwaccel
+    raise NotImplementedError(
+        f"Phase 6 — encoder.encode_frames (codec={codec!r}, hwaccel={hwaccel!r})"
+    )
