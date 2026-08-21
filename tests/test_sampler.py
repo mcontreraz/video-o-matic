@@ -9,11 +9,14 @@ Skipped entirely when ffmpeg/ffprobe are not available.
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from videoomatic.clip_analysis import (
     SampleConfig,
+    _run_frame_pipe,
+    _SamplingTimeout,
     _scale_filter,
     analyzer_version,
     sample_clip,
@@ -138,6 +141,20 @@ class TestSparseSampler(unittest.TestCase):
         self.assertNotEqual(a1.analyzer_version, a2.analyzer_version)
         self.assertLess(len(a2.motion_envelope), len(a1.motion_envelope))
         self.assertEqual(len(list(cache.glob("clip-*.json"))), 2)
+
+    def test_pipe_timeout_terminates_stalled_process(self):
+        # review PR #3 follow-up: a process that produces no output and never
+        # finishes must be reaped by the deadline, not block forever
+        frames = []
+
+        def on_frame(i, frame):
+            frames.append(i)
+
+        start = time.monotonic()
+        with self.assertRaises(_SamplingTimeout):
+            _run_frame_pipe(["sleep", "60"], 8, 8, deadline_sec=1.0, on_frame=on_frame)
+        self.assertLess(time.monotonic() - start, 15)  # far before sleep(60) ends
+        self.assertEqual(frames, [])  # sleep writes no frames
 
 
 @unittest.skipUnless(_HAVE_FFMPEG, "ffmpeg/ffprobe required")

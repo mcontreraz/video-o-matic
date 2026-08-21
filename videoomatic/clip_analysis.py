@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
+import select
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from .models import ClipAnalysis, ValidationError
 from .persistence import (
@@ -209,6 +211,71 @@ def _scale_filter(width: int, height: int, max_long_edge: int) -> tuple[str, int
     return f"scale=-2:{out_h}", out_w, out_h
 
 
+class _SamplingTimeout(Exception):
+    """Raised when an ffmpeg rawvideo pipe exceeds its deadline."""
+
+
+def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
+                    on_frame: "Callable[[int, np.ndarray], None]") -> tuple[int, str]:
+    """Run a rawvideo pipe, calling `on_frame(index, bgr)` per complete frame.
+
+    Timeout-safe (review PR #3 follow-up): stdout is non-blocking and polled
+    via `select`, so the wall-clock deadline is enforced even while FFmpeg is
+    silent or stalled mid-frame — no blocking `read()` can outlive it. stderr
+    goes to a temp file (cannot deadlock). On timeout the process is
+    `terminate()`d, then `wait(timeout=10)`, then `kill()` as a last resort.
+
+    Returns `(returncode, stderr_text)`; raises `_SamplingTimeout` on deadline.
+    """
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        os.set_blocking(proc.stdout.fileno(), False)
+        frame_bytes = out_w * out_h * 3
+        buf = b""
+        index = 0
+        deadline = time.monotonic() + deadline_sec
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    raise _SamplingTimeout()
+                ready, _, _ = select.select([proc.stdout], [], [], 0.25)
+                if not ready:
+                    continue
+                chunk = proc.stdout.read(65536)
+                if chunk:
+                    buf += chunk
+                    while len(buf) >= frame_bytes:
+                        frame = np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
+                        buf = buf[frame_bytes:]
+                        on_frame(index, frame.reshape(out_h, out_w, 3))
+                        index += 1
+                elif proc.poll() is not None:
+                    break
+        except _SamplingTimeout:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            proc.kill()
+            proc.wait()
+        errf.seek(0)
+        stderr = errf.read().decode(errors="replace").strip()
+    return proc.returncode, stderr
+
+
 def _sample_coarse(source: Path, config: SampleConfig,
                    info) -> tuple[list[float], list[float], list[float], list[float], list[str]]:
     """Coarse sparse pass → (times, motion, dark_ratio, sharpness, warnings)."""
@@ -221,53 +288,35 @@ def _sample_coarse(source: Path, config: SampleConfig,
         "-vf", f"{scale},fps={fps:.4f}",
         "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
     ]
-    frame_bytes = out_w * out_h * 3
 
     times: list[float] = []
     motion: list[float] = []
     dark: list[float] = []
     sharp: list[float] = []
     warnings: list[str] = []
-    prev = None
-    i = 0
-    # stderr goes to a temp file so a chatty/corrupt source can never deadlock
-    # the reader (review PR #3); a wall-clock deadline guards slow decodes.
-    deadline = time.monotonic() + max(30.0, info.duration_sec * 2.0 + 30.0)
-    timed_out = False
-    with tempfile.TemporaryFile() as errf:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
-        try:
-            while True:
-                if time.monotonic() > deadline:
-                    timed_out = True
-                    break
-                buf = proc.stdout.read(frame_bytes)
-                if len(buf) < frame_bytes:
-                    break
-                frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
-                gray = to_gray(frame)
-                dark.append(dark_ratio(gray))
-                sharp.append(laplacian_variance(gray))
-                if prev is None:
-                    motion.append(0.0)
-                else:
-                    motion.append(frame_difference(to_gray(prev), gray))
-                prev = frame
-                times.append(round(i * config.interval_sec, 3))
-                i += 1
-        finally:
-            proc.stdout.close()
-        if timed_out:
-            proc.terminate()
-        proc.wait()
-        errf.seek(0)
-        stderr = errf.read().decode(errors="replace").strip()
-    if timed_out:
+    prev: list["np.ndarray | None"] = [None]
+
+    def on_frame(i: int, frame: "np.ndarray") -> None:
+        gray = to_gray(frame)
+        dark.append(dark_ratio(gray))
+        sharp.append(laplacian_variance(gray))
+        if prev[0] is None:
+            motion.append(0.0)
+        else:
+            motion.append(frame_difference(to_gray(prev[0]), gray))
+        prev[0] = frame
+        times.append(round(i * config.interval_sec, 3))
+
+    deadline_sec = max(30.0, info.duration_sec * 2.0 + 30.0)
+    try:
+        rc, stderr = _run_frame_pipe(cmd, out_w, out_h, deadline_sec, on_frame)
+    except _SamplingTimeout:
         warnings.append("sampling timed out; partial results")
-    if proc.returncode != 0:
+        rc, stderr = None, ""
+    if rc:
         if not times:
             raise RuntimeError(f"ffmpeg sampling failed ({source}): {stderr[:300]}")
-        warnings.append(f"decode failure (rc={proc.returncode}): {stderr[:300]}")
+        warnings.append(f"decode failure (rc={rc}): {stderr[:300]}")
     elif stderr:
         warnings.append(f"decode warnings: {stderr[:300]}")
     return times, motion, dark, sharp, warnings
@@ -298,8 +347,6 @@ def _refine_boundaries(source: Path, config: SampleConfig, info,
     dense pass replaces coarse samples inside each window, so peak positions
     are not quantized to the coarse grid.
     """
-    import numpy as np  # lazy: AGENTS.md import rule
-
     scale, out_w, out_h = _scale_filter(info.width, info.height, config.max_long_edge)
     candidates = [
         t for i, t in enumerate(times)
@@ -317,30 +364,24 @@ def _refine_boundaries(source: Path, config: SampleConfig, info,
             "-vf", f"{scale},fps={config.refine_rate_fps}",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
         ]
-        # stderr to a temp file (no deadlock); boundaries are optional
-        # heuristics, so a failed window is skipped, not fatal (review PR #3).
-        frame_bytes = out_w * out_h * 3
-        with tempfile.TemporaryFile() as errf:
-            try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
-            except OSError:
-                return tuple()
-            prev = None
-            dense_motion: list[float] = []
-            try:
-                while True:
-                    buf = proc.stdout.read(frame_bytes)
-                    if len(buf) < frame_bytes:
-                        break
-                    frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
-                    if prev is not None:
-                        dense_motion.append(frame_difference(to_gray(prev), to_gray(frame)))
-                    prev = frame
-                proc.wait()
-            finally:
-                proc.stdout.close()
-            if proc.returncode != 0:
-                continue  # window failed → skip; boundaries are best-effort
+        # Boundaries are optional heuristics: a failed/timed-out window is
+        # skipped, never fatal. Same timeout-safe pipe as the coarse pass.
+        dense_motion: list[float] = []
+        prev: list["np.ndarray | None"] = [None]
+
+        def on_frame(i: int, frame: "np.ndarray") -> None:
+            if prev[0] is not None:
+                dense_motion.append(frame_difference(to_gray(prev[0]), to_gray(frame)))
+            prev[0] = frame
+
+        try:
+            rc, _ = _run_frame_pipe(cmd, out_w, out_h, deadline_sec=10.0, on_frame=on_frame)
+        except _SamplingTimeout:
+            continue
+        except OSError:  # pragma: no cover - ffmpeg vanished between passes
+            return tuple()
+        if rc != 0:
+            continue  # window failed → skip
         for j in range(1, len(dense_motion) - 1):
             if (dense_motion[j] > BOUNDARY_MOTION_THRESHOLD
                     and dense_motion[j] >= dense_motion[j - 1]
