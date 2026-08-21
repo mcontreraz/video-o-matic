@@ -29,6 +29,10 @@ Start with [`doc/discovery.md`](doc/discovery.md), in particular:
 - **Multi-platform**: never hardcode a macOS-only encoder. Route codec/hwaccel
   through `hardware.py` (`detect()` / `resolve_codec()`) with a software
   fallback; `parallel_workers` derives from the core count.
+- **PR flow (desde T002)**: cada tarea vive en su rama `feat/t00X` → PR a `main`
+  → revisión antes de integrar. Nunca pushear directo a `main` salvo cambios de
+  proceso/meta (p.ej. este archivo). Marcar la tarea `[x]` en `tasks.md` dentro
+  de la misma rama.
 - Update `doc/discovery.md` when an architectural behavior changes.
 
 <!-- SPECKIT START -->
