@@ -108,6 +108,11 @@ class TestSharpnessMetric(unittest.TestCase):
     def test_checkerboard_is_sharp(self):
         self.assertGreater(laplacian_variance(_checkerboard()), 0.01)
 
+    def test_degenerate_frames_return_zero_not_nan(self):
+        # independent review: dimension < 3 → empty interior → 0.0, never NaN
+        self.assertEqual(laplacian_variance(np.zeros((2, 5), dtype=np.float32)), 0.0)
+        self.assertEqual(laplacian_variance(np.zeros((1, 8), dtype=np.float32)), 0.0)
+
     def test_blur_reduces_sharpness(self):
         sharp = _checkerboard()
         # 3x3 box blur via numpy convolution-free slicing (uniform neighbour mix)

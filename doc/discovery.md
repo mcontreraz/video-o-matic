@@ -90,6 +90,7 @@ video-o-matic/
 │   ├── persistence.py        # Versioned atomic JSON project files
 │   ├── geometry.py           # Aspect ratio math, crops, letterbox/pillarbox
 │   ├── trimmer.py            # Extract N-second segments from source videos
+│   ├── clip_analysis.py      # Sparse clip metrics + usable range selection (ADR-0004)
 │   ├── composer.py           # Frame-by-frame clip sequencing + transitions
 │   ├── overlays.py           # Per-frame text/logo rendering (PIL → numpy → cv2)
 │   ├── audio.py              # Voice-over mixing, ducking, normalization
