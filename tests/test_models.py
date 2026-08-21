@@ -166,6 +166,23 @@ class TestClipSelectionContracts(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._region(start_sec=-0.5).validate()
 
+    def test_clip_region_nan_inf_rejected(self):
+        # NaN comparisons are False — finiteness must be checked explicitly
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValidationError):
+                self._region(start_sec=value).validate()
+            with self.assertRaises(ValidationError):
+                self._region(end_sec=value).validate()
+
+    def test_selected_clip_range_nan_inf_rejected(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValidationError):
+                SelectedClipRange(clip_index=0, start_sec=value, duration_sec=3.0,
+                                  automatic=False).validate()
+            with self.assertRaises(ValidationError):
+                SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=value,
+                                  automatic=False).validate()
+
     def test_selected_clip_range_negative_start_and_index_rejected(self):
         with self.assertRaises(ValidationError):
             SelectedClipRange(clip_index=0, start_sec=-1.0, duration_sec=3.0,

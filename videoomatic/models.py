@@ -205,6 +205,10 @@ class ClipRegion:
         return self.end_sec - self.start_sec
 
     def validate(self) -> None:
+        # NaN/inf comparisons are False — check finiteness explicitly (PR #1).
+        for name in ("start_sec", "end_sec"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValidationError(f"ClipRegion.{name} must be finite")
         if self.start_sec < 0:
             raise ValidationError("ClipRegion.start_sec must be >= 0")
         if self.end_sec <= self.start_sec:
@@ -298,6 +302,10 @@ class SelectedClipRange:
         object.__setattr__(self, "reasons", tuple(self.reasons))
 
     def validate(self) -> None:
+        # NaN/inf comparisons are False — check finiteness explicitly (PR #1).
+        for name in ("start_sec", "duration_sec"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValidationError(f"SelectedClipRange.{name} must be finite")
         if self.clip_index < 0:
             raise ValidationError("SelectedClipRange.clip_index must be >= 0")
         if self.start_sec < 0:
