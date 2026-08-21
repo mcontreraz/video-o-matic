@@ -1,5 +1,5 @@
-"""Tests for the T004 deterministic range selection (ADR-0004 §1/§4/§5/§8)
-and its PR #4 review fixes (candidates contract, bounds, cadence, config)."""
+"""Tests for the T004 deterministic range selection (ADR-0004 §1/§4/§5/§8),
+its PR #4/#6 review fixes, and the T005 selection_mode-aware wrapper (§2)."""
 
 import unittest
 
@@ -7,8 +7,9 @@ from videoomatic.clip_analysis import (
     SelectionConfig,
     generate_candidates,
     select_clip_range,
+    select_clip_range_for_config,
 )
-from videoomatic.models import ClipAnalysis, ClipRegion, ValidationError
+from videoomatic.models import ClipAnalysis, ClipConfig, ClipRegion, ValidationError
 
 try:  # T003 sampler — merged into main
     from videoomatic.clip_analysis import sample_clip
@@ -267,6 +268,110 @@ class TestSelectionWithSampler(unittest.TestCase):
             analysis = sample_clip(src)
             rng = select_clip_range(analysis, 2.0)
             self.assertGreaterEqual(rng.start_sec, 1.5)
+
+
+class TestSelectForConfig(unittest.TestCase):
+    """T005 — selection_mode-aware wrapper (ADR-0004 §2)."""
+
+    def _clip(self, *, selection_mode="auto", start_offset=0.0, duration=3.0):
+        return ClipConfig(source_path="s.mp4", duration_sec=duration,
+                          start_offset_sec=start_offset,
+                          selection_mode=selection_mode)
+
+    def test_fixed_wins_exactly(self):
+        analysis = make_analysis(duration=10.0)
+        rng = select_clip_range_for_config(
+            analysis, self._clip(selection_mode="fixed", start_offset=4.0))
+        self.assertFalse(rng.automatic)
+        self.assertEqual(rng.start_sec, 4.0)
+        self.assertEqual(rng.duration_sec, 3.0)
+        self.assertEqual(rng.reasons, ("fixed offset (selection_mode=fixed)",))
+        rng.validate()
+
+    def test_fixed_negative_offset_rejected(self):
+        analysis = make_analysis(duration=10.0)
+        with self.assertRaises(ValidationError):
+            select_clip_range_for_config(
+                analysis, self._clip(selection_mode="fixed", start_offset=-1.0))
+
+    def test_fixed_does_not_fit_raises(self):
+        analysis = make_analysis(duration=5.0)
+        with self.assertRaises(ValidationError):
+            select_clip_range_for_config(
+                analysis, self._clip(selection_mode="fixed", start_offset=4.0, duration=3.0))
+
+    def test_auto_delegates_to_scorer(self):
+        analysis = make_analysis(duration=10.0)
+        rng = select_clip_range_for_config(analysis, self._clip(selection_mode="auto"))
+        auto = select_clip_range(analysis, 3.0)
+        self.assertTrue(rng.automatic)
+        self.assertEqual(rng.start_sec, auto.start_sec)
+        self.assertEqual(rng.duration_sec, 3.0)
+
+    def test_auto_low_confidence_uses_manual_offset_fallback(self):
+        # frozen source → scorer falls back; manual offset fits → it is used,
+        # but the decision stays automatic=True (P1 review #5)
+        analysis = make_analysis(duration=6.0, motion=0.0, dark=0.2)
+        rng = select_clip_range_for_config(
+            analysis, self._clip(selection_mode="auto", start_offset=2.0, duration=3.0))
+        self.assertTrue(rng.automatic)
+        self.assertEqual(rng.start_sec, 2.0)
+        self.assertTrue(any("manual offset fallback" in r for r in rng.reasons))
+
+    def test_auto_fallback_offset_that_does_not_fit_ignored(self):
+        analysis = make_analysis(duration=6.0, motion=0.0, dark=0.2)
+        rng = select_clip_range_for_config(
+            analysis, self._clip(selection_mode="auto", start_offset=5.0, duration=3.0))
+        # offset 5.0 + 3.0 > 6.0 → not used; scorer fallback (earliest usable)
+        self.assertTrue(rng.automatic)
+        self.assertTrue(any("fallback" in r for r in rng.reasons))
+
+
+class TestPr5ReviewFixes(unittest.TestCase):
+    """P1 findings from the PR #5 review."""
+
+    def _clip(self, *, selection_mode="auto", start_offset=0.0, duration=3.0):
+        return ClipConfig(source_path="s.mp4", duration_sec=duration,
+                          start_offset_sec=start_offset,
+                          selection_mode=selection_mode)
+
+    def test_fixed_preserves_offset_exactly(self):
+        # P1 #1: fixed must copy the float unmodified — no quantization here
+        analysis = make_analysis(duration=10.0)
+        rng = select_clip_range_for_config(
+            analysis, self._clip(selection_mode="fixed", start_offset=1.23456))
+        self.assertEqual(rng.start_sec, 1.23456)
+        self.assertFalse(rng.automatic)
+
+    def test_auto_fallback_keeps_automatic_flag(self):
+        # P1 #2: automatic=False is reserved for honored fixed offsets
+        analysis = make_analysis(duration=6.0, motion=0.0, dark=0.2)
+        rng = select_clip_range_for_config(
+            analysis, self._clip(selection_mode="auto", start_offset=2.0, duration=3.0))
+        self.assertTrue(rng.automatic)
+        self.assertTrue(any("fallback" in r for r in rng.reasons))
+
+    def test_non_finite_inputs_rejected(self):
+        # P1 #3: NaN/inf must never produce an invalid contract
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValidationError):
+                select_clip_range_for_config(
+                    make_analysis(duration=10.0),
+                    self._clip(selection_mode="fixed", start_offset=bad))
+            with self.assertRaises(ValidationError):
+                select_clip_range_for_config(
+                    make_analysis(duration=10.0),
+                    self._clip(selection_mode="auto", start_offset=bad))
+            with self.assertRaises(ValidationError):
+                select_clip_range_for_config(
+                    make_analysis(duration=10.0),
+                    self._clip(selection_mode="fixed", duration=bad))
+
+    def test_negative_clip_index_rejected(self):
+        with self.assertRaises(ValidationError):
+            select_clip_range_for_config(
+                make_analysis(duration=10.0),
+                self._clip(selection_mode="fixed"), clip_index=-1)
 
 
 if __name__ == "__main__":

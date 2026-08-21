@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from .models import ClipAnalysis, ClipRegion, SelectedClipRange, ValidationError
+from .models import ClipAnalysis, ClipConfig, ClipRegion, SelectedClipRange, ValidationError
 from .persistence import (
     atomic_write,
     clip_analysis_from_dict,
@@ -792,3 +792,64 @@ def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
         score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
         reasons=reasons,
     )
+
+
+def select_clip_range_for_config(analysis: ClipAnalysis, clip: ClipConfig, *,
+                                 clip_index: int = 0,
+                                 strict: bool = False) -> SelectedClipRange:
+    """`selection_mode`-aware selection (T005, ADR-0004 §2/§4).
+
+    - **fixed** always wins: the range mirrors `start_offset_sec` /
+      `duration_sec` exactly (`automatic=False`) — the offset float is copied
+      **unmodified** (no quantization here; P1 review #5); raises if it does
+      not fit or the inputs are not finite.
+    - **auto** delegates to the deterministic scorer; when the scorer falls
+      back (low confidence) and a manual offset is set and fits, the manual
+      offset is used as the fallback (ADR-0004 §2: "in auto it is the
+      fallback"). The decision stays **automatic=True** — `automatic=False` is
+      reserved for a honored fixed offset (P1 review #5); the fallback origin
+      is expressed in `reasons`.
+    """
+    for name, value in (("start_offset_sec", clip.start_offset_sec),
+                        ("duration_sec", clip.duration_sec)):
+        if not math.isfinite(value):
+            raise ValidationError(f"ClipConfig.{name} must be finite")
+    if not math.isfinite(analysis.duration_sec):
+        raise ValidationError("ClipAnalysis.duration_sec must be finite")
+    if clip_index < 0:
+        raise ValidationError("clip_index must be >= 0")
+
+    duration = clip.duration_sec
+    if clip.selection_mode == "fixed":
+        start = clip.start_offset_sec  # exact copy — no quantization here (P1)
+        if start < 0 or start + duration > analysis.duration_sec + 1e-6:
+            raise ValidationError(
+                f"fixed range [{start:.3f}, {start + duration:.3f}) does not fit "
+                f"source duration {analysis.duration_sec:.3f}s"
+            )
+        result = SelectedClipRange(
+            clip_index=clip_index,
+            start_sec=start,
+            duration_sec=duration,
+            automatic=False,
+            score=0.0,
+            reasons=("fixed offset (selection_mode=fixed)",),
+        )
+        result.validate()
+        return result
+
+    rng = select_clip_range(analysis, duration, clip_index=clip_index, strict=strict)
+    offset = clip.start_offset_sec
+    if (any("fallback" in r for r in rng.reasons)
+            and 0.0 <= offset
+            and offset + duration <= analysis.duration_sec + 1e-6):
+        rng = SelectedClipRange(
+            clip_index=clip_index,
+            start_sec=offset,
+            duration_sec=duration,
+            automatic=True,  # auto-mode decision stays automatic (P1 review #5)
+            score=rng.score,
+            reasons=rng.reasons + ("manual offset fallback (auto + low confidence)",),
+        )
+    rng.validate()
+    return rng
