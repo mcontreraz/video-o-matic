@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import os
-import select
+import queue
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -219,11 +219,13 @@ def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
                     on_frame: "Callable[[int, np.ndarray], None]") -> tuple[int, str]:
     """Run a rawvideo pipe, calling `on_frame(index, bgr)` per complete frame.
 
-    Timeout-safe (review PR #3 follow-up): stdout is non-blocking and polled
-    via `select`, so the wall-clock deadline is enforced even while FFmpeg is
-    silent or stalled mid-frame — no blocking `read()` can outlive it. stderr
-    goes to a temp file (cannot deadlock). On timeout the process is
-    `terminate()`d, then `wait(timeout=10)`, then `kill()` as a last resort.
+    Timeout-safe and **portable** (review PR #3 follow-ups): a daemon reader
+    thread drains stdout into a bounded queue, and the main loop consumes with
+    `queue.get(timeout=...)` — so the wall-clock deadline is enforced even
+    while FFmpeg is silent or stalled mid-frame, without `select()`/non-
+    blocking pipes (which are not portable to Windows). stderr goes to a temp
+    file (cannot deadlock). On timeout the process is `terminate()`d, then
+    `wait(timeout=10)`, then `kill()` as a last resort.
 
     Returns `(returncode, stderr_text)`; raises `_SamplingTimeout` on deadline.
     """
@@ -231,28 +233,43 @@ def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
 
     with tempfile.TemporaryFile() as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
-        os.set_blocking(proc.stdout.fileno(), False)
         frame_bytes = out_w * out_h * 3
-        buf = b""
-        index = 0
-        deadline = time.monotonic() + deadline_sec
-        try:
-            while True:
-                if time.monotonic() > deadline:
-                    raise _SamplingTimeout()
-                ready, _, _ = select.select([proc.stdout], [], [], 0.25)
-                if not ready:
-                    continue
-                chunk = proc.stdout.read(65536)
-                if chunk:
+        frames: "queue.Queue[np.ndarray | None]" = queue.Queue(maxsize=4)
+
+        def _reader() -> None:
+            # Blocking reads live only in this daemon thread; the main loop
+            # never blocks longer than its queue timeout. A None sentinel
+            # signals EOF immediately after the last frame.
+            try:
+                buf = b""
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
                     buf += chunk
                     while len(buf) >= frame_bytes:
-                        frame = np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
+                        frames.put(np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
+                                   .reshape(out_h, out_w, 3))
                         buf = buf[frame_bytes:]
-                        on_frame(index, frame.reshape(out_h, out_w, 3))
-                        index += 1
-                elif proc.poll() is not None:
+            finally:
+                frames.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        deadline = time.monotonic() + deadline_sec
+        index = 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _SamplingTimeout()
+                try:
+                    item = frames.get(timeout=min(0.25, remaining))
+                except queue.Empty:
+                    continue  # re-check the deadline
+                if item is None:
                     break
+                on_frame(index, item)
+                index += 1
         except _SamplingTimeout:
             proc.terminate()
             try:
