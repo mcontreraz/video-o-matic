@@ -13,7 +13,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase A — Ingesta + selección automática (ADR-0004, FR-E23..E26)
 
-- [ ] T001 [MVP] [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
+- [x] T001 [MVP] [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
   `ClipConfig.selection_mode` (`auto|fixed`) + schema migration: proyectos v1 sin el
   campo cargan `fixed`; proyectos nuevos usan `auto`; persistence + tests
 - [ ] T002 [MVP] [P] `clip_analysis.py`: métricas puras de luminancia/negro,

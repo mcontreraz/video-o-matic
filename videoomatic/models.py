@@ -18,6 +18,7 @@ TEXT_POSITIONS = (
     "center",
 )
 REFRAMING_KINDS = ("center-crop", "pillarbox", "letterbox")
+SELECTION_MODES = ("auto", "fixed")   # ADR-0004
 
 
 class ValidationError(ValueError):
@@ -32,12 +33,18 @@ class ClipConfig:
     duration_sec: float          # how many seconds to extract
     start_offset_sec: float = 0.0  # seconds from start (0 = beginning)
     mute_source: bool = False    # keep or discard source audio for this clip
+    selection_mode: str = "auto" # "auto" | "fixed" (ADR-0004); fixed always wins
 
     def validate(self) -> None:
         if self.duration_sec <= 0:
             raise ValidationError("ClipConfig.duration_sec must be > 0")
         if self.start_offset_sec < 0:
             raise ValidationError("ClipConfig.start_offset_sec must be >= 0")
+        if self.selection_mode not in SELECTION_MODES:
+            raise ValidationError(
+                f"invalid selection_mode {self.selection_mode!r}; "
+                f"expected one of {SELECTION_MODES}"
+            )
 
 
 @dataclass(frozen=True)
@@ -174,6 +181,80 @@ class ExportProfile:
                 f"invalid reframing {self.reframing!r}; "
                 f"expected one of {REFRAMING_KINDS}"
             )
+
+
+@dataclass(frozen=True)
+class ClipRegion:
+    """A candidate usable range inside a source (ADR-0004)."""
+
+    start_sec: float
+    end_sec: float
+    visual_score: float
+    audio_score: float
+    stability_score: float
+    confidence: float
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def duration_sec(self) -> float:
+        return self.end_sec - self.start_sec
+
+    def validate(self) -> None:
+        if self.end_sec <= self.start_sec:
+            raise ValidationError("ClipRegion.end_sec must be > start_sec")
+        for name in ("visual_score", "audio_score", "stability_score", "confidence"):
+            if not 0.0 <= getattr(self, name) <= 1.0:
+                raise ValidationError(f"ClipRegion.{name} must be in [0, 1]")
+
+
+@dataclass(frozen=True)
+class ClipAnalysis:
+    """Observations + ranked candidates for one source (ADR-0004).
+
+    Contains facts and candidates only; the timeline decision lives in
+    `SelectedClipRange` (chosen by mix_planner).
+    """
+
+    source_fingerprint: str
+    analyzer_version: str
+    duration_sec: float
+    audible_start_sec: float
+    audible_end_sec: float
+    visual_start_sec: float
+    visual_end_sec: float
+    scene_boundaries_sec: tuple[float, ...] = ()
+    motion_envelope: tuple[float, ...] = ()
+    sharpness_envelope: tuple[float, ...] = ()
+    luminance_envelope: tuple[float, ...] = ()
+    audio_energy_envelope: tuple[float, ...] = ()
+    regions: tuple[ClipRegion, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SelectedClipRange:
+    """The persisted selection decision for one clip (ADR-0004).
+
+    `automatic=False` means a manual fixed offset was honored (the range mirrors
+    `start_offset_sec`/`duration_sec`). `candidate_index` records which ranked
+    region was chosen so preview and render stay identical.
+    """
+
+    clip_index: int
+    start_sec: float
+    duration_sec: float
+    automatic: bool
+    candidate_index: int = 0
+    score: float = 0.0
+    reasons: tuple[str, ...] = ()
+
+    def validate(self) -> None:
+        if self.clip_index < 0:
+            raise ValidationError("SelectedClipRange.clip_index must be >= 0")
+        if self.duration_sec <= 0:
+            raise ValidationError("SelectedClipRange.duration_sec must be > 0")
+        if not 0.0 <= self.score <= 1.0:
+            raise ValidationError("SelectedClipRange.score must be in [0, 1]")
 
 
 @dataclass(frozen=True)

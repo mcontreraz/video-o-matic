@@ -4,10 +4,13 @@ import unittest
 
 from videoomatic.models import (
     BeatInfo,
+    ClipAnalysis,
     ClipConfig,
+    ClipRegion,
     ExportProfile,
     OverlayConfig,
     Project,
+    SelectedClipRange,
     TransitionConfig,
     ValidationError,
     VoiceOverConfig,
@@ -35,6 +38,17 @@ class TestClipConfig(unittest.TestCase):
     def test_negative_offset_rejected(self):
         with self.assertRaises(ValidationError):
             ClipConfig(source_path="a.mp4", duration_sec=1, start_offset_sec=-1).validate()
+
+    def test_selection_mode_defaults_auto(self):
+        # T001 (ADR-0004): new projects default to automatic selection
+        self.assertEqual(ClipConfig(source_path="a.mp4", duration_sec=1).selection_mode, "auto")
+
+    def test_invalid_selection_mode_rejected(self):
+        with self.assertRaises(ValidationError):
+            ClipConfig(source_path="a.mp4", duration_sec=1, selection_mode="magic").validate()
+
+    def test_fixed_selection_mode_accepted(self):
+        ClipConfig(source_path="a.mp4", duration_sec=1, selection_mode="fixed").validate()  # no raise
 
 
 class TestTransitionConfig(unittest.TestCase):
@@ -98,6 +112,55 @@ class TestExportProfile(unittest.TestCase):
 
     def test_aspect_ratio(self):
         self.assertAlmostEqual(ExportProfile(name="tiktok", width=1080, height=1920).aspect_ratio, 0.5625)
+
+
+class TestClipSelectionContracts(unittest.TestCase):
+    """T001 (ADR-0004): frozen clip-region/analysis/selection contracts."""
+
+    def _region(self, **overrides):
+        defaults = dict(start_sec=1.0, end_sec=4.0, visual_score=0.5,
+                        audio_score=0.5, stability_score=0.5, confidence=0.8)
+        defaults.update(overrides)
+        return ClipRegion(**defaults)
+
+    def test_clip_region_duration_property(self):
+        self.assertAlmostEqual(self._region().duration_sec, 3.0)
+
+    def test_clip_region_valid(self):
+        self._region().validate()  # no raise
+
+    def test_clip_region_bad_range_rejected(self):
+        with self.assertRaises(ValidationError):
+            self._region(start_sec=4.0, end_sec=1.0).validate()
+
+    def test_clip_region_score_out_of_range_rejected(self):
+        with self.assertRaises(ValidationError):
+            self._region(visual_score=1.5).validate()
+        with self.assertRaises(ValidationError):
+            self._region(confidence=-0.1).validate()
+
+    def test_clip_analysis_defaults_are_tuples(self):
+        analysis = ClipAnalysis(
+            source_fingerprint="fp", analyzer_version="1", duration_sec=10.0,
+            audible_start_sec=1.0, audible_end_sec=9.0,
+            visual_start_sec=0.5, visual_end_sec=9.5,
+        )
+        self.assertIsInstance(analysis.regions, tuple)
+        self.assertIsInstance(analysis.motion_envelope, tuple)
+
+    def test_selected_clip_range_valid(self):
+        rng = SelectedClipRange(clip_index=0, start_sec=2.0, duration_sec=5.0, automatic=True)
+        rng.validate()
+        self.assertEqual(rng.candidate_index, 0)
+
+    def test_selected_clip_range_validation(self):
+        with self.assertRaises(ValidationError):
+            SelectedClipRange(clip_index=-1, start_sec=0.0, duration_sec=1.0, automatic=False).validate()
+        with self.assertRaises(ValidationError):
+            SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=0.0, automatic=False).validate()
+        with self.assertRaises(ValidationError):
+            SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=1.0,
+                              automatic=False, score=2.0).validate()
 
 
 class TestBeatInfo(unittest.TestCase):

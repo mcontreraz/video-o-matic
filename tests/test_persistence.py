@@ -4,14 +4,27 @@ import os
 import tempfile
 import unittest
 
-from videoomatic.models import ClipConfig, OverlayConfig, Project, TransitionConfig, VoiceOverConfig
+from videoomatic.models import (
+    ClipAnalysis,
+    ClipConfig,
+    ClipRegion,
+    OverlayConfig,
+    Project,
+    SelectedClipRange,
+    TransitionConfig,
+    VoiceOverConfig,
+)
 from videoomatic.persistence import (
     atomic_write,
+    clip_analysis_from_dict,
+    clip_analysis_to_dict,
     load_project,
     load_settings,
     project_from_dict,
     read_json,
     save_project,
+    selected_clip_range_from_dict,
+    selected_clip_range_to_dict,
 )
 
 
@@ -64,6 +77,94 @@ class TestProjectPersistence(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("{not json")
             self.assertIsNone(read_json(path))
+
+
+class TestSelectionModePersistence(unittest.TestCase):
+    """T001 (ADR-0004): selection_mode roundtrip + v1 migration."""
+
+    def _project(self, **clip_overrides):
+        clip = dict(source_path="s.mp4", duration_sec=3.0)
+        clip.update(clip_overrides)
+        return Project(
+            name="sel",
+            sources=[ClipConfig(**clip)],
+            transition=TransitionConfig(),
+            overlays=OverlayConfig(),
+            voice_over=VoiceOverConfig(),
+        )
+
+    def test_selection_mode_roundtrip(self):
+        project = self._project(selection_mode="fixed")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.json")
+            save_project(project, path)
+            loaded = load_project(path)
+            self.assertEqual(loaded.sources[0].selection_mode, "fixed")
+
+    def test_new_projects_serialize_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.json")
+            save_project(self._project(), path)  # default selection_mode="auto"
+            loaded = load_project(path)
+            self.assertEqual(loaded.sources[0].selection_mode, "auto")
+
+    def test_v1_project_without_selection_mode_migrates_to_fixed(self):
+        # v1 JSON has no selection_mode key → must load as "fixed" (exact offsets)
+        data = {"name": "v1", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
+        project = project_from_dict(data)
+        self.assertEqual(project.sources[0].selection_mode, "fixed")
+        self.assertEqual(project.sources[0].start_offset_sec, 0.0)
+
+
+class TestClipAnalysisPersistence(unittest.TestCase):
+    """T001 (ADR-0004): analysis/selection serializers roundtrip."""
+
+    def _analysis(self):
+        return ClipAnalysis(
+            source_fingerprint="fp-abc123",
+            analyzer_version="clip-1",
+            duration_sec=10.0,
+            audible_start_sec=1.0,
+            audible_end_sec=9.0,
+            visual_start_sec=0.5,
+            visual_end_sec=9.5,
+            scene_boundaries_sec=(2.0, 4.0, 6.0),
+            motion_envelope=(0.1, 0.2, 0.3),
+            sharpness_envelope=(0.9, 0.8),
+            luminance_envelope=(0.5, 0.6),
+            audio_energy_envelope=(0.0, 0.7),
+            regions=(
+                ClipRegion(start_sec=2.0, end_sec=7.0, visual_score=0.8,
+                           audio_score=0.6, stability_score=0.7, confidence=0.9,
+                           reasons=("motion",)),
+            ),
+            warnings=("decode hiccup",),
+        )
+
+    def test_clip_analysis_roundtrip(self):
+        analysis = self._analysis()
+        loaded = clip_analysis_from_dict(clip_analysis_to_dict(analysis))
+        self.assertEqual(loaded.source_fingerprint, "fp-abc123")
+        self.assertEqual(loaded.scene_boundaries_sec, (2.0, 4.0, 6.0))
+        self.assertEqual(len(loaded.regions), 1)
+        region = loaded.regions[0]
+        self.assertAlmostEqual(region.duration_sec, 5.0)
+        self.assertEqual(region.reasons, ("motion",))
+        self.assertEqual(loaded.warnings, ("decode hiccup",))
+
+    def test_selected_clip_range_roundtrip(self):
+        rng = SelectedClipRange(
+            clip_index=2, start_sec=1.5, duration_sec=5.0, automatic=True,
+            candidate_index=3, score=0.92, reasons=("best-motion",),
+        )
+        loaded = selected_clip_range_from_dict(selected_clip_range_to_dict(rng))
+        self.assertEqual(loaded.clip_index, 2)
+        self.assertEqual(loaded.start_sec, 1.5)
+        self.assertEqual(loaded.duration_sec, 5.0)
+        self.assertTrue(loaded.automatic)
+        self.assertEqual(loaded.candidate_index, 3)
+        self.assertAlmostEqual(loaded.score, 0.92)
+        self.assertEqual(loaded.reasons, ("best-motion",))
 
 
 if __name__ == "__main__":

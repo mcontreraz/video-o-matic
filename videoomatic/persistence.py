@@ -16,10 +16,13 @@ from typing import Any
 from .models import (
     SCHEMA_VERSION,
     BeatInfo,
+    ClipAnalysis,
     ClipConfig,
+    ClipRegion,
     ExportProfile,
     OverlayConfig,
     Project,
+    SelectedClipRange,
     TransitionConfig,
     VoiceOverConfig,
 )
@@ -64,6 +67,7 @@ def project_to_dict(project: Project) -> JSON:
                 "duration_sec": c.duration_sec,
                 "start_offset_sec": c.start_offset_sec,
                 "mute_source": c.mute_source,
+                "selection_mode": c.selection_mode,
             }
             for c in project.sources
         ],
@@ -100,12 +104,16 @@ def project_from_dict(data: JSON) -> Project:
 
     Future schema versions can add migration branches keyed on `data["version"]`.
     """
+    # ADR-0004 migration: a v1 project (no selection_mode key) keeps its exact
+    # offsets and loads as "fixed"; newly constructed ClipConfig defaults to
+    # "auto" at the dataclass level.
     sources = tuple(
         ClipConfig(
             source_path=s["source_path"],
             duration_sec=float(s["duration_sec"]),
             start_offset_sec=float(s.get("start_offset_sec", 0.0)),
             mute_source=bool(s.get("mute_source", False)),
+            selection_mode=str(s.get("selection_mode", "fixed")),
         )
         for s in data.get("sources", [])
     )
@@ -207,4 +215,94 @@ def profile_from_dict(data: JSON) -> ExportProfile:
         audio_codec=str(data.get("audio_codec", "aac")),
         audio_bitrate=str(data.get("audio_bitrate", "192k")),
         reframing=str(data.get("reframing", "center-crop")),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Clip analysis / selection (ADR-0004, T001)
+# --------------------------------------------------------------------------- #
+
+def clip_region_to_dict(region: ClipRegion) -> JSON:
+    return {
+        "start_sec": region.start_sec,
+        "end_sec": region.end_sec,
+        "visual_score": region.visual_score,
+        "audio_score": region.audio_score,
+        "stability_score": region.stability_score,
+        "confidence": region.confidence,
+        "reasons": list(region.reasons),
+    }
+
+
+def clip_region_from_dict(data: JSON) -> ClipRegion:
+    return ClipRegion(
+        start_sec=float(data["start_sec"]),
+        end_sec=float(data["end_sec"]),
+        visual_score=float(data.get("visual_score", 0.0)),
+        audio_score=float(data.get("audio_score", 0.0)),
+        stability_score=float(data.get("stability_score", 0.0)),
+        confidence=float(data.get("confidence", 0.0)),
+        reasons=tuple(data.get("reasons", ())),
+    )
+
+
+def clip_analysis_to_dict(analysis: ClipAnalysis) -> JSON:
+    return {
+        "source_fingerprint": analysis.source_fingerprint,
+        "analyzer_version": analysis.analyzer_version,
+        "duration_sec": analysis.duration_sec,
+        "audible_start_sec": analysis.audible_start_sec,
+        "audible_end_sec": analysis.audible_end_sec,
+        "visual_start_sec": analysis.visual_start_sec,
+        "visual_end_sec": analysis.visual_end_sec,
+        "scene_boundaries_sec": list(analysis.scene_boundaries_sec),
+        "motion_envelope": list(analysis.motion_envelope),
+        "sharpness_envelope": list(analysis.sharpness_envelope),
+        "luminance_envelope": list(analysis.luminance_envelope),
+        "audio_energy_envelope": list(analysis.audio_energy_envelope),
+        "regions": [clip_region_to_dict(r) for r in analysis.regions],
+        "warnings": list(analysis.warnings),
+    }
+
+
+def clip_analysis_from_dict(data: JSON) -> ClipAnalysis:
+    return ClipAnalysis(
+        source_fingerprint=str(data["source_fingerprint"]),
+        analyzer_version=str(data.get("analyzer_version", "")),
+        duration_sec=float(data.get("duration_sec", 0.0)),
+        audible_start_sec=float(data.get("audible_start_sec", 0.0)),
+        audible_end_sec=float(data.get("audible_end_sec", 0.0)),
+        visual_start_sec=float(data.get("visual_start_sec", 0.0)),
+        visual_end_sec=float(data.get("visual_end_sec", 0.0)),
+        scene_boundaries_sec=tuple(float(x) for x in data.get("scene_boundaries_sec", ())),
+        motion_envelope=tuple(float(x) for x in data.get("motion_envelope", ())),
+        sharpness_envelope=tuple(float(x) for x in data.get("sharpness_envelope", ())),
+        luminance_envelope=tuple(float(x) for x in data.get("luminance_envelope", ())),
+        audio_energy_envelope=tuple(float(x) for x in data.get("audio_energy_envelope", ())),
+        regions=tuple(clip_region_from_dict(r) for r in data.get("regions", ())),
+        warnings=tuple(data.get("warnings", ())),
+    )
+
+
+def selected_clip_range_to_dict(range_: SelectedClipRange) -> JSON:
+    return {
+        "clip_index": range_.clip_index,
+        "start_sec": range_.start_sec,
+        "duration_sec": range_.duration_sec,
+        "automatic": range_.automatic,
+        "candidate_index": range_.candidate_index,
+        "score": range_.score,
+        "reasons": list(range_.reasons),
+    }
+
+
+def selected_clip_range_from_dict(data: JSON) -> SelectedClipRange:
+    return SelectedClipRange(
+        clip_index=int(data["clip_index"]),
+        start_sec=float(data["start_sec"]),
+        duration_sec=float(data["duration_sec"]),
+        automatic=bool(data.get("automatic", False)),
+        candidate_index=int(data.get("candidate_index", 0)),
+        score=float(data.get("score", 0.0)),
+        reasons=tuple(data.get("reasons", ())),
     )
