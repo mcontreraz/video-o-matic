@@ -71,6 +71,7 @@ class TestSparseSampler(unittest.TestCase):
         self.assertGreater(analysis.visual_end_sec, analysis.visual_start_sec)
         self.assertTrue(analysis.source_fingerprint)
         self.assertEqual(analysis.analyzer_version, analyzer_version())
+        self.assertEqual(analysis.sample_interval_sec, 0.25)  # T004 review: cadence persists
 
     def test_frozen_motion_near_zero(self):
         analysis = sample_clip(self.dir / "frozen.mp4")

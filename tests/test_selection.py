@@ -1,18 +1,16 @@
-"""Tests for the T004 deterministic range selection (ADR-0004 §4/§5/§8).
-
-Pure tests over synthetic ClipAnalysis envelopes (no media), plus a guarded
-end-to-end test against the real sampler that activates once T003 lands.
-"""
+"""Tests for the T004 deterministic range selection (ADR-0004 §1/§4/§5/§8)
+and its PR #4 review fixes (candidates contract, bounds, cadence, config)."""
 
 import unittest
 
 from videoomatic.clip_analysis import (
     SelectionConfig,
+    generate_candidates,
     select_clip_range,
 )
-from videoomatic.models import ClipAnalysis, ValidationError
+from videoomatic.models import ClipAnalysis, ClipRegion, ValidationError
 
-try:  # T003 sampler — unavailable until PR #3 merges into main
+try:  # T003 sampler — merged into main
     from videoomatic.clip_analysis import sample_clip
     _HAVE_SAMPLER = True
 except ImportError:  # pragma: no cover
@@ -22,9 +20,9 @@ except ImportError:  # pragma: no cover
 
 def make_analysis(*, duration=10.0, dark=0.1, motion=0.05, sharp=0.1,
                   scene=(), warnings=(), visual_start=0.0, visual_end=None,
-                  n=None) -> ClipAnalysis:
+                  n=None, interval=0.25) -> ClipAnalysis:
     """Build a ClipAnalysis with flat synthetic envelopes."""
-    n = n or max(4, round(duration / 0.25) + 1)
+    n = n or max(4, round(duration / interval) + 1)
     return ClipAnalysis(
         source_fingerprint="fp-test",
         analyzer_version="test",
@@ -38,6 +36,7 @@ def make_analysis(*, duration=10.0, dark=0.1, motion=0.05, sharp=0.1,
         sharpness_envelope=tuple(sharp for _ in range(n)),
         luminance_envelope=tuple(dark for _ in range(n)),
         warnings=tuple(warnings),
+        sample_interval_sec=interval,
     )
 
 
@@ -105,6 +104,145 @@ class TestSelectClipRange(unittest.TestCase):
         analysis = make_analysis(duration=6.0, motion=0.0, dark=0.95)
         with self.assertRaises(ValidationError):
             select_clip_range(analysis, 3.0, strict=True)
+
+
+class TestPr4ReviewFixes(unittest.TestCase):
+    """P1 findings from the PR #4 review."""
+
+    def test_duration_single_source_of_truth(self):
+        # P1 #1: a late scene boundary must not produce a range beyond the file
+        # even when an old-style config carried a different duration
+        analysis = make_analysis(duration=10.0, scene=(8.0,))
+        rng = select_clip_range(analysis, 5.0)
+        self.assertLessEqual(rng.start_sec + 5.0, 10.0 + 1e-6)
+        self.assertNotEqual(rng.start_sec, 8.0)  # 8+5=13 > 10 → not a candidate
+
+    def test_candidates_respect_visual_bounds(self):
+        # P1 #2: scene boundary at 1.0 must not be selected when the usable
+        # visual range starts at 2.0
+        analysis = make_analysis(duration=10.0, scene=(1.0,), visual_start=2.0)
+        rng = select_clip_range(analysis, 3.0)
+        self.assertGreaterEqual(rng.start_sec, 1.99)
+
+    def test_strict_rejects_all_dark_even_with_motion(self):
+        # P1 #2: hard exclusion → ineligible; strict must raise, never accept
+        analysis = make_analysis(duration=10.0, dark=0.95, motion=0.1, scene=(4.0,))
+        with self.assertRaises(ValidationError):
+            select_clip_range(analysis, 3.0, strict=True)
+        self.assertEqual(generate_candidates(analysis, 3.0), ())  # no eligible
+
+    def test_selection_config_validates_grid_step(self):
+        # P1 #3: invalid grid must never hang the automix
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValidationError):
+                SelectionConfig(grid_step_sec=bad)
+        SelectionConfig(grid_step_sec=0.5).__post_init__()  # valid: no raise
+
+    def test_cadence_comes_from_analysis(self):
+        # P1 #4: envelopes sampled at interval 1.0 must map index i → t=i s
+        analysis = make_analysis(duration=10.0, interval=1.0, n=11,
+                                 visual_start=0.0)
+        # motion rise at index 4 → candidate at t=4.0, not t=1.0
+        motion = list(analysis.motion_envelope)
+        motion[4] = 0.1
+        analysis = ClipAnalysis(
+            **{f: getattr(analysis, f) for f in (
+                "source_fingerprint", "analyzer_version", "duration_sec",
+                "audible_start_sec", "audible_end_sec", "visual_start_sec",
+                "visual_end_sec", "scene_boundaries_sec",
+                "sharpness_envelope", "luminance_envelope",
+                "audio_energy_envelope", "regions", "warnings",
+                "sample_interval_sec")},
+            motion_envelope=tuple(motion),
+        )
+        starts = [r.start_sec for r in generate_candidates(analysis, 2.0)]
+        self.assertIn(4.0, starts)
+
+    def test_generate_candidates_contract(self):
+        # P1 #5: generate_candidates returns ranked ClipRegion candidates and
+        # select references candidate_index=0 (the top of the ranking)
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        regions = generate_candidates(analysis, 3.0)
+        self.assertIsInstance(regions, tuple)
+        self.assertTrue(all(isinstance(r, ClipRegion) for r in regions))
+        self.assertGreater(len(regions), 0)
+        # decision references the top candidate
+        rng = select_clip_range(analysis, 3.0)
+        self.assertEqual(rng.candidate_index, 0)
+        self.assertEqual(rng.start_sec, regions[0].start_sec)
+        for r in regions:
+            self.assertAlmostEqual(r.end_sec - r.start_sec, 3.0, places=3)
+
+    def test_clip_region_components_are_semantic(self):
+        # P1 review #6: visual_score/stability_score/confidence keep their real
+        # meaning; the weighted total lives in SelectedClipRange.score
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        rng = select_clip_range(analysis, 3.0)
+        region = generate_candidates(analysis, 3.0)[0]
+        # uniform motion → visual = mean_motion/MOTION_ACTIVE_REF = 0.5
+        self.assertAlmostEqual(region.visual_score, 0.5, places=3)
+        # uniform envelope → std 0 → stability 1.0
+        self.assertAlmostEqual(region.stability_score, 1.0, places=3)
+        self.assertAlmostEqual(region.confidence, 1.0, places=3)
+        # score is the weighted total, not the visual component
+        self.assertGreater(rng.score, region.visual_score)
+        self.assertLessEqual(rng.score, 1.0)
+
+    def test_candidate_index_stable_for_another_moment(self):
+        # P1 #5: ranking is stable → "otro momento" can advance by index
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        regions = generate_candidates(analysis, 2.0)
+        self.assertEqual(len(regions), len(set(r.start_sec for r in regions)))
+
+
+class TestPr6ReviewFixes(unittest.TestCase):
+    """P1/P2 findings from the PR #6 review."""
+
+    def test_fallback_to_zero_when_no_visual_range_fits(self):
+        # P1 #1: visual 8..9 + D=3 → no complete range fits → 0.0, distinct reason
+        analysis = make_analysis(duration=10.0, visual_start=8.0, visual_end=9.0)
+        rng = select_clip_range(analysis, 3.0)
+        self.assertEqual(rng.start_sec, 0.0)
+        self.assertTrue(any("no complete visual range" in r for r in rng.reasons))
+
+    def test_non_finite_duration_rejected(self):
+        # P1 #3: NaN/inf must be ValidationError, never internal failures
+        analysis = make_analysis(duration=10.0)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValidationError):
+                generate_candidates(analysis, bad)
+            with self.assertRaises(ValidationError):
+                select_clip_range(analysis, bad)
+        with self.assertRaises(ValidationError):
+            select_clip_range(analysis, 3.0, clip_index=-1)
+
+    def test_analysis_validate_called(self):
+        # P1 #3: an invalid analysis payload is rejected up front
+        bad = make_analysis(duration=10.0)
+        bad = ClipAnalysis(**{f: getattr(bad, f) for f in (
+            "source_fingerprint", "analyzer_version", "duration_sec",
+            "audible_start_sec", "audible_end_sec", "visual_start_sec",
+            "visual_end_sec", "scene_boundaries_sec", "motion_envelope",
+            "sharpness_envelope", "luminance_envelope", "audio_energy_envelope",
+            "regions", "warnings")},
+            sample_interval_sec=0.0)  # invalid cadence
+        with self.assertRaises(ValidationError):
+            generate_candidates(bad, 3.0)
+
+    def test_boundary_tolerance_is_effective(self):
+        # P2: two configs with different tolerances must rank differently
+        analysis = make_analysis(duration=10.0, scene=(4.0,), visual_start=0.0)
+        tight = SelectionConfig(boundary_tolerance_sec=0.0)
+        wide = SelectionConfig(boundary_tolerance_sec=1.5)
+        rng_tight = select_clip_range(analysis, 2.0, config=tight)
+        rng_wide = select_clip_range(analysis, 2.0, config=wide)
+        # boundary at 4.0: tight gives the scene bonus only at 4.0; wide gives
+        # it to any start within 1.5s (3.0, 4.0, 5.0) → earliest-with-bonus
+        # wins (3.0). Same score, different chosen start ⇒ tolerance is
+        # effective (P2).
+        self.assertEqual(rng_tight.start_sec, 4.0)
+        self.assertEqual(rng_wide.start_sec, 3.0)
+        self.assertAlmostEqual(rng_tight.score, rng_wide.score, places=3)
 
 
 @unittest.skipIf(not _HAVE_SAMPLER, "T003 sampler not merged yet")

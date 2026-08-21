@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import math
 import queue
 import subprocess
 import tempfile
@@ -27,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from .models import ClipAnalysis, SelectedClipRange, ValidationError
+from .models import ClipAnalysis, ClipRegion, SelectedClipRange, ValidationError
 from .persistence import (
     atomic_write,
     clip_analysis_from_dict,
@@ -43,7 +44,7 @@ if TYPE_CHECKING:  # pragma: no cover - static checking only
 # with an older version are invalidated (ADR-0004 §7: analyzer_version).
 METRICS_VERSION = "t002-1"
 # Bump when the sampling strategy changes (interval, scale, refinement).
-SAMPLER_VERSION = "t003-1"
+SAMPLER_VERSION = "t003-2"  # cache interpretation change: sample_interval_sec
 
 # Versioned metric thresholds (ADR-0004 §5) — not hidden mutable preferences.
 # Chosen so synthetic tests are unambiguous; real tuning happens later against
@@ -507,6 +508,7 @@ def sample_clip(source: str | Path, config: SampleConfig | None = None,
         sharpness_envelope=tuple(sharp),
         luminance_envelope=tuple(dark),  # dark_ratio is the luminance-quality signal
         warnings=tuple(warnings),
+        sample_interval_sec=config.interval_sec,  # T004 review: cadence travels with analysis
     )
     analysis.validate()
 
@@ -515,11 +517,11 @@ def sample_clip(source: str | Path, config: SampleConfig | None = None,
     return analysis
 
 # --------------------------------------------------------------------------- #
-# T004 — deterministic candidate generation + scoring (ADR-0004 §4/§5)
+# T004 — candidate generation + scoring (ADR-0004 §1/§4/§5)
 # --------------------------------------------------------------------------- #
 
 # Bump when scoring weights/formulas change so persisted plans stay comparable.
-SELECTION_VERSION = "t004-1"
+SELECTION_VERSION = "t004-2"
 
 # Versioned scoring weights (ADR-0004 §5) — not hidden mutable preferences.
 W_VISUAL_ACTIVITY = 0.35
@@ -532,28 +534,40 @@ EXCLUSION_DARK_RATIO = 0.9       # mean dark_ratio above this → hard exclusion
 EXCLUSION_FROZEN_FRACTION = 0.5  # frozen-sample fraction above this → hard exclusion
 MOTION_ACTIVE_REF = 0.1          # mean |frame diff| considered fully active
 SHARPNESS_REF = 0.1              # laplacian variance considered sharp
-LOW_CONFIDENCE_SCORE = 0.05      # best score below this → fallback
 LOW_CONFIDENCE_RATIO = 0.25      # best confidence below this → fallback
-ENVELOPE_INTERVAL_SEC = 0.25     # must match the sampler SampleConfig.interval_sec
 GRID_STEP_SEC = 1.0              # regular fallback grid step
 BOUNDARY_TOLERANCE_SEC = 0.3     # scene boundary within this of start → bonus
 
 
 @dataclass(frozen=True)
 class SelectionConfig:
-    """Candidate/scoring parameters for `select_clip_range` (versioned)."""
+    """Candidate/scoring parameters (versioned). `duration_sec` is NOT part of
+    the config — the function argument is the single source of truth (P1 #1)."""
 
-    duration_sec: float
     grid_step_sec: float = GRID_STEP_SEC
-    boundary_tolerance_sec: float = 0.3
+    boundary_tolerance_sec: float = BOUNDARY_TOLERANCE_SEC
+
+    def __post_init__(self) -> None:
+        # P1 #3: an invalid config must never hang the automix.
+        for name, value in (("grid_step_sec", self.grid_step_sec),
+                            ("boundary_tolerance_sec", self.boundary_tolerance_sec)):
+            if not math.isfinite(value) or value < 0:
+                raise ValidationError(f"SelectionConfig.{name} must be finite and >= 0")
+        if self.grid_step_sec <= 0:
+            raise ValidationError("SelectionConfig.grid_step_sec must be > 0")
 
 
 def _env_window(analysis: ClipAnalysis, start_sec: float,
                 duration_sec: float) -> tuple[int, int]:
-    """Envelope index window [i0, i1) for a time range."""
-    i0 = max(0, round(start_sec / ENVELOPE_INTERVAL_SEC))
+    """Envelope index window [i0, i1) for a time range.
+
+    P1 #4: uses `analysis.sample_interval_sec` (the cadence the sampler
+    actually used) instead of a module-level magic constant.
+    """
+    interval = analysis.sample_interval_sec
+    i0 = max(0, round(start_sec / interval))
     i1 = min(len(analysis.motion_envelope),
-             round((start_sec + duration_sec) / ENVELOPE_INTERVAL_SEC) + 1)
+             round((start_sec + duration_sec) / interval) + 1)
     return i0, i1
 
 
@@ -568,15 +582,23 @@ def _std(values: tuple[float, ...]) -> float:
     return (sum((v - m) ** 2 for v in values) / len(values)) ** 0.5
 
 
-def _score_range(analysis: ClipAnalysis, start_sec: float,
-                 duration_sec: float) -> tuple[float, float, tuple[str, ...]]:
-    """Score one candidate range → (score, confidence, reasons)."""
+def _score_range(analysis: ClipAnalysis, config: SelectionConfig,
+                 start_sec: float, duration_sec: float
+                 ) -> tuple[float, float, float, float, float, tuple[str, ...]]:
+    """Score one candidate range → normalized components (P1 review #6).
+
+    Returns (visual, sharp_expo, scene, stability, confidence, reasons) — the
+    weighted total is computed by the caller for ranking/score, so the
+    `ClipRegion` components keep their real semantics (P1 #2). Hard exclusions
+    are recorded in `reasons` and make the candidate ineligible in
+    `generate_candidates`, never just cheaper (P1 #4 PR #4).
+    """
     i0, i1 = _env_window(analysis, start_sec, duration_sec)
     motion = analysis.motion_envelope[i0:i1]
     dark = analysis.luminance_envelope[i0:i1]
     sharp = analysis.sharpness_envelope[i0:i1]
     if not motion:
-        return 0.0, 0.0, ("empty envelope range",)
+        return 0.0, 0.0, 0.0, 0.0, 0.0, ("empty envelope range",)
 
     mean_motion = _mean(motion)
     mean_dark = _mean(dark)
@@ -584,110 +606,189 @@ def _score_range(analysis: ClipAnalysis, start_sec: float,
     frozen_frac = sum(1 for m in motion if m < FREEZE_MOTION_THRESHOLD) / len(motion)
 
     reasons: list[str] = []
-    excluded = False
     if mean_dark > EXCLUSION_DARK_RATIO:
-        excluded = True
         reasons.append(f"excluded: dark ({mean_dark:.2f})")
     if frozen_frac > EXCLUSION_FROZEN_FRACTION:
-        excluded = True
         reasons.append(f"excluded: frozen ({frozen_frac:.2f})")
 
     visual = min(1.0, mean_motion / MOTION_ACTIVE_REF)
     sharp_expo = min(1.0, mean_sharp / SHARPNESS_REF) * (1.0 - mean_dark)
-    scene = 1.0 if any(abs(b - start_sec) <= BOUNDARY_TOLERANCE_SEC
+    scene = 1.0 if any(abs(b - start_sec) <= config.boundary_tolerance_sec
                        for b in analysis.scene_boundaries_sec) else 0.0
     # Temporal stability: quality persists, but a static image is not rewarded.
     stability = 0.0 if mean_motion < 1e-3 else max(0.0, 1.0 - _std(motion) / (mean_motion + 1e-9))
 
-    total = ((W_VISUAL_ACTIVITY + W_AUDIO_ACTIVITY) * visual
-             + W_SHARPNESS_EXPOSURE * sharp_expo
-             + W_SCENE_BOUNDARY * scene
-             + W_TEMPORAL_STABILITY * stability)
-    if excluded:
-        total *= 0.1
-
-    expected = round(duration_sec / ENVELOPE_INTERVAL_SEC) + 1
+    expected = round(duration_sec / analysis.sample_interval_sec) + 1
     coverage = min(1.0, len(motion) / max(1, expected))
     confidence = coverage * (0.8 if analysis.warnings else 1.0)
 
-    reasons.append(f"score={total:.3f} conf={confidence:.2f}")
-    return total, confidence, tuple(reasons)
+    reasons.append(f"score={_weighted_total(visual, sharp_expo, scene, stability):.3f} "
+                   f"conf={confidence:.2f}")
+    return visual, sharp_expo, scene, stability, confidence, tuple(reasons)
 
 
-def _candidate_starts(analysis: ClipAnalysis, config: SelectionConfig) -> list[float]:
-    """Deterministic candidate start times that fit `duration_sec` (ADR-0004 §4)."""
-    duration = config.duration_sec
+def _weighted_total(visual: float, sharp_expo: float, scene: float,
+                    stability: float) -> float:
+    """Weighted total used for ranking and SelectedClipRange.score."""
+    return ((W_VISUAL_ACTIVITY + W_AUDIO_ACTIVITY) * visual
+            + W_SHARPNESS_EXPOSURE * sharp_expo
+            + W_SCENE_BOUNDARY * scene
+            + W_TEMPORAL_STABILITY * stability)
+
+
+def _candidate_starts(analysis: ClipAnalysis, config: SelectionConfig,
+                      duration_sec: float) -> list[float]:
+    """Deterministic candidate start times (ADR-0004 §4).
+
+    P1 #2 (PR #4): candidates are restricted to ranges that fit **completely
+    inside the visual bounds** [visual_start_sec, visual_end_sec] (not just the
+    file), so a scene boundary before the usable start is never selected. The
+    regular fallback grid starts at the visual start.
+    """
+    lo = max(0.0, analysis.visual_start_sec)
+    hi = min(analysis.duration_sec, analysis.visual_end_sec) - duration_sec
+    if hi < lo - 1e-6:
+        return []  # no range fits inside the visual bounds
+
     starts: set[float] = set()
-    # 1) strong scene boundaries
+    # 1) strong scene boundaries inside the usable window
     for b in analysis.scene_boundaries_sec:
-        if 0.0 <= b and b + duration <= analysis.duration_sec + 1e-6:
+        if lo - 1e-6 <= b <= hi + 1e-6:
             starts.add(round(b, 3))
-    # 2) sustained motion/activity rises
+    # 2) sustained motion/activity rises inside the usable window
     env = analysis.motion_envelope
     for i in range(1, len(env)):
         if env[i] > env[i - 1] + 1e-4 and env[i] > 0.02:
-            t = round(i * ENVELOPE_INTERVAL_SEC, 3)
-            if t + duration <= analysis.duration_sec + 1e-6:
+            t = round(i * analysis.sample_interval_sec, 3)
+            if lo - 1e-6 <= t <= hi + 1e-6:
                 starts.add(t)
     # 3) regular fallback grid
-    t = 0.0
-    while t + duration <= analysis.duration_sec + 1e-6:
+    t = lo
+    while t <= hi + 1e-6:
         starts.add(round(t, 3))
         t += config.grid_step_sec
     return sorted(starts)
 
 
+def generate_candidates(analysis: ClipAnalysis, duration_sec: float, *,
+                        config: SelectionConfig | None = None) -> tuple[ClipRegion, ...]:
+    """T004 contract: pure, ranked candidate regions (ADR-0004 §1, P1 #5).
+
+    Separates observations → candidates → decision: this returns the ranked
+    eligible `ClipRegion` candidates with **real component semantics**
+    (visual/stability/confidence — P1 review #6); the decision
+    (`SelectedClipRange`) is chosen from this ranking by `select_clip_range`,
+    whose `candidate_index` references the position here (stable for a future
+    "choose another moment"). The weighted total is recomputed by the decision
+    layer via `_score_range` (P1 review #6).
+    """
+    analysis.validate()  # P1 review #6: reject non-finite/implausible payloads
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
+        raise ValidationError("duration_sec must be a finite, positive number")
+    if duration_sec > analysis.duration_sec + 1e-6:
+        raise ValidationError(
+            f"source too short: {analysis.duration_sec:.2f}s < requested {duration_sec:.2f}s"
+        )
+    config = config or SelectionConfig()
+
+    ranked = []
+    for start in _candidate_starts(analysis, config, duration_sec):
+        visual, sharp_expo, scene, stability, conf, reasons = _score_range(
+            analysis, config, start, duration_sec)
+        total = _weighted_total(visual, sharp_expo, scene, stability)
+        ranked.append((total, conf, -start, start, reasons,
+                       visual, scene, stability))
+    ranked.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+
+    regions: list[ClipRegion] = []
+    for total, conf, _, start, reasons, visual, scene, stability in ranked:
+        if any(r.startswith("excluded") for r in reasons):
+            continue  # P1 #2 (PR #4): hard exclusions make a candidate ineligible
+        regions.append(ClipRegion(
+            start_sec=round(start, 3),
+            end_sec=round(start + duration_sec, 3),
+            visual_score=round(visual, 4),
+            audio_score=0.0,
+            stability_score=round(stability, 4),
+            confidence=round(conf, 4),
+            reasons=reasons,
+        ))
+    return tuple(regions)
+
+
 def _earliest_usable(analysis: ClipAnalysis, duration_sec: float) -> float:
-    """Earliest non-black usable start, clamped to fit the duration (ADR-0004 §8)."""
-    return max(0.0, min(analysis.visual_start_sec,
-                        max(0.0, analysis.duration_sec - duration_sec)))
+    """Fallback start (ADR-0004 §8).
+
+    Earliest start inside the visual bounds when one fits; otherwise **0.0**
+    (never a range that starts before the usable content and ends after it —
+    P1 review #6). Callers add a distinct reason explaining which case.
+    """
+    lo = max(0.0, analysis.visual_start_sec)
+    hi = min(analysis.duration_sec, analysis.visual_end_sec) - duration_sec
+    if hi >= lo - 1e-6:
+        return lo
+    return 0.0
 
 
 def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
                       clip_index: int = 0,
                       config: SelectionConfig | None = None,
                       strict: bool = False) -> SelectedClipRange:
-    """Choose the best usable range of exactly `duration_sec` (ADR-0004 §4/§5).
+    """Choose the best eligible range of exactly `duration_sec` (ADR-0004 §4/§5).
 
-    Deterministic tie-break: higher score → higher confidence → earlier start.
-    Never shortens the requested duration (raises `ValidationError` when the
-    source cannot fit it). When every candidate is excluded or low-confidence,
-    falls back to the earliest usable range with a warning reason; `strict`
-    raises instead.
+    Decision layer over `generate_candidates` (P1 #5): picks the top ranked
+    eligible region (`candidate_index` = position in the ranking) and reports
+    the **weighted total** as `score` (P1 review #6). Never shortens the
+    requested duration (raises when the source cannot fit it). With no
+    eligible candidate or low confidence, falls back per ADR-0004 §8 with a
+    distinct reason; `strict` raises instead (P1 #2 PR #4: a hard exclusion can
+    never be accepted silently).
     """
-    if duration_sec <= 0:
-        raise ValidationError("duration_sec must be > 0")
+    analysis.validate()
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
+        raise ValidationError("duration_sec must be a finite, positive number")
     if duration_sec > analysis.duration_sec + 1e-6:
         raise ValidationError(
             f"source too short: {analysis.duration_sec:.2f}s < requested {duration_sec:.2f}s"
         )
-    config = config or SelectionConfig(duration_sec=duration_sec)
+    if clip_index < 0:
+        raise ValidationError("clip_index must be >= 0")
+    config = config or SelectionConfig()
 
-    ranked = []
-    for start in _candidate_starts(analysis, config):
-        score, conf, reasons = _score_range(analysis, start, duration_sec)
-        ranked.append((score, conf, -start, start, reasons))
-    ranked.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+    regions = generate_candidates(analysis, duration_sec, config=config)
+    if regions:
+        region = regions[0]
+        if region.confidence >= LOW_CONFIDENCE_RATIO:
+            visual, sharp_expo, scene, stability, conf, _ = _score_range(
+                analysis, config, region.start_sec, duration_sec)
+            return SelectedClipRange(
+                clip_index=clip_index,
+                start_sec=region.start_sec,
+                duration_sec=duration_sec,
+                automatic=True,
+                candidate_index=0,
+                score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
+                reasons=region.reasons,
+            )
 
-    if ranked:
-        score, conf, _, start, reasons = ranked[0]
-        if score < LOW_CONFIDENCE_SCORE or conf < LOW_CONFIDENCE_RATIO:
-            start = _earliest_usable(analysis, duration_sec)
-            score, conf, reasons = _score_range(analysis, start, duration_sec)
-            reasons = reasons + ("fallback: low-confidence candidates, earliest usable range",)
+    # Fallback per ADR-0004 §8: earliest usable inside bounds, or 0.0 when no
+    # complete visual range exists (P1 review #6 — distinct reason).
+    start = _earliest_usable(analysis, duration_sec)
+    visual, sharp_expo, scene, stability, conf, reasons = _score_range(
+        analysis, config, start, duration_sec)
+    if start == 0.0 and analysis.visual_start_sec > 1e-6:
+        fb = "fallback: no complete visual range within bounds, start at 0.0"
     else:
-        start = _earliest_usable(analysis, duration_sec)
-        score, conf, reasons = _score_range(analysis, start, duration_sec)
-        reasons = reasons + ("fallback: earliest usable range",)
-
-    if score < LOW_CONFIDENCE_SCORE and strict:
-        raise ValidationError(f"no usable range found for {duration_sec:.2f}s (strict mode)")
-
+        fb = "fallback: no eligible candidate, earliest usable range"
+    reasons = reasons + (fb,)
+    if strict:
+        raise ValidationError(f"no eligible range found for {duration_sec:.2f}s (strict mode)")
     return SelectedClipRange(
         clip_index=clip_index,
         start_sec=round(start, 3),
         duration_sec=duration_sec,
         automatic=True,
-        score=round(score, 4),
+        candidate_index=0,
+        score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
         reasons=reasons,
     )

@@ -264,6 +264,7 @@ def clip_analysis_to_dict(analysis: ClipAnalysis) -> JSON:
         "audio_energy_envelope": list(analysis.audio_energy_envelope),
         "regions": [clip_region_to_dict(r) for r in analysis.regions],
         "warnings": list(analysis.warnings),
+        "sample_interval_sec": analysis.sample_interval_sec,
     }
 
 
@@ -283,6 +284,7 @@ def clip_analysis_from_dict(data: JSON) -> ClipAnalysis:
         audio_energy_envelope=tuple(float(x) for x in data.get("audio_energy_envelope", ())),
         regions=tuple(clip_region_from_dict(r) for r in data.get("regions", ())),
         warnings=tuple(data.get("warnings", ())),
+        sample_interval_sec=float(data.get("sample_interval_sec", 0.25)),
     )
 
 
