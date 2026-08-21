@@ -48,19 +48,25 @@ class TestToGray(unittest.TestCase):
         out = to_gray(np.full((4, 4), 1, dtype=np.uint8))
         self.assertAlmostEqual(float(out[0, 0]), 1 / 255, places=6)
 
-    def test_rgb_luma_coefficients(self):
-        # Pure red: 0.299*1 + 0 + 0
-        frame = np.zeros((2, 2, 3), dtype=np.uint8)
-        frame[..., 0] = 255  # BGR: B=0, G=0, R=255
-        out = to_gray(frame)
-        self.assertAlmostEqual(float(out[0, 0]), 0.299, places=4)
+    def test_bgr_luma_coefficients(self):
+        # BGR input (pipeline contract): channel 0 = Blue → 0.114,
+        # channel 2 = Red → 0.299 (same as cv2.COLOR_BGR2GRAY).
+        blue = np.zeros((2, 2, 3), dtype=np.uint8)
+        blue[..., 0] = 255
+        self.assertAlmostEqual(float(to_gray(blue)[0, 0]), 0.114, places=4)
+        red = np.zeros((2, 2, 3), dtype=np.uint8)
+        red[..., 2] = 255
+        self.assertAlmostEqual(float(to_gray(red)[0, 0]), 0.299, places=4)
+        green = np.zeros((2, 2, 3), dtype=np.uint8)
+        green[..., 1] = 255
+        self.assertAlmostEqual(float(to_gray(green)[0, 0]), 0.587, places=4)
 
     def test_4channel_uses_first_three(self):
         frame = np.zeros((2, 2, 4), dtype=np.uint8)
-        frame[..., 0] = 255
+        frame[..., 0] = 255  # blue
         frame[..., 3] = 255  # alpha ignored
         out = to_gray(frame)
-        self.assertAlmostEqual(float(out[0, 0]), 0.299, places=4)
+        self.assertAlmostEqual(float(out[0, 0]), 0.114, places=4)
 
 
 class TestLuminanceMetrics(unittest.TestCase):

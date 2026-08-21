@@ -43,11 +43,12 @@ def to_gray(frame: np.ndarray) -> np.ndarray:
     if arr.ndim == 2:
         gray = arr.astype(np.float32)
         return gray / 255.0 if arr.dtype.kind == "u" else gray
-    rgb = arr[..., :3].astype(np.float32)
+    bgr = arr[..., :3].astype(np.float32)
     if arr.dtype.kind == "u":
-        rgb = rgb / 255.0
-    # Rec.601 luma — same coefficients as cv2.cvtColor(..., COLOR_BGR2GRAY).
-    return rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+        bgr = bgr / 255.0
+    # Rec.601 luma with BGR weights — same result as
+    # cv2.cvtColor(..., COLOR_BGR2GRAY): B*0.114 + G*0.587 + R*0.299.
+    return bgr[..., 0] * 0.114 + bgr[..., 1] * 0.587 + bgr[..., 2] * 0.299
 
 
 def mean_luminance(gray: np.ndarray) -> float:
