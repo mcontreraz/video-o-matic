@@ -102,18 +102,20 @@ def project_to_dict(project: Project) -> JSON:
 def project_from_dict(data: JSON) -> Project:
     """Build a Project tolerantly: missing optional fields fall back to defaults.
 
-    Future schema versions can add migration branches keyed on `data["version"]`.
+    Schema migration (PR #1): the declared `version` decides how a missing
+    `selection_mode` is interpreted — legacy (< SCHEMA_VERSION) loads as
+    "fixed" (exact offsets preserved); current schema defaults to "auto".
+    An explicit `selection_mode` always wins over the migration default.
     """
-    # ADR-0004 migration: a v1 project (no selection_mode key) keeps its exact
-    # offsets and loads as "fixed"; newly constructed ClipConfig defaults to
-    # "auto" at the dataclass level.
+    declared_version = int(data.get("version", 1))  # missing version = legacy v1
+    legacy = declared_version < SCHEMA_VERSION
     sources = tuple(
         ClipConfig(
             source_path=s["source_path"],
             duration_sec=float(s["duration_sec"]),
             start_offset_sec=float(s.get("start_offset_sec", 0.0)),
             mute_source=bool(s.get("mute_source", False)),
-            selection_mode=str(s.get("selection_mode", "fixed")),
+            selection_mode=str(s.get("selection_mode", "fixed" if legacy else "auto")),
         )
         for s in data.get("sources", [])
     )
@@ -149,7 +151,7 @@ def project_from_dict(data: JSON) -> Project:
         background_music=data.get("background_music"),
         output_dir=str(data.get("output_dir", "output")),
         sync_to_bpm=bool(data.get("sync_to_bpm", False)),
-        version=int(data.get("version", SCHEMA_VERSION)),
+        version=declared_version,  # preserve declared version so migration is stable
     )
 
 

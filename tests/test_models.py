@@ -162,6 +162,63 @@ class TestClipSelectionContracts(unittest.TestCase):
             SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=1.0,
                               automatic=False, score=2.0).validate()
 
+    def test_clip_region_negative_start_rejected(self):
+        with self.assertRaises(ValidationError):
+            self._region(start_sec=-0.5).validate()
+
+    def test_selected_clip_range_negative_start_and_index_rejected(self):
+        with self.assertRaises(ValidationError):
+            SelectedClipRange(clip_index=0, start_sec=-1.0, duration_sec=3.0,
+                              automatic=False).validate()
+        with self.assertRaises(ValidationError):
+            SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=3.0,
+                              automatic=False, candidate_index=-1).validate()
+
+    def test_clip_analysis_validation_accepts_valid_payload(self):
+        ClipAnalysis(
+            source_fingerprint="fp", analyzer_version="1", duration_sec=10.0,
+            audible_start_sec=1.0, audible_end_sec=9.0,
+            visual_start_sec=0.5, visual_end_sec=9.5,
+        ).validate()  # no raise
+
+    def test_clip_analysis_validation_rejects_bad_payloads(self):
+        base = dict(source_fingerprint="fp", analyzer_version="1", duration_sec=10.0,
+                    audible_start_sec=1.0, audible_end_sec=9.0,
+                    visual_start_sec=0.5, visual_end_sec=9.5)
+        with self.assertRaises(ValidationError):  # duración negativa
+            ClipAnalysis(**{**base, "duration_sec": -1.0}).validate()
+        with self.assertRaises(ValidationError):  # duración NaN
+            ClipAnalysis(**{**base, "duration_sec": float("nan")}).validate()
+        with self.assertRaises(ValidationError):  # bounds invertidos
+            ClipAnalysis(**{**base, "audible_start_sec": 9.0, "audible_end_sec": 1.0}).validate()
+        with self.assertRaises(ValidationError):  # bounds fuera de la fuente
+            ClipAnalysis(**{**base, "visual_end_sec": 11.0}).validate()
+        with self.assertRaises(ValidationError):  # región que excede la duración
+            ClipAnalysis(**base, regions=(
+                ClipRegion(start_sec=9.9, end_sec=10.5, visual_score=0.5,
+                           audio_score=0.5, stability_score=0.5, confidence=0.8),
+            )).validate()
+
+    def test_deep_immutability_with_lists(self):
+        # P2 review: caller-provided lists must become tuples everywhere
+        region = ClipRegion(start_sec=1.0, end_sec=3.0, visual_score=0.5,
+                            audio_score=0.5, stability_score=0.5, confidence=0.8,
+                            reasons=["a", "b"])
+        self.assertIsInstance(region.reasons, tuple)
+        analysis = ClipAnalysis(
+            source_fingerprint="fp", analyzer_version="1", duration_sec=10.0,
+            audible_start_sec=1.0, audible_end_sec=9.0,
+            visual_start_sec=0.5, visual_end_sec=9.5,
+            scene_boundaries_sec=[2.0, 4.0], regions=[region], warnings=["w"],
+        )
+        self.assertIsInstance(analysis.scene_boundaries_sec, tuple)
+        self.assertIsInstance(analysis.regions, tuple)
+        self.assertIsInstance(analysis.warnings, tuple)
+        self.assertIsInstance(analysis.regions[0].reasons, tuple)
+        rng = SelectedClipRange(clip_index=0, start_sec=0.0, duration_sec=3.0,
+                                automatic=True, reasons=["x"])
+        self.assertIsInstance(rng.reasons, tuple)
+
 
 class TestBeatInfo(unittest.TestCase):
     def setUp(self):

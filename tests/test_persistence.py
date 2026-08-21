@@ -57,7 +57,7 @@ class TestProjectPersistence(unittest.TestCase):
             self.assertIsInstance(loaded.sources, tuple)
             self.assertEqual(loaded.transition.kind, "cut")
             self.assertTrue(loaded.sync_to_bpm)
-            self.assertEqual(loaded.version, 1)
+            self.assertEqual(loaded.version, 2)  # SCHEMA_VERSION after PR #1
 
     def test_loading_tolerates_missing_optional_fields(self):
         data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
@@ -114,6 +114,25 @@ class TestSelectionModePersistence(unittest.TestCase):
         project = project_from_dict(data)
         self.assertEqual(project.sources[0].selection_mode, "fixed")
         self.assertEqual(project.sources[0].start_offset_sec, 0.0)
+        self.assertEqual(project.version, 1)  # declared version preserved
+
+    def test_current_schema_without_selection_mode_defaults_auto(self):
+        # PR #1: a current-schema project missing the field is NOT legacy
+        data = {"version": 2, "name": "cur",
+                "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
+        project = project_from_dict(data)
+        self.assertEqual(project.sources[0].selection_mode, "auto")
+        self.assertEqual(project.version, 2)
+
+    def test_explicit_selection_mode_wins_over_migration(self):
+        legacy = {"version": 1, "name": "l",
+                  "sources": [{"source_path": "s.mp4", "duration_sec": 3.0,
+                               "selection_mode": "auto"}]}
+        self.assertEqual(project_from_dict(legacy).sources[0].selection_mode, "auto")
+        current = {"version": 2, "name": "c",
+                   "sources": [{"source_path": "s.mp4", "duration_sec": 3.0,
+                                "selection_mode": "fixed"}]}
+        self.assertEqual(project_from_dict(current).sources[0].selection_mode, "fixed")
 
 
 class TestClipAnalysisPersistence(unittest.TestCase):

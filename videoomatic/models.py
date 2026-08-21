@@ -7,9 +7,10 @@ checks belong to the CLI / validate step, not to the data contracts.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2   # v2: selection_mode migration by declared version (PR #1)
 
 TRANSITION_KINDS = ("cut", "crossfade", "fade-to-black", "wipe", "slide")
 TEXT_POSITIONS = (
@@ -195,11 +196,17 @@ class ClipRegion:
     confidence: float
     reasons: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Frozen blocks attribute assignment, not list mutation (P2 review).
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+
     @property
     def duration_sec(self) -> float:
         return self.end_sec - self.start_sec
 
     def validate(self) -> None:
+        if self.start_sec < 0:
+            raise ValidationError("ClipRegion.start_sec must be >= 0")
         if self.end_sec <= self.start_sec:
             raise ValidationError("ClipRegion.end_sec must be > start_sec")
         for name in ("visual_score", "audio_score", "stability_score", "confidence"):
@@ -230,6 +237,44 @@ class ClipAnalysis:
     regions: tuple[ClipRegion, ...] = ()
     warnings: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Deep immutability (P2 review): coerce every collection to tuple.
+        for name in ("scene_boundaries_sec", "motion_envelope", "sharpness_envelope",
+                     "luminance_envelope", "audio_energy_envelope", "regions",
+                     "warnings"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
+    def validate(self) -> None:
+        """Reject corrupt/implausible analysis payloads (P1 review).
+
+        Covers negative/NaN durations, inverted or out-of-source bounds and
+        invalid regions — the cache (T003) can deserialize bad JSON, and the
+        plan must fall back instead of trusting it (ADR-0004 §7/§8).
+        """
+        if not math.isfinite(self.duration_sec) or self.duration_sec < 0:
+            raise ValidationError(
+                "ClipAnalysis.duration_sec must be a finite, non-negative number"
+            )
+        for label, start, end in (
+            ("audible", self.audible_start_sec, self.audible_end_sec),
+            ("visual", self.visual_start_sec, self.visual_end_sec),
+        ):
+            if not (math.isfinite(start) and math.isfinite(end)):
+                raise ValidationError(f"ClipAnalysis.{label} bounds must be finite")
+            if not 0.0 <= start <= end <= self.duration_sec:
+                raise ValidationError(
+                    f"ClipAnalysis.{label} bounds must satisfy "
+                    f"0 <= start <= end <= duration "
+                    f"(got {start}..{end}, duration {self.duration_sec})"
+                )
+        for region in self.regions:
+            region.validate()
+            if region.end_sec > self.duration_sec:
+                raise ValidationError(
+                    "ClipAnalysis region exceeds source duration "
+                    f"({region.end_sec} > {self.duration_sec})"
+                )
+
 
 @dataclass(frozen=True)
 class SelectedClipRange:
@@ -248,11 +293,22 @@ class SelectedClipRange:
     score: float = 0.0
     reasons: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Deep immutability (P2 review).
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+
     def validate(self) -> None:
         if self.clip_index < 0:
             raise ValidationError("SelectedClipRange.clip_index must be >= 0")
+        if self.start_sec < 0:
+            raise ValidationError("SelectedClipRange.start_sec must be >= 0")
         if self.duration_sec <= 0:
             raise ValidationError("SelectedClipRange.duration_sec must be > 0")
+        if self.candidate_index < 0:
+            raise ValidationError(
+                "SelectedClipRange.candidate_index must be >= 0 "
+                "(a negative index would silently mean 'last element')"
+            )
         if not 0.0 <= self.score <= 1.0:
             raise ValidationError("SelectedClipRange.score must be in [0, 1]")
 
