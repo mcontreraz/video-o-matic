@@ -4,7 +4,9 @@
 **Created**: 2026-08-21
 **Status**: Approved (pending implementation)
 **Input**: discovery doc (phases 2–7), ADR-0001 (patrones + hardware multi-plataforma),
-ADR-0002 (preview compartida), stubs existentes en `videoomatic/`
+ADR-0002 (preview compartida), ADR-0003 (audio de alta fidelidad), ADR-0004
+(selección automática de regiones), ADR-0005 (BPM/ratio/phase lock), stubs existentes
+en `videoomatic/`
 
 ## Alcance
 
@@ -18,14 +20,43 @@ BPM), `overlays` (texto/logo), `audio` (mix VO + ducking + BGM + normalización)
 El análisis de audio (BPM → `AudioAnalysis` completo: waveform, picos, key) SÍ está
 en alcance y expande el `bpm.py` actual a una capa de análisis única (`analysis.py`).
 
-**El audio se rige por [ADR-0003](../doc/ADR-0003-high-fidelity-audio-automix.md)**:
+**El audio se rige por [ADR-0003](../../doc/ADR-0003-high-fidelity-audio-automix.md)
+y [ADR-0005](../../doc/ADR-0005-bpm-phase-lock-and-tempo-ratio.md)**:
 análisis / planificación / ejecución separados, `TransitionPlan` persistido, reloj
-de muestras vs frames, loudness EBU R128 (-14 LUFS, -1 dBTP) y gate de licencia.
+de muestras vs frames, ratio canónico `target_bpm/source_bpm`, phase lock beat-a-beat,
+loudness EBU R128 (-14 LUFS, -1 dBTP) y gate de licencia.
 Este spec implementa el **tramo 1** (core): analysis + `mix_planner` + `atempo` /
 `librosa` + `loudnorm`. El **tramo 2** (Pedalboard/Rubber Band) es opcional y
 license-gated, detrás del mismo protocolo.
 
+**La ingesta se rige por
+[ADR-0004](../../doc/ADR-0004-automatic-usable-clip-regions.md)**: cada video se
+analiza de forma sparse y el motor elige automáticamente un rango útil completo. La
+decisión se persiste como `SelectedClipRange`; un offset manual siempre prevalece.
+Esto no agrega controles obligatorios: ingesta → automix → preview → render.
+
 ## User Stories & Testing *(mandatory)*
+
+### User Story E0 - Elegir automáticamente un rango útil (Priority: P1)
+
+Como usuario, quiero agregar videos sin buscar manualmente el mejor segundo de cada
+uno, para que el automix evite aperturas negras, congeladas, borrosas o silenciosas.
+
+**Independent Test**: fuente sintética con 2s negros/congelados seguidos de movimiento
+nítido; pedir 3s y verificar que auto selecciona el tramo útil, mientras `fixed`
+conserva exactamente el offset configurado.
+
+**Acceptance Scenarios**:
+
+1. **Given** un video con lead-in negro o congelado y un rango posterior utilizable,
+   **When** `selection_mode=auto`, **Then** el rango elegido evita el lead-in y conserva
+   exactamente `duration_sec`.
+2. **Given** offset manual, **When** `selection_mode=fixed`, **Then** análisis y ranking
+   no cambian el offset.
+3. **Given** análisis/cache ausente o corrupto, **When** el video cabe, **Then** usa
+   fallback earliest-usable→0 con warning y el automix continúa.
+4. **Given** los mismos bytes/config/backend, **When** se repite análisis+selección,
+   **Then** produce el mismo `SelectedClipRange` y JSON equivalente.
 
 ### User Story E1 - Extraer clips exactos (Priority: P1)
 
@@ -95,7 +126,7 @@ verificar píxeles del texto y del logo sobre el fondo.
 ### User Story E4 - Mix de audio (VO + ducking + BGM) (Priority: P1)
 
 Como usuario, quiero audio maestro = audio de clips + intro/outro VO (con ducking) +
-BGM opcional, normalizado a -1 dBFS.
+BGM opcional, nivelado a -14 LUFS y limitado a -1 dBTP.
 
 **Why**: el audio ES el timing (mix musical); VO de CTA.
 
@@ -108,7 +139,8 @@ duración total.
    `duck_source_db` durante el VO y vuelve después.
 2. **Given** BGM, **When** se mezcla, **Then** va a volumen reducido bajo el resto.
 3. **Given** clips mudos, **When** se mezcla, **Then** el maestro conserva VO/BGM.
-4. **Given** el mix final, **When** se normaliza, **Then** el pico es -1 dBFS ±0.5.
+4. **Given** el mix final, **When** se normaliza, **Then** la loudness queda dentro de
+   0.5 LU del objetivo y el true peak no excede -1 dBTP.
 
 ### User Story E5 - Codificar y publicar multi-formato atómicamente (Priority: P1)
 
@@ -179,6 +211,12 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
    preserva.
 4. **Given** beats y picos detectados, **When** se planifican cortes, **Then** los
    cortes caen en beats (tie-break con onsets, nunca fuera del grid — FR-E16).
+5. **Given** una pista entrante de 124 BPM y una referencia de 128 BPM, **When** se
+   planifica el sync, **Then** `playback_rate = 128/124`, se ancla downbeat-a-downbeat
+   a nivel de muestras y cada beat validado mantiene error de fase <= 10 ms.
+6. **Given** tempo variable, **When** un ratio constante produciría deriva, **Then**
+   el plan contiene segmentos beat-a-beat; si el backend no puede ejecutarlos, usa
+   corte/fade limpio en vez de aproximar con BPM promedio.
 
 ## Requirements *(mandatory)*
 
@@ -245,10 +283,35 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - **FR-E16**: Los cortes MUST caer **siempre en el beat grid** (SC-E10). Los
   picos/onsets solo **desempatan** entre beats candidatos dentro de la tolerancia de
   snap (ej. ±½ beat) — nunca mueven un corte fuera del grid (hallazgo #5 cerrado).
+- **FR-E21**: El tempo sync MUST usar el convenio único
+  `playback_rate = target_bpm / source_bpm` (mayor que 1 acelera), con la pista
+  saliente/master como target. `TransitionPlan` MUST persistir `TempoMatchPlan`,
+  anchors y posiciones de muestra; ratios fuera de `[0.94, 1.06]` MUST elegir
+  fallback y nunca ser clamp-eados silenciosamente (ADR-0005).
+- **FR-E22**: El planner MUST validar fase de todos los beats del solape. Tempo
+  variable MUST producir un mapa beat-a-beat; `atempo` constante no puede fingir
+  soporte variable. `beats[::4]` MUST tener confianza de downbeat cero y no puede
+  justificar alineación downbeat-a-downbeat (ADR-0005).
+- **FR-E23**: `ClipConfig` MUST incluir `selection_mode=auto|fixed`. Proyectos nuevos
+  usan auto; proyectos schema v1 sin el campo migran a fixed. Fixed MUST prevalecer
+  y conservar exactamente `start_offset_sec` (ADR-0004).
+- **FR-E24**: `clip_analysis.py` MUST analizar sparse y con memoria acotada: negro/
+  exposición, freeze/motion, blur, escenas y actividad de audio; imports pesados lazy,
+  sin modelos, red ni decode full-resolution retenido (ADR-0004).
+- **FR-E25**: Los candidatos MUST caber completos, mantener `duration_sec`, usar
+  scoring/tie-break versionados y deterministas, y aplicar fallback
+  earliest-usable→0 sin aleatoriedad (ADR-0004).
+- **FR-E26**: `SelectedClipRange` MUST persistirse en el automix plan y ser compartido
+  por trim, preview y render. “Otro momento” elige el siguiente candidato persistido,
+  nunca una selección aleatoria (ADR-0004).
 
 ### Key Entities
 
 - **SegmentPlan**: cortes + transición + duración total (Director.plan).
+- **TempoMatchPlan**: BPM source/target, ratio, anchors, segmentos y errores de fase.
+- **BeatAnchor / TempoSegment**: mapeo sample-accurate source → output.
+- **ClipAnalysis / ClipRegion**: observaciones sparse y candidatos rankeados.
+- **SelectedClipRange**: decisión source start/duration, modo, score y razones.
 - **FrameWriter**: protocolo de escritura de frames (encode/guardado).
 - **RenderRequest**: snapshot de project + perfil + paths de salida.
 - **RenderResult**: estado, paths, frames, duración, codec usado.
@@ -283,6 +346,20 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
   peak no excede -1 dBTP.
 - **SC-E17**: Análisis y planificación repetidos son deterministas y cache-versioned;
   preview y render consumen el mismo `TransitionPlan` persistido.
+- **SC-E18**: 124→128 BPM produce ratio `1.032258...`; 128→124 produce `0.96875`;
+  ningún adaptador invierte el convenio canónico.
+- **SC-E19**: Con confianza alta, cada beat validado del solape tiene error absoluto
+  <= 10 ms; fixtures de tempo variable usan múltiples `TempoSegment` y mantienen
+  sus anchors sin deriva.
+- **SC-E20**: Una fuente con lead-in negro/frozen elige un rango útil posterior cuando
+  existe uno que cabe completo.
+- **SC-E21**: Fixed override conserva exactamente el offset configurado en proyectos
+  nuevos y migrados.
+- **SC-E22**: El rango automático siempre cabe y conserva la duración dentro de un
+  frame; análisis no retiene frames full-resolution.
+- **SC-E23**: Cache corrupto se recupera; fallo de análisis produce fallback válido
+  cuando la fuente cabe.
+- **SC-E24**: Preview y render consumen el mismo `SelectedClipRange` persistido.
 
 ## Assumptions
 
@@ -295,8 +372,11 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 - El audio se rige por ADR-0003; este spec implementa el **tramo 1** (core):
   analysis + `mix_planner` + `atempo`/`librosa` + `loudnorm`; Pedalboard/Rubber Band
   (tramo 2) es opcional, GPLv3-gated, detrás del mismo protocolo.
-- El sync/armonización aplican al **audio de los clips** (no al video); son flags
-  opcionales del project (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
+- El tempo sync aplica al **segmento media vinculado** (audio y video mediante el
+  mismo mapa); la armonización solo cambia pitch y conserva duración. Son flags
+  opcionales (`sync_clip_audio_to_bpm`, `harmonize_to_key`).
+- La selección automática cambia solo el rango fuente; nunca acorta la duración
+  solicitada ni convierte video-o-matic en un editor manual.
 - La preview GUI (ADR-0002) consumirá `preview_frame` — el contrato Director no cambia.
 - El mix de audio se hace con el filter graph de FFmpeg (sample-accurate); pydub queda
   como utilidad de pre-procesamiento.

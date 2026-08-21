@@ -8,6 +8,8 @@
   deterministic analysis/planning and Pedalboard/Rubber Band DSP (2026-08-21)
 - **Clip-selection decision**: ADR-0004 — automatically choose usable source
   regions without adding mandatory controls (2026-08-21)
+- **Tempo-sync decision**: ADR-0005 — explicit BPM ratio, sample-accurate phase
+  lock and beat-to-beat drift correction (2026-08-21)
 
 ### Documents
 
@@ -18,6 +20,8 @@
   loudness and license gate)
 - [ADR-0004 — Automatic usable clip regions](ADR-0004-automatic-usable-clip-regions.md)
   (sparse clip analysis, deterministic range selection and simple UX)
+- [ADR-0005 — BPM ratio and phase lock](ADR-0005-bpm-phase-lock-and-tempo-ratio.md)
+  (target/source ratio, downbeat anchors, variable-tempo mapping and safe fallback)
 
 ---
 
@@ -217,7 +221,7 @@ class ExportProfile:
 class BeatInfo:
     bpm: float                       # detected tempo
     beats_sec: tuple[float, ...]     # every beat, in seconds
-    downbeats_sec: tuple[float, ...] # bar starts (heuristic: every 4th beat)
+    downbeats_sec: tuple[float, ...] # detected bar starts; heuristic data has confidence 0
 
     def snap(self, t: float) -> float:
         """Round t (seconds) to the nearest detected beat."""
@@ -231,9 +235,11 @@ class BeatInfo:
 INPUT: N videos + project config JSON
 
   ┌─ STEP 0: Analyze BPM (music-video focus)
-  │  • Detect BPM + beat times from the audio (librosa, fallback aubio)
-  │  • Build BeatInfo: beats + downbeats in seconds
-  │  • When sync_to_bpm: snap generated cut times to the beat grid
+  │  • Detect beat timestamps, local BPM and confidence (librosa, fallback aubio)
+  │  • Detect honest downbeats; beats[::4] is compatibility-only, confidence 0
+  │  • Build TempoMatchPlan: playback_rate = target_bpm/source_bpm
+  │  • Anchor incoming/outgoing beats at 48 kHz; variable tempo uses beat-to-beat map
+  │  • When sync_to_bpm: snap cuts and validate phase error <= 10 ms
   │
   ├─ STEP 1: Validate
   │  • Check all source files exist + are readable

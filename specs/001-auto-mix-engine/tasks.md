@@ -1,123 +1,133 @@
 # Tasks: Motor de render automático
 
-**Input**: `spec.md`, `data-model.md`, `research.md`, `plan.md`, ADR-0003
+**Input**: `spec.md`, `data-model.md`, `research.md`, `plan.md`, ADR-0003,
+ADR-0004, ADR-0005
 
 **Regla de ejecución**: una tarea por turno (SDD incremental). Cada tarea deja la
 suite verde. Las tareas marcadas `[P]` son prerequisito de las siguientes de su fase.
-**El audio se rige por ADR-0003**: el tramo 1 (core, T011–T020) es distributable;
-el tramo 2 (T021, Pedalboard/Rubber Band) es opcional y license-gated.
+Las tareas se renumeraron antes de iniciar implementación para insertar ADR-0004 como
+Phase A. **El audio se rige por ADR-0003/ADR-0005**: tramo 1 core T017–T026; tramo 2
+opcional T027 (Pedalboard/Rubber Band, license-gated).
 
-## Phase A — Trim (spec E1, FR-E01/E02/E03)
+## Phase A — Ingesta + selección automática (ADR-0004, FR-E23..E26)
 
-- [ ] T001 [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
+- [ ] T001 [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
+  `ClipConfig.selection_mode` (`auto|fixed`) + schema migration: proyectos v1 sin el
+  campo cargan `fixed`; proyectos nuevos usan `auto`; persistence + tests
+- [ ] T002 [P] `clip_analysis.py`: métricas puras de luminancia/negro, highlights,
+  motion/frame-diff, blur/Laplacian, escena y actividad de audio; imports numpy/cv2
+  lazy + tests con arrays sintéticos
+- [ ] T003 Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
+  memoria acotada, warnings de decode y cache atómico por fingerprint/schema/backend
+- [ ] T004 Generación/ranking determinista de candidatos que caben completos:
+  scoring versionado, tie-break score→confidence→tiempo, fallback earliest-usable→0,
+  sin acortar `duration_sec`
+- [ ] T005 API pura `select_clip_range(analysis, config)`: fixed siempre gana; auto
+  devuelve `SelectedClipRange` con score/reasons; “otro momento” elige el siguiente
+  candidato y persiste su índice, sin aleatoriedad
+- [ ] T006 Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
+  blur, motion, sin audio, cache corrupto y fallback; selección automática evita el
+  inicio muerto y manual fixed conserva exactamente el offset (SC-E20..E24)
+
+## Phase B — Trim (spec E1, FR-E01/E02/E03)
+
+- [ ] T007 [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
   **generador de frames BGR streaming** con hwaccel de `hardware.py` (API cerrada —
   sin `out_path`; hallazgo #3)
-- [ ] T002 [P] Exactitud `[start, start+duration]` con normalización a 30 fps (VFR
+- [ ] T008 [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
   incluido) y validación de que el clip quepa (reusa `probe()`; ValueError si no)
-- [ ] T003 Tests `test_trimmer.py` con fuentes `lavfi` (testsrc): duración ±1 frame,
-  hwaccel usado, error si el clip no cabe (SC-E01)
+- [ ] T009 Tests `test_trimmer.py` con fuentes `lavfi`: duración ±1 frame, hwaccel
+  usado y error si el clip no cabe (SC-E01)
 
-## Phase B — Compose (spec E2, FR-E04/E05/E17)
+## Phase C — Compose (spec E2, FR-E04/E05/E17)
 
-- [ ] T004 [P] Implementar blends numpy en `composer.py`: `crossfade` (superposición)
-  y `fade_to_black` (fades) + fades globales de entrada/salida del master;
-  **timeline secuencial con ventana centrada en el corte** `[C−td/2, C+td/2]`
-  (hallazgo #1: total = Σ duraciones, sin reducción)
-- [ ] T005 Implementar `wipe` (barrido) con `wipe_direction`; `models.py` +
-  `persistence.py`: `fade_in_sec`/`fade_out_sec`/`wipe_direction` (defaults tolerantes);
-  slide queda diferido (registro intacto, lanza NotImplementedError)
-- [ ] T006 [P] `Director.resolve_segment(t)` → clip activo + blend progress (respeta
-  `Plan` con snaps de BPM) y usarlo en `preview_frame`
-- [ ] T007 Tests `test_composer.py`: math de blends (p=0/0.5/1), ventanas centradas,
-  fades globales (SC-E14), dirección de wipe, límites (SC-E02/E03/E04)
+- [ ] T010 [P] Blends numpy: `crossfade`, `fade_to_black` + fades globales; timeline
+  secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones)
+- [ ] T011 `wipe` + `wipe_direction`; persistence de `fade_in_sec`/`fade_out_sec`/
+  `wipe_direction`; slide diferido con `NotImplementedError`
+- [ ] T012 [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
+  Plan y se usa en `preview_frame`
+- [ ] T013 Tests `test_composer.py`: blends p=0/0.5/1, ventanas, fades globales,
+  dirección de wipe y límites (SC-E02/E03/E04/E14)
 
-## Phase C — Overlays (spec E3, FR-E06)
+## Phase D — Overlays (spec E3, FR-E06)
 
-- [ ] T008 [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
-- [ ] T009 Logo PNG alfa (scale + posición) y timing `text_duration_sec`
-- [ ] T010 Tests `test_overlays.py`: píxeles de texto/logo, transparencia, ventana de
-  tiempo (SC E3 scenarios)
+- [ ] T014 [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
+- [ ] T015 Logo PNG alfa (scale + posición) y timing `text_duration_sec`
+- [ ] T016 Tests `test_overlays.py`: píxeles, transparencia y ventana de tiempo
 
-## Phase D — Análisis + planning (spec E7, ADR-0003 pasos 2–5; FR-E13/E19)
+## Phase E — Análisis + planning (spec E7, ADR-0003/0005; FR-E13/E19/E21/E22)
 
-- [ ] T011 [P] Contratos frozen en `models.py`: `KeyEstimate`, `AudioAnalysis`,
-  `TransitionPlan` (tuples) + `persistence` tolerante + tests (ADR-0003 paso 2)
-- [ ] T012 [P] `analysis.py`: protocolo de analizador + backend librosa (beat map
-  real, downbeats, onsets, phrase, chroma, waveform downsampled, audible start/end)
-  + `_estimate_key` key-profile correlation → `KeyEstimate(tonic/mode/confidence)`
-  (nunca `librosa.estimate_key`) (ADR-0003 paso 3)
-- [ ] T013 Probe EBU R128 (`ffmpeg ebur128`/`loudnorm`) → `integrated_lufs` /
-  `true_peak_dbtp` (ADR-0003 paso 3)
-- [ ] T014 Cache de análisis: fingerprint del contenido + schema version + backend
-  version, lectura atómica (FR-E19; ADR-0003 paso 3)
-- [ ] T015 [P] `mix_planner.py`: scoring puro y determinista (audible regions → frase
-  8/16/32 barras → downbeat → fase → key compatible → loudness → costo DSP), caps
-  6% tempo / 2 semitonos, fallback a corte limpio/fade con confianza baja; produce
-  `TransitionPlan` persistido (ADR-0003 pasos 5)
-- [ ] T016 CLI `analyze --json` expone `AudioAnalysis` completo; `doctor` reporta
-  backends disponibles + license mode (ADR-0003 pasos 4)
-- [ ] T017 Tests `test_analysis.py` + `test_planner.py`: sintéticos (clicks/tonos/
-  escalas), fase ≤10 ms con confianza alta (SC-E15), key, determinismo y cache
-  versionado (SC-E17)
+- [ ] T017 [P] Contratos frozen `KeyEstimate`, `AudioAnalysis`, `BeatAnchor`,
+  `TempoSegment`, `TempoMatchPlan`, `TransitionPlan` + persistence tolerante + tests
+- [ ] T018 [P] `analysis.py`: protocolo + librosa (beat map real, tempo local/variable,
+  confianza beat/downbeat, onsets, phrase, chroma, waveform, audible bounds);
+  `beats[::4]` confianza downbeat cero; `_estimate_key` key-profile, nunca
+  `librosa.estimate_key`
+- [ ] T019 Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
+- [ ] T020 Cache de análisis por fingerprint + schema/backend version (FR-E19)
+- [ ] T021 [P] `mix_planner.py`: integra `SelectedClipRange`; scoring frase→downbeat→
+  fase→key→loudness→costo; ratio target/source, anchors 48 kHz, mapa beat-a-beat,
+  caps 6%/2 semitonos y fallback; persiste `TransitionPlan` + `TempoMatchPlan`
+- [ ] T022 CLI `analyze --json` completo; `doctor` reporta backends + license mode
+- [ ] T023 Tests `test_analysis.py`/`test_planner.py`: clicks/tonos/escalas, ratios
+  124↔128, cada beat ≤10 ms, tempo variable sin deriva, heuristic downbeat=0, key,
+  determinismo/cache y SelectedClipRange persistido (SC-E15/E17..E24)
 
-## Phase E — Mix + DSP (spec E4, FR-E14/E15/E18/E20; ADR-0003 pasos 6–8)
+## Phase F — Mix + DSP (spec E4, ADR-0003/0005; FR-E14/E15/E18/E20)
 
-- [ ] T018 [P] `audio.py` float32 a 48 kHz: decode una vez por fuente, crossfade
-  equal-power, EQ de graves complementaria, ganancia desde LUFS, ceiling -1 dBTP,
-  `master.wav` PCM en workspace, AAC una vez en mux (FR-E18; ADR-0003 paso 7)
-- [ ] T019 Tramo 1: `time_stretch` via `atempo` (tempo) y `librosa.pitch_shift`
-  interino (pitch); caps 6% / 2 semitonos; VO ducking y BGM integrados al mix
-  (FR-E14/E15; ADR-0003 pasos 6)
-- [ ] T020 [P] Linked A/V mapping en el Director: reloj de muestras (48 kHz) vs
-  frames (FPS perfil), redondeo registrado en el plan para preview==render
-  (SC-E11; ADR-0003 paso 8)
-- [ ] T021 **Tramo 2 (opcional, GPL-gated)**: transformación combinada Pedalboard/
-  Rubber Band + cadena de fallback observable (Pedalboard → ffmpeg `rubberband` →
-  `atempo` → none+warn) + strict/best-effort + failure-mode tests (FR-E20;
-  ADR-0003 pasos 6; verificar kwargs de `pedalboard.time_stretch` en implementación)
-- [ ] T022 Tests `test_audio.py`: true peak ≤ -1 dBTP, LUFS ±0.5 (SC-E16), ducking,
-  A/V sync (SC-E11), 0 encodes lossy intermedios
+- [ ] T024 [P] `audio.py` float32 48 kHz: decode una vez, equal-power, EQ de graves,
+  gain LUFS, ceiling -1 dBTP, `master.wav` PCM, AAC una vez en mux
+- [ ] T025 Tramo 1: adapter `atempo` + `librosa.pitch_shift`, caps, VO/BGM; fixture de
+  clicks MUST medir cada beat después de `atempo`. Si excede 10 ms, el backend se
+  declara incapaz para ese plan: solo se permite trim de latencia fija comprobada,
+  nunca corrección que oculte drift; strict falla y normal usa corte/fade
+- [ ] T026 [P] Linked A/V mapping: invertir `TempoMatchPlan` por segmentos, sample
+  clock 48 kHz vs frame clock, redondeo persistido para preview==render
+- [ ] T027 **Tramo 2 opcional GPL-gated**: Pedalboard/Rubber Band combinado + fallback
+  observable. Test contractual MUST medir duración y spacing de clicks con 1.032258
+  para demostrar que el adapter implementa el `playback_rate` canónico aun si la API
+  usa una convención inversa; variable tempo, strict/best-effort y failure modes
+- [ ] T028 Tests `test_audio.py`: true peak/LUFS, ducking, A/V sync, 0 encodes lossy,
+  phase lock real por backend y EQ complementaria de graves
 
-## Phase F — Encode (spec E5, FR-E08)
+## Phase G — Encode (spec E5, FR-E08)
 
-- [ ] T023 [P] `encoder.encode_frames`: pipe rawvideo → codec/hwaccel de `hardware.py`
-  + audio AAC (mux desde `master.wav`) + `FrameWriter` (write/close/cancel/publish)
-- [ ] T024 Fallback hw→software (retry libx264) y preflight wiring
-- [ ] T025 Tests `test_encoder.py`: render corto + `ffprobe` (codec según cadena,
-  audio AAC), 0 `.tmp` (SC-E06/E07)
+- [ ] T029 [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
+  `master.wav` + `FrameWriter`
+- [ ] T030 Fallback hw→software (libx264) y preflight
+- [ ] T031 Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
-## Phase G — Director + integración (spec E5/E6/E7, FR-E09..E12)
+## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
-- [ ] T026 [P] `Director.render(writer, cancel_event, progress)`: frame loop vía
-  `preview_frame`, RenderResult, cancelación + limpieza de workspace
-- [ ] T027 Multi-formato: render master 16:9 una vez + post-pass 9:16
-  (center-crop 607×1080 → scale 1080×1920) con `publish_all` (**backup/rollback**,
-  hallazgo #6) en el TempWorkspace
-- [ ] T028 Wiring CLI `render`/`batch` (reemplaza el exit 2 pendiente)
-- [ ] T029 Tests `test_integration.py`: end-to-end sintético (2-3 clips lavfi + tonos,
-  uno con sync_clip_audio_to_bpm y harmonize_to_key) → ambos MP4, `ffprobe` OK,
-  `TransitionPlan` persistido compartido por preview==render, cancel limpio, rollback
-  verificado (SC-E06..E17)
-- [ ] T030 Acceptance run según `quickstart.md` + actualizar docs (README/discovery)
+- [ ] T032 [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
+  cancelación, progreso y limpieza
+- [ ] T033 Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
+  backup/rollback en TempWorkspace
+- [ ] T034 Wiring CLI `render`/`batch` (reemplaza exit 2)
+- [ ] T035 Tests end-to-end: selección automática evita black/freeze; fixed override;
+  2–3 clips + tonos, sync/harmonize, ambos MP4, ffprobe, mismo SelectedClipRange/
+  TransitionPlan/TempoMatchPlan en preview y render, cancel/rollback. Caso obligatorio:
+  BGM musical es target y audio incidental de un clip NO se convierte en ancla
+- [ ] T036 Acceptance según quickstart + actualizar README/discovery
 
 ## Dependencies & Execution Order
 
-A → B → C avanzan en paralelo tras sus `[P]`. **D** (análisis+planning) precede a
-**E** (mix consume `AudioAnalysis` y `TransitionPlan`). F depende solo del contrato
-FrameWriter. **G** integra todo y va al final. **T021 (tramo 2)** puede quedar fuera
-del MVP core sin bloquear nada (el tramo 1 satisface FR-E14/E15 con degradación
-explícita). Cada tarea mantiene la suite verde.
+A y B pueden comenzar tras sus `[P]`; C/D son independientes. **E** consume los
+contratos/resultados de A y precede a F. G depende del contrato FrameWriter. H integra
+todo al final. T027 puede quedar fuera del MVP core, pero cualquier plan que requiera
+tempo variable o que no cumpla fase con `atempo` debe degradar explícitamente; nunca
+se declara sincronizado sin satisfacer SC-E19.
 
 ## Parallel Opportunities
 
-- Dentro de cada fase, las tareas que tocan el mismo archivo son secuenciales.
-- B, C y D tocan archivos distintos → paralelizables en el plan; en ejecución
-  incremental se hacen en orden.
-- T012 (backend librosa) y T013 (probe R128) son independientes entre sí.
+- Dentro de cada fase, tareas que tocan el mismo archivo son secuenciales.
+- T002 (métricas), T007 (trim), T010 (blends) y T014 (overlays) tocan módulos distintos.
+- T018 (librosa) y T019 (R128) son independientes.
 
 ## Implementation Strategy
 
-De abajo hacia arriba (trim → composición → overlays → análisis+planning → mix →
-encode) y cerrar con el Director; cada fase entrega un módulo con tests sin tocar los
-demás. La integración (G) valida SC-E03 (preview==render), SC-E10/E13 (snaps en
-beats/tie-break), SC-E15/E16/E17 (ADR-0003: fases, loudness, determinismo).
+Construir de abajo hacia arriba: selección útil → trim → composición → overlays →
+análisis/planning → DSP → encode → Director. La integración valida que la inteligencia
+permanece invisible: ingesta de videos, automix, preview y render, sin controles DJ ni
+edición obligatoria.

@@ -3,7 +3,9 @@
 - **Status**: Accepted with distribution license gate
 - **Date**: 2026-08-21
 - **Related**: ADR-0001 (shared Director and transactional render), ADR-0002
-  (PySide6 preview)
+  (PySide6 preview), ADR-0005 (canonical BPM ratio and phase lock)
+- **Refined by**: ADR-0005 defines `TempoMatchPlan`, target/source ratio,
+  sample anchors and variable-tempo drift correction for sections 5–6
 - **Reference**: Mixxx analyser and key-lock architecture; no Mixxx source code
   is copied
 - **Supersedes**: the `librosa.estimate_key`, audio-only BPM sync, peak-only
@@ -93,7 +95,7 @@ class TransitionPlan:
     incoming_start_sec: float
     duration_sec: float
     duration_bars: int
-    tempo_ratio: float
+    tempo_match: "TempoMatchPlan"  # defined normatively by ADR-0005
     pitch_shift_semitones: float
     gain_out_db: float
     gain_in_db: float
@@ -139,7 +141,7 @@ combined in **one call**:
 result = time_stretch(
     audio_float32,
     samplerate=48_000,
-    stretch_factor=plan.tempo_ratio,
+    stretch_factor=plan.tempo_match.playback_rate,
     pitch_shift_in_semitones=plan.pitch_shift_semitones,
     high_quality=True,
     transient_mode="crisp",
@@ -175,7 +177,8 @@ Seconds are an interchange representation, not the internal authority.
 - The planner records the rounding decisions so preview and render reproduce
   them exactly.
 
-When source audio is linked to a video clip, `tempo_ratio` applies to the
+When source audio is linked to a video clip, `tempo_match.playback_rate` and its
+piecewise map apply to the
 **linked media segment**, not only its audio. The Director maps output time back
 to source video time with the same ratio. `harmonize_to_key` may change pitch
 without changing duration. A user who wants untouched video timing must mute
@@ -198,6 +201,10 @@ semitones and is disabled when key confidence is below the configured threshold.
 An uncertain analysis chooses a clean cut or short equal-power fade rather than
 forcing a false beatmatch. Planning is deterministic: identical inputs,
 settings and backend versions produce the same plan.
+
+The ratio convention, master-target policy, downbeat anchoring and beat-to-beat
+variable-tempo mapping are normative in ADR-0005; this ADR does not define a
+second tempo convention.
 
 ### 7. Mix in float and encode lossily once
 

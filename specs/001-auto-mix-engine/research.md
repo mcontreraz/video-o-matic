@@ -2,7 +2,9 @@
 
 ## Adopción de ADR-0003 (tramos 1/2)
 
-**Decisión**: el audio se rige por [ADR-0003](../doc/ADR-0003-high-fidelity-audio-automix.md).
+**Decisión**: el audio se rige por
+[ADR-0003](../../doc/ADR-0003-high-fidelity-audio-automix.md) y
+[ADR-0005](../../doc/ADR-0005-bpm-phase-lock-and-tempo-ratio.md).
 Ejecución en dos tramos:
 
 - **Tramo 1 (core, este spec)**: protocolo de análisis + backend librosa (con
@@ -20,6 +22,18 @@ Ejecución en dos tramos:
 **Rationale**: el core es distributable sin restricciones GPL; la calidad DSP es un
 upgrade opcional detrás del mismo protocolo. Modo estricto falla antes de render si la
 calidad no se puede honrar; best-effort registra la degradación (FR-E20).
+
+## Selección automática de regiones útiles (ADR-0004)
+
+**Decisión**: `clip_analysis.py` hace sampling sparse (≤320 px, 250 ms, refinamiento
+en bordes) y mide negro/exposición, freeze/motion, blur, escenas y energía de audio.
+Genera candidatos que caben completos y los rankea con pesos/tie-break versionados.
+`selection_mode=fixed` siempre gana; auto persiste `SelectedClipRange`; fallback
+earliest-usable→0 mantiene el flujo aun si análisis/cache fallan.
+
+**Rationale**: evita tomar siempre los primeros segundos sin añadir scrubbing ni
+controles obligatorios. Se descartan ML, red y análisis semántico para mantener
+ingesta rápida, explicable, determinista e import-safe.
 
 ## Modelo de timeline: secuencial con ventana centrada en el corte (hallazgo #1)
 
@@ -60,6 +74,24 @@ con baja confianza, nunca fabricados.
 schema version + backend version; un cache de otro backend/versión no se reutiliza.
 
 **Alternativas**: aubio solo (sin key/chroma), essentia como default (peso + AGPL).
+
+## BPM, ratio y phase lock (ADR-0005)
+
+**Decisión**: el número BPM promedio no sincroniza por sí solo. El planner usa beat
+timestamps y el convenio único `playback_rate = target_bpm/source_bpm`, con la pista
+saliente/master como target. Un ratio >1 acelera; el mapping es
+`output = output_anchor + (source-source_anchor)/playback_rate`. El downbeat entrante
+se ancla al saliente a 48 kHz y se valida cada beat del solape (<=10 ms).
+
+Tempo constante requiere variación normalizada de intervalos <=1%. Sobre ese umbral,
+se generan `TempoSegment` beat-a-beat con ratio local
+`source_interval/target_interval`. Si el backend solo ofrece `atempo` constante, el
+automix usa corte/fade: no aproxima una pista variable con BPM medio. Ratios fuera de
+`[0.94,1.06]` tampoco se clamp-ean. `beats[::4]` queda como heurística legacy con
+confianza de downbeat cero.
+
+**Rationale**: evita ratios recíprocos, kicks desfasados y deriva acumulativa sin
+exponer controles DJ. El mismo mapa inverso retimea video vinculado.
 
 ## Sync A/V: segmento media vinculado con caps (ADR-0003, hallazgo #4)
 

@@ -1,5 +1,54 @@
 # Data Model — Motor de render
 
+## ClipConfig + selección automática (ADR-0004)
+
+- `selection_mode: str = "auto"` — `auto | fixed`.
+- Proyectos nuevos usan `auto`; schema v1 sin campo migra a `fixed` para preservar
+  exactamente el comportamiento previo.
+- `start_offset_sec` sigue siendo float; en fixed manda siempre, en auto es fallback.
+
+```python
+@dataclass(frozen=True)
+class ClipRegion:
+    start_sec: float
+    end_sec: float
+    visual_score: float
+    audio_score: float
+    stability_score: float
+    confidence: float
+    reasons: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class ClipAnalysis:
+    source_fingerprint: str
+    analyzer_version: str
+    duration_sec: float
+    audible_start_sec: float
+    audible_end_sec: float
+    visual_start_sec: float
+    visual_end_sec: float
+    scene_boundaries_sec: tuple[float, ...]
+    motion_envelope: tuple[float, ...]
+    sharpness_envelope: tuple[float, ...]
+    luminance_envelope: tuple[float, ...]
+    audio_energy_envelope: tuple[float, ...]
+    regions: tuple[ClipRegion, ...]
+    warnings: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class SelectedClipRange:
+    clip_index: int
+    start_sec: float
+    duration_sec: float
+    automatic: bool
+    candidate_index: int
+    score: float
+    reasons: tuple[str, ...] = ()
+```
+
+`ClipAnalysis` contiene hechos/candidatos; `SelectedClipRange` es la decisión
+persistida. Todas las colecciones son tuples.
+
 ## TransitionConfig (video)
 
 - `kind`: `cut` | `crossfade` (**superposición**) | `fade-to-black` (**fades**) |
@@ -62,6 +111,43 @@ class AudioAnalysis:
 `AudioAnalysis`. Cache de análisis: fingerprint del contenido + schema version +
 backend version (FR-E19); un cache de otro backend/versión no se reutiliza.
 
+## TempoMatchPlan (ADR-0005 — BPM, ratio y phase lock)
+
+```python
+@dataclass(frozen=True)
+class BeatAnchor:
+    source_beat_index: int
+    target_beat_index: int
+    source_sample: int
+    output_sample: int
+    is_downbeat: bool
+
+@dataclass(frozen=True)
+class TempoSegment:
+    source_start_sample: int
+    source_end_sample: int
+    output_start_sample: int
+    output_end_sample: int
+    playback_rate: float       # target_bpm/source_bpm; >1 acelera
+
+@dataclass(frozen=True)
+class TempoMatchPlan:
+    source_bpm: float
+    target_bpm: float
+    playback_rate: float       # cap [0.94, 1.06]
+    variable_tempo: bool
+    anchors: tuple[BeatAnchor, ...]
+    segments: tuple[TempoSegment, ...]
+    phase_error_ms: tuple[float, ...]
+    confidence: float
+    fallback_reason: str | None = None
+```
+
+El target es siempre la pista saliente/master. El mapping canónico es
+`output = output_anchor + (source - source_anchor) / playback_rate`. Si la variación
+normalizada de intervalos supera 1%, el plan usa segmentos beat-a-beat; nunca usa el
+BPM promedio como sustituto de un mapa variable.
+
 ## TransitionPlan (mix_planner.py — puro, determinista, persistido)
 
 ```python
@@ -73,7 +159,7 @@ class TransitionPlan:
     incoming_start_sec: float
     duration_sec: float
     duration_bars: int
-    tempo_ratio: float        # cap 6% por defecto
+    tempo_match: TempoMatchPlan
     pitch_shift_semitones: float   # cap 2 semitonos; 0 si key incierta
     gain_out_db: float
     gain_in_db: float

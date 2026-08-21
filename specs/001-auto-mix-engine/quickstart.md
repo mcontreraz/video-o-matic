@@ -1,8 +1,8 @@
 # Quickstart and Acceptance Run — Motor de render
 
-El audio se rige por ADR-0003 (tramo 1 = core, sin Pedalboard; tramo 2 opcional y
-GPL-gated). Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas, suite verde
-previa.
+El audio se rige por ADR-0003 y ADR-0005 (tramo 1 = core, sin Pedalboard; tramo 2
+opcional y GPL-gated). Requisitos: FFmpeg/ffprobe en PATH, dependencias instaladas,
+suite verde previa.
 
 1. Generar fuentes sintéticas:
    ```bash
@@ -28,4 +28,12 @@ previa.
    Y loudness del master: `ffmpeg -i output/<name>_full.mp4 -af ebur128 -f null -` →
    integrated ≈ -14 LUFS, true peak ≤ -1 dBTP (SC-E16).
 8. `python -m unittest discover -s tests -v` → suite completa verde.
-9. Marcar el checklist `checklists/requirements.md` como completado.
+9. Ejecutar fixture ADR-0004: video con 2s black/freeze seguido de movimiento; auto
+   debe elegir después de 2s, fixed debe conservar 0, cache corrupto debe recuperarse.
+10. Ejecutar los fixtures de clicks 124→128 y 128→124: verificar ratios
+   `1.032258...` / `0.96875`, error de cada beat ≤10 ms y fallback fuera del 6%.
+11. Ejecutar fixture de tempo variable: múltiples `TempoSegment`, anchors sin deriva;
+    con backend constante debe elegir corte/fade.
+12. Ejecutar integración con BGM musical + clip con audio incidental: BGM debe ser
+    target; el audio incidental nunca se convierte en ancla.
+13. Marcar el checklist `checklists/requirements.md` como completado.

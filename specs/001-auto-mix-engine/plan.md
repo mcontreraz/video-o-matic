@@ -4,21 +4,25 @@
 
 ## Summary
 
-Construir el motor en **7 fases incrementales (A–G)** — ver `tasks.md`, una tarea por
+Construir el motor en **8 fases incrementales (A–H)** — ver `tasks.md`, una tarea por
 turno, cada una con tests, siguiendo los stubs ya existentes en `videoomatic/`. El
 Director (`renderer.py`) es la única pieza que orquesta: trim → compose → overlay →
 mix → encode → publicar, y **comparte la composición** entre `preview_frame(t)` y el
 render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
 (ADR-0001 multi-plataforma); ningún codec macOS-only hardcodeado.
 
-**El audio se rige por ADR-0003** (analysis / mix_planner / audio separados,
-`TransitionPlan` persistido, reloj de muestras, loudness EBU R128, gate de licencia)
-en **dos tramos**: tramo 1 = core distributable (T011–T020); tramo 2 = Pedalboard/
-Rubber Band opcional y GPL-gated (T021).
+**El audio se rige por ADR-0003 y ADR-0005** (analysis / mix_planner / audio separados,
+`TransitionPlan` + `TempoMatchPlan` persistidos, ratio target/source, phase lock,
+reloj de muestras, loudness EBU R128, gate de licencia)
+en **dos tramos**: tramo 1 = core distributable (T017–T026); tramo 2 = Pedalboard/
+Rubber Band opcional y GPL-gated (T027).
 
-**Mapeo con las fases del discovery (1–9)**: A→P2 (trimmer), B→P3 (composer),
-C→P4 (overlays), D→P5 (análisis+planning), E→P5 (mix), F→P6 (encoder+formats),
-G→P7–P9 (Director, CLI, integración).
+**La ingesta se rige por ADR-0004**: análisis sparse + selección determinista de un
+rango útil por clip, persistido como `SelectedClipRange`; fixed offset sigue siendo
+override. La inteligencia permanece oculta en el flujo simple.
+
+**Mapeo con discovery**: A→ingesta/selección, B→P2 trimmer, C→P3 composer,
+D→P4 overlays, E→P5 análisis+planning, F→P5 mix, G→P6 encoder, H→P7–P9 integración.
 
 ## Technical Context
 
@@ -47,15 +51,17 @@ Post-design check: PASS. No se requieren excepciones constitucionales.
 
 ```text
 videoomatic/
+├── clip_analysis.py # sampling sparse + ClipAnalysis/SelectedClipRange (ADR-0004)
 ├── trimmer.py      # extract_segment → generador de frames BGR (hwaccel)
 ├── composer.py     # blends numpy + resolver clip activo por t
 ├── overlays.py     # texto PIL + logo PNG alfa por frame
 ├── analysis.py     # protocolo analizador + librosa (AudioAnalysis, KeyEstimate)
-├── mix_planner.py  # TransitionPlan puro/determinista (ADR-0003)
+├── mix_planner.py  # TransitionPlan + TempoMatchPlan puros (ADR-0003/ADR-0005)
 ├── audio.py        # mix float32 + DSP (tramo 1 atempo/librosa; tramo 2 pedalboard)
 ├── encoder.py      # pipe FFmpeg + FrameWriter + publicación
 ├── renderer.py     # Director.render + preview_frame + multi-format post-pass
 tests/
+├── test_clip_analysis.py
 ├── test_trimmer.py
 ├── test_composer.py
 ├── test_overlays.py
@@ -68,6 +74,6 @@ tests/
 
 ## Complexity Tracking
 
-El Director es la única pieza con acoplamiento real (compone 5 módulos); el resto
+El Director es la única pieza con acoplamiento real; el resto
 son funciones puras con contractos simples (FrameWriter, generadores). El riesgo
-mayor es el mix de audio (delays/ducking) → se cubre con tonos sintéticos y `ffprobe`.
+mayor es selección+planning+DSP → se cubre con media sintética, clicks y `ffprobe`.

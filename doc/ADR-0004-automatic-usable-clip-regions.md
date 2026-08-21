@@ -6,6 +6,8 @@
   (analysis/planning separation)
 - **Product constraint**: ingest separate videos → automix → render one complete
   video; no editor expertise required
+- **Applied by**: `specs/001-auto-mix-engine/` Phase A, FR-E23..E26 and
+  SC-E20..E24
 
 ## Context
 
@@ -72,6 +74,7 @@ class SelectedClipRange:
     start_sec: float
     duration_sec: float
     automatic: bool
+    candidate_index: int
     score: float
     reasons: tuple[str, ...] = ()
 ```

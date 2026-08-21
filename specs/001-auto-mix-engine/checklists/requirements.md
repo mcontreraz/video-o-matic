@@ -1,7 +1,14 @@
 # Requirements Checklist — Motor de render
 
-Chequeo del spec antes de cerrar la feature (Phase G, T030). El audio se rige por
-ADR-0003 (tramo 1 = core; tramo 2 opcional y GPL-gated).
+Chequeo del spec antes de cerrar la feature (Phase H, T036). El audio se rige por
+ADR-0003 y ADR-0005 (tramo 1 = core; tramo 2 opcional y GPL-gated).
+
+## Ingesta y selección automática (ADR-0004)
+
+- [ ] FR-E23 selection_mode auto/fixed + migración v1→fixed
+- [ ] FR-E24 análisis sparse/import-safe sin ML/red ni memoria full-resolution
+- [ ] FR-E25 candidatos completos, scoring determinista y fallback seguro
+- [ ] FR-E26 SelectedClipRange persistido y compartido por trim/preview/render
 
 ## Trim (E1)
 
@@ -48,6 +55,8 @@ ADR-0003 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] FR-E14 `sync_clip_audio_to_bpm` → segmento vinculado, cap 6%, A/V en sync
 - [ ] FR-E15 `harmonize_to_key` → cap 2 semitonos, desactivado si key incierta
 - [ ] FR-E16 cortes siempre en beat grid; onsets como tie-break (SC-E10/E13)
+- [ ] FR-E21 ratio único target/source + TempoMatchPlan sample-accurate + cap 6%
+- [ ] FR-E22 validación de todos los beats + mapa variable; sin downbeats fabricados
 
 ## Success criteria
 
@@ -69,3 +78,10 @@ ADR-0003 (tramo 1 = core; tramo 2 opcional y GPL-gated).
 - [ ] SC-E16 LUFS final ±0.5 del objetivo; true peak ≤ -1 dBTP
 - [ ] SC-E17 análisis/planning deterministas y cache-versioned; preview==render
   consumen el mismo TransitionPlan
+- [ ] SC-E18 ratios 124→128 = 1.032258... y 128→124 = 0.96875
+- [ ] SC-E19 cada beat ≤10 ms; tempo variable usa múltiples segmentos sin deriva
+- [ ] SC-E20 black/freeze lead-in selecciona rango útil posterior
+- [ ] SC-E21 fixed conserva exactamente el offset
+- [ ] SC-E22 rango cabe, conserva duración y memoria acotada
+- [ ] SC-E23 cache corrupto/fallo de análisis recupera con fallback
+- [ ] SC-E24 preview/render consumen el mismo SelectedClipRange
