@@ -4,11 +4,16 @@
 - **Reference project**: chroma-tv (ADR-0001)
 - **Status**: Plan accepted, pending implementation
 - **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21); web UI and Tkinter recorded as rejected
+- **Audio decision**: ADR-0003 — sample-accurate, high-fidelity automix with
+  deterministic analysis/planning and Pedalboard/Rubber Band DSP (2026-08-21)
 
 ### Documents
 
-- [ADR-0001 — Core architecture](doc/ADR-0001-core-architecture.md) (chroma-tv patterns without the chroma domain)
-- [ADR-0002 — PySide6 (Qt) desktop GUI](doc/ADR-0002-gui-pyside6.md) (Tkinter and web UI rejected)
+- [ADR-0001 — Core architecture](ADR-0001-core-architecture.md) (chroma-tv patterns without the chroma domain)
+- [ADR-0002 — PySide6 (Qt) desktop GUI](ADR-0002-gui-pyside6.md) (Tkinter and web UI rejected)
+- [ADR-0003 — High-fidelity audio automix](ADR-0003-high-fidelity-audio-automix.md)
+  (Mixxx-inspired analysis/planning, sample clock, Pedalboard/Rubber Band DSP,
+  loudness and license gate)
 
 ---
 
