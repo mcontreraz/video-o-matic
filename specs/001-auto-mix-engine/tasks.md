@@ -16,7 +16,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T001 [MVP] [P] Contratos frozen `ClipRegion`, `ClipAnalysis`, `SelectedClipRange` y
   `ClipConfig.selection_mode` (`auto|fixed`) + schema migration: proyectos v1 sin el
   campo cargan `fixed`; proyectos nuevos usan `auto`; persistence + tests
-- [ ] T002 [MVP] [P] `clip_analysis.py`: métricas puras de luminancia/negro,
+- [x] T002 [MVP] [P] `clip_analysis.py`: métricas puras de luminancia/negro,
   motion/frame-diff, freeze y blur/Laplacian; imports numpy/cv2
   lazy + tests con arrays sintéticos
 - [ ] T003 [MVP] Sampling sparse FFmpeg (≤320 px, intervalo 250 ms + refinamiento de bordes),
