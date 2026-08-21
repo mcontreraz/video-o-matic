@@ -1,13 +1,14 @@
-"""Sparse clip metrics — pure, deterministic, numpy-only (T002, ADR-0004).
+"""Sparse clip metrics + sampler (T002/T003, ADR-0004).
 
-Pure functions over grayscale float32 [0,1] frames. No cv2/ffmpeg dependency:
-the discrete Laplacian is computed with numpy slicing. The sparse sampler
-(T003) builds the `ClipAnalysis` envelopes from these functions.
+Pure functions over grayscale float32 [0,1] frames (T002). The sparse sampler
+(T003) decodes a source at low resolution via an FFmpeg rawvideo pipe, builds
+the `ClipAnalysis` envelopes with bounded memory, and caches the result
+atomically.
 
 **numpy is imported lazily inside each function** (AGENTS.md import rule), so
 merely importing this module never requires numpy; type annotations use
 ``TYPE_CHECKING``. All 3-channel inputs are assumed **BGR** (same convention as
-cv2 and the rawvideo pipe contract ``pix_fmt=bgr24`` that T003 will use).
+cv2 and the rawvideo pipe contract ``pix_fmt=bgr24``).
 
 MVP gate (ADR-0007): black/exposure, freeze/motion and blur. Scene boundaries,
 audio-driven scoring and semantic quality are post-MVP (P001).
@@ -15,7 +16,25 @@ audio-driven scoring and semantic quality are post-MVP (P001).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import functools
+import hashlib
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable
+
+from .models import ClipAnalysis, ValidationError
+from .persistence import (
+    atomic_write,
+    clip_analysis_from_dict,
+    clip_analysis_to_dict,
+    read_json,
+)
+from .trimmer import probe
 
 if TYPE_CHECKING:  # pragma: no cover - static checking only
     import numpy as np
@@ -23,6 +42,8 @@ if TYPE_CHECKING:  # pragma: no cover - static checking only
 # Bump this when metric formulas/thresholds change so analysis caches built
 # with an older version are invalidated (ADR-0004 §7: analyzer_version).
 METRICS_VERSION = "t002-1"
+# Bump when the sampling strategy changes (interval, scale, refinement).
+SAMPLER_VERSION = "t003-1"
 
 # Versioned metric thresholds (ADR-0004 §5) — not hidden mutable preferences.
 # Chosen so synthetic tests are unambiguous; real tuning happens later against
@@ -30,6 +51,36 @@ METRICS_VERSION = "t002-1"
 DARK_THRESHOLD = 0.05          # pixels below this luminance count as near-black
 HIGHLIGHT_THRESHOLD = 0.98     # pixels above this count as clipped/overexposed
 FREEZE_MOTION_THRESHOLD = 1e-4  # mean abs diff below this = frozen/static
+DARK_VISUAL_BOUND_THRESHOLD = 0.9  # dark_ratio above this = unusable lead/tail
+BOUNDARY_MOTION_THRESHOLD = 0.05   # motion peak above this = scene candidate
+
+
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_version() -> str:
+    """FFmpeg version for the cache key (backend identity, ADR-0004 §7)."""
+    try:
+        out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
+        first = out.stdout.splitlines()[0] if out.stdout else "unknown"
+        parts = first.split()
+        return parts[2] if len(parts) > 2 else "unknown"
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return "unknown"
+
+
+def analyzer_version(config: SampleConfig | None = None) -> str:
+    """Cache-relevant analyzer identity (ADR-0004 §7).
+
+    Includes metric/sampler versions, a deterministic signature of the
+    effective `SampleConfig` and the FFmpeg backend version — a change in any
+    of them invalidates cached analysis.
+    """
+    cfg = config or SampleConfig()
+    cfg_sig = hashlib.sha256(
+        f"{cfg.max_long_edge}|{cfg.interval_sec}|"
+        f"{cfg.refine_window_sec}|{cfg.refine_rate_fps}".encode()
+    ).hexdigest()[:12]
+    return (f"clip-{METRICS_VERSION}-sampler-{SAMPLER_VERSION}"
+            f"-cfg-{cfg_sig}-ffmpeg-{_ffmpeg_version()}")
 
 
 def to_gray(frame: "np.ndarray") -> "np.ndarray":
@@ -126,3 +177,339 @@ def frame_pair_metrics(prev_frame: "np.ndarray", curr_frame: "np.ndarray") -> "d
         "frozen": is_frozen(prev, curr),
         "sharpness": laplacian_variance(curr),
     }
+
+
+# --------------------------------------------------------------------------- #
+# T003 — sparse FFmpeg sampler + atomic cache (ADR-0004)
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class SampleConfig:
+    """Sampling parameters (versioned via SAMPLER_VERSION for the cache)."""
+
+    max_long_edge: int = 320     # analysis resolution cap (ADR-0004 §3)
+    interval_sec: float = 0.25   # coarse sampling interval (250 ms)
+    refine_window_sec: float = 0.5  # denser sampling around boundary candidates
+    refine_rate_fps: int = 10    # dense rate inside refinement windows
+
+
+def _scale_filter(width: int, height: int, max_long_edge: int) -> tuple[str, int, int]:
+    """ffmpeg scale expression + expected output (w, h) with even dims.
+
+    The cap applies to the **long** edge: `max(out_w, out_h) <= max_long_edge`
+    (review PR #3). Aspect is preserved; dims are kept even.
+    """
+    if width >= height:  # landscape: long edge is the width
+        out_w = min(width, max_long_edge)
+        out_w = max(2, out_w - (out_w % 2))
+        out_h = max(2, round(out_w * height / width / 2) * 2)
+        return f"scale={out_w}:-2", out_w, out_h
+    # portrait: long edge is the height
+    out_h = min(height, max_long_edge)
+    out_h = max(2, out_h - (out_h % 2))
+    out_w = max(2, round(out_h * width / height / 2) * 2)
+    return f"scale=-2:{out_h}", out_w, out_h
+
+
+class _SamplingTimeout(Exception):
+    """Raised when an ffmpeg rawvideo pipe exceeds its deadline."""
+
+
+def _run_frame_pipe(cmd: list[str], out_w: int, out_h: int, deadline_sec: float,
+                    on_frame: "Callable[[int, np.ndarray], None]") -> tuple[int, str]:
+    """Run a rawvideo pipe, calling `on_frame(index, bgr)` per complete frame.
+
+    Timeout-safe, **portable** and leak-free (review PR #3): a daemon reader
+    thread drains stdout into a bounded queue; the main loop consumes with
+    `queue.get(timeout=...)` so the wall-clock deadline holds without
+    `select()`/non-blocking pipes (not portable to Windows). stderr goes to a
+    temp file (cannot deadlock). On timeout the process is `terminate()`d,
+    then `wait(timeout=10)`, then `kill()` as a last resort.
+
+    **No reader-thread leak**: every `put` is bounded by `timeout=0.25` and
+    re-checks an `abort` event, so a full queue at deadline cannot strand the
+    reader; EOF is delivered via an `eof` event (the main loop drains any
+    queued frames once EOF is seen).
+
+    Returns `(returncode, stderr_text)`; raises `_SamplingTimeout` on deadline.
+    """
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        frame_bytes = out_w * out_h * 3
+        frames: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=4)
+        abort = threading.Event()
+        eof = threading.Event()
+
+        def _put(frame: "np.ndarray") -> bool:
+            """Queue a frame; False when aborted (never blocks forever)."""
+            while not abort.is_set():
+                try:
+                    frames.put(frame, timeout=0.25)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _reader() -> None:
+            # Blocking reads live only in this daemon thread; the main loop
+            # never blocks longer than its queue timeout.
+            try:
+                buf = b""
+                while not abort.is_set():
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while len(buf) >= frame_bytes:
+                        frame = np.frombuffer(buf[:frame_bytes], dtype=np.uint8)
+                        buf = buf[frame_bytes:]
+                        if not _put(frame.reshape(out_h, out_w, 3)):
+                            return
+            finally:
+                eof.set()
+
+        threading.Thread(target=_reader, daemon=True).start()
+        deadline = time.monotonic() + deadline_sec
+        index = 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _SamplingTimeout()
+                try:
+                    item = frames.get(timeout=min(0.25, remaining))
+                except queue.Empty:
+                    if eof.is_set():
+                        # drain whatever the reader already queued
+                        while True:
+                            try:
+                                item = frames.get_nowait()
+                            except queue.Empty:
+                                break
+                            on_frame(index, item)
+                            index += 1
+                        break
+                    continue
+                on_frame(index, item)
+                index += 1
+        except _SamplingTimeout:
+            abort.set()
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            proc.kill()
+            proc.wait()
+        errf.seek(0)
+        stderr = errf.read().decode(errors="replace").strip()
+    return proc.returncode, stderr
+
+
+def _sample_coarse(source: Path, config: SampleConfig,
+                   info) -> tuple[list[float], list[float], list[float], list[float], list[str]]:
+    """Coarse sparse pass → (times, motion, dark_ratio, sharpness, warnings)."""
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    scale, out_w, out_h = _scale_filter(info.width, info.height, config.max_long_edge)
+    fps = 1.0 / config.interval_sec
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(source),
+        "-vf", f"{scale},fps={fps:.4f}",
+        "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
+    ]
+
+    times: list[float] = []
+    motion: list[float] = []
+    dark: list[float] = []
+    sharp: list[float] = []
+    warnings: list[str] = []
+    prev: list["np.ndarray | None"] = [None]
+
+    def on_frame(i: int, frame: "np.ndarray") -> None:
+        gray = to_gray(frame)
+        dark.append(dark_ratio(gray))
+        sharp.append(laplacian_variance(gray))
+        if prev[0] is None:
+            motion.append(0.0)
+        else:
+            motion.append(frame_difference(to_gray(prev[0]), gray))
+        prev[0] = frame
+        times.append(round(i * config.interval_sec, 3))
+
+    deadline_sec = max(30.0, info.duration_sec * 2.0 + 30.0)
+    try:
+        rc, stderr = _run_frame_pipe(cmd, out_w, out_h, deadline_sec, on_frame)
+    except _SamplingTimeout:
+        warnings.append("sampling timed out; partial results")
+        rc, stderr = None, ""
+    if rc:
+        if not times:
+            raise RuntimeError(f"ffmpeg sampling failed ({source}): {stderr[:300]}")
+        warnings.append(f"decode failure (rc={rc}): {stderr[:300]}")
+    elif stderr:
+        warnings.append(f"decode warnings: {stderr[:300]}")
+    return times, motion, dark, sharp, warnings
+
+
+def _visual_bounds(dark: list[float], times: list[float], duration_sec: float,
+                   interval_sec: float, warnings: list[str]) -> tuple[float, float]:
+    """First/last usable (non-near-black) bounds, bucket-aligned (review PR #3).
+
+    The end is the **end of the last usable sample's bucket**
+    (`last + interval_sec`, clamped to the source duration) so a fully usable
+    clip reports its complete range instead of losing the final interval.
+    """
+    usable = [t for t, d in zip(times, dark) if d < DARK_VISUAL_BOUND_THRESHOLD]
+    if not usable:
+        warnings.append("no usable (non-black) visual content found")
+        return 0.0, duration_sec
+    start = usable[0]
+    end = min(usable[-1] + interval_sec, duration_sec)
+    return start, end
+
+
+def _refine_boundaries(source: Path, config: SampleConfig, info,
+                       times: list[float], motion: list[float]) -> tuple[float, ...]:
+    """Dense re-sampling around motion peaks → scene-boundary candidates.
+
+    Heuristic candidates only: scene *scoring* remains post-MVP (P001). The
+    dense pass replaces coarse samples inside each window, so peak positions
+    are not quantized to the coarse grid.
+    """
+    scale, out_w, out_h = _scale_filter(info.width, info.height, config.max_long_edge)
+    candidates = [
+        t for i, t in enumerate(times)
+        if 0 < i < len(motion) - 1
+        and motion[i] > BOUNDARY_MOTION_THRESHOLD
+        and motion[i] >= motion[i - 1] and motion[i] >= motion[i + 1]
+    ]
+    refined_peaks: list[float] = []
+    for t0 in candidates:
+        lo = max(0.0, t0 - config.refine_window_sec)
+        hi = t0 + config.refine_window_sec
+        cmd = [
+            "ffmpeg", "-v", "error",
+            "-ss", f"{lo:.3f}", "-to", f"{hi:.3f}", "-i", str(source),
+            "-vf", f"{scale},fps={config.refine_rate_fps}",
+            "-pix_fmt", "bgr24", "-f", "rawvideo", "-",
+        ]
+        # Boundaries are optional heuristics: a failed/timed-out window is
+        # skipped, never fatal. Same timeout-safe pipe as the coarse pass.
+        dense_motion: list[float] = []
+        prev: list["np.ndarray | None"] = [None]
+
+        def on_frame(i: int, frame: "np.ndarray") -> None:
+            if prev[0] is not None:
+                dense_motion.append(frame_difference(to_gray(prev[0]), to_gray(frame)))
+            prev[0] = frame
+
+        try:
+            rc, _ = _run_frame_pipe(cmd, out_w, out_h, deadline_sec=10.0, on_frame=on_frame)
+        except _SamplingTimeout:
+            continue
+        except OSError:  # pragma: no cover - ffmpeg vanished between passes
+            return tuple()
+        if rc != 0:
+            continue  # window failed → skip
+        for j in range(1, len(dense_motion) - 1):
+            if (dense_motion[j] > BOUNDARY_MOTION_THRESHOLD
+                    and dense_motion[j] >= dense_motion[j - 1]
+                    and dense_motion[j] >= dense_motion[j + 1]):
+                refined_peaks.append(round(lo + j / config.refine_rate_fps, 3))
+    return tuple(sorted(set(refined_peaks)))
+
+
+def _fast_fingerprint(path: Path) -> str:
+    """Cheap identity fingerprint: resolved path + size + mtime_ns.
+
+    ADR-0004 §7 fast key; content-hash confirmation is a later refinement.
+    """
+    stat = path.stat()
+    raw = f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cache_path(cache_dir: Path, fingerprint: str, version: str) -> Path:
+    return cache_dir / f"clip-{fingerprint[:16]}-{version}.json"
+
+
+def _load_cached(path: Path) -> ClipAnalysis | None:
+    """Read + validate a cache entry; corrupt/mismatched → miss (never fails)."""
+    data = read_json(path)
+    if data is None:
+        return None
+    try:
+        analysis = clip_analysis_from_dict(data)
+        analysis.validate()
+        return analysis
+    except (KeyError, TypeError, ValueError, ValidationError):
+        return None
+
+
+def sample_clip(source: str | Path, config: SampleConfig | None = None,
+                cache_dir: str | Path | None = None) -> ClipAnalysis:
+    """Sparse-sample a source and build a validated `ClipAnalysis`.
+
+    - Decodes at ≤ `max_long_edge` px via an FFmpeg rawvideo pipe; frames
+      stream one at a time (memory is bounded regardless of source size).
+    - Coarse pass every `interval_sec`; dense refinement around motion peaks.
+    - Decode problems become `warnings`; unreadable sources raise.
+    - `cache_dir` enables the atomic cache (fast key + analyzer version).
+    """
+    src = Path(source)
+    if not src.is_file():
+        raise FileNotFoundError(f"source not found: {src}")
+    config = config or SampleConfig()
+    info = probe(src)
+    if info is None:
+        raise FileNotFoundError(f"cannot probe source (ffprobe unavailable?): {src}")
+
+    fingerprint = _fast_fingerprint(src)
+    version = analyzer_version(config)
+    if cache_dir is not None:
+        cache_path = _cache_path(Path(cache_dir), fingerprint, version)
+        cached = _load_cached(cache_path)
+        if cached is not None:
+            return cached
+
+    times, motion, dark, sharp, warnings = _sample_coarse(src, config, info)
+    if not times:
+        raise RuntimeError(f"no frames decoded from {src} (decode failed?)")
+    visual_start, visual_end = _visual_bounds(dark, times, info.duration_sec,
+                                               config.interval_sec, warnings)
+    scene_boundaries = _refine_boundaries(src, config, info, times, motion)
+    if not info.has_audio:
+        warnings.append("source has no audio stream (audible bounds set to full range)")
+
+    analysis = ClipAnalysis(
+        source_fingerprint=fingerprint,
+        analyzer_version=version,
+        duration_sec=info.duration_sec,
+        audible_start_sec=0.0,
+        audible_end_sec=info.duration_sec,
+        visual_start_sec=visual_start,
+        visual_end_sec=visual_end,
+        scene_boundaries_sec=scene_boundaries,
+        motion_envelope=tuple(motion),
+        sharpness_envelope=tuple(sharp),
+        luminance_envelope=tuple(dark),  # dark_ratio is the luminance-quality signal
+        warnings=tuple(warnings),
+    )
+    analysis.validate()
+
+    if cache_dir is not None:
+        atomic_write(cache_path, clip_analysis_to_dict(analysis))
+    return analysis
