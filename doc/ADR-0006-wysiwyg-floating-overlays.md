@@ -4,6 +4,9 @@
 - **Date**: 2026-08-21
 - **Related**: ADR-0001 (shared Director ⇒ preview == render), ADR-0002
   (PySide6 preview GUI)
+- **MVP applicability (ADR-0007)**: normalized-rect persistence + preview==render
+  parity (SC-E25/E26) are MVP; interactive drag/resize on the preview canvas is
+  post-MVP GUI polish
 - **Supersedes**: the single-logo, fixed-anchor model (`OverlayConfig.logo_path /
   logo_position / logo_scale`) in favor of a list of normalized-rectangle
   `ImageOverlay` entries; the legacy fields remain as a load-compatible view

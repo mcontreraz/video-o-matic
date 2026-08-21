@@ -43,7 +43,8 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 ## Phase C — Compose (spec E2, FR-E04/E05/E17)
 
 - [ ] T010 [MVP] [P] Blends numpy: `crossfade` + fades globales; timeline
-  secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones)
+  secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones); `models.py`/
+  `persistence.py`: `fade_in_sec`/`fade_out_sec` (defaults 0, tolerantes)
 - [ ] T011 [POST-MVP → P002] `fade_to_black`, `wipe` + `wipe_direction`; persistence de
   `wipe_direction`; slide diferido con `NotImplementedError`
 - [ ] T012 [MVP] [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
@@ -119,7 +120,8 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [ ] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
   videos, selector de BGM opcional y carga/guardado atómico del project
 - [ ] T039 [MVP] Preview que consume el mismo Director/plan + acción primaria
-  “Automix & Render”, sin BPM/key/codec/timeline
+  “Automix & Render”, sin BPM/key/codec/timeline; overlays colocados por rect
+  normalizado del project (el drag en preview es polish post-MVP, P006/GUI)
 - [ ] T040 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
   acción abrir carpeta de salida; cola acotada según ADR-0001/0002
 - [ ] T041 [MVP] Tests de wiring + smoke launch `python -m videoomatic gui` y product
@@ -139,6 +141,8 @@ declararse aplicado.
 - [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
 - [ ] P002 Fade-to-black, wipe y slide
 - [ ] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
+- [ ] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —
+  extraído del viejo T019, asignado a P003
 - [ ] P004 Beatmatch constante + calificación de fase del adapter `atempo`
 - [ ] P005 Tempo variable con `TempoMatchPlan` y Pedalboard/Rubber Band license-gated
 - [ ] P006 Retiming A/V vinculado, pitch/harmonía y EQ complementaria DJ
