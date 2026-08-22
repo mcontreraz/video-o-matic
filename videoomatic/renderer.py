@@ -13,6 +13,7 @@ timeline time to the active clip + blend progress (Phase C, T012).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from .models import BeatInfo, ExportProfile, Project
@@ -42,6 +43,7 @@ class Plan:
     notes: tuple[str, ...] = field(default_factory=tuple)
     fade_in_sec: float = 0.0      # global fade-in at timeline start (SC-E14)
     fade_out_sec: float = 0.0     # global fade-out at timeline end (SC-E14)
+    fps: int = 30                 # target fps (trimmer default) for last-frame clamp
 
 
 @dataclass(frozen=True)
@@ -79,35 +81,66 @@ class Director:
     # Planning (implemented)
     # ------------------------------------------------------------------ #
     def plan(self, beat_info: BeatInfo | None = None) -> Plan:
-        """Compute the cut timeline, snapping to beats when configured."""
+        """Compute the cut timeline, snapping to beats when configured.
+
+        Sequential timeline (FR-E04, hallazgo #1): cuts abut and **total always
+        equals the sum of the source durations**. BPM snapping may move a cut
+        off its content boundary; the deviation is redistributed into the
+        effective durations so the invariant holds — the cut *before* the
+        snapped boundary holds (delta > 0) or trims (delta < 0) by the delta,
+        and the last cut absorbs the residual. Each hold/trim is recorded in
+        `notes` so the frozen-frame decision is an explicit part of the plan.
+        """
         project = self.project
         notes: list[str] = []
-        cuts: list[Cut] = []
-        t = 0.0
-        prev = 0.0
+        total = project.total_duration_sec()
+        starts: list[float] = []
+        snapped_flags: list[bool] = []
+        base = 0.0
 
         for i, clip in enumerate(project.sources):
-            start = t
+            start = base
             snapped = False
             if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
                 snapped_time = beat_info.snap(start)
                 if abs(snapped_time - start) > 1e-6:
                     snapped = True
                 start = snapped_time
-            cuts.append(Cut(index=i, start_sec=round(start, 4),
-                            duration_sec=clip.duration_sec, snapped=snapped))
-            t = start + clip.duration_sec
-            if snapped and start != prev:
-                notes.append(f"clip {i + 1}: cut snapped from {prev:.2f}s to {start:.2f}s")
-            prev = start
+                if i and start < starts[-1]:
+                    # Degenerate: the nearest beat would move the cut backward
+                    # past the previous cut. Keep the boundary (zero-length cut
+                    # surfaces) so the timeline stays ordered.
+                    start = starts[-1]
+                    notes.append(
+                        f"clip {i + 1}: snap clamped to {start:.2f}s "
+                        f"(nearest beat {snapped_time:.2f}s would overlap)")
+            starts.append(round(start, 4))
+            snapped_flags.append(snapped)
+            if snapped:
+                notes.append(f"clip {i + 1}: cut snapped from {base:.2f}s to {start:.2f}s")
+            base = start + clip.duration_sec   # content end of this clip
 
-        # Recompute total from the last cut end.
-        total = cuts[-1].start_sec + cuts[-1].duration_sec if cuts else 0.0
+        # Effective durations: contiguous cuts from each start to the next; the
+        # last cut fills to the total, so Σ effective durations == Σ content
+        # durations exactly (snap drift is redistributed, never added).
+        durations = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
+        last = total - starts[-1]
+        if last < 0:
+            notes.append(
+                f"clip {len(starts)}: duration clamped to 0 "
+                f"(snap pushed start past the total)")
+            last = 0.0
+        durations.append(last)
+        cuts = tuple(
+            Cut(index=i, start_sec=starts[i], duration_sec=round(durations[i], 4),
+                snapped=snapped_flags[i])
+            for i in range(len(starts))
+        )
 
         bpm = beat_info.bpm if beat_info is not None and beat_info.bpm else None
         plan = Plan(
             project_name=project.name,
-            cuts=tuple(cuts),
+            cuts=cuts,
             transition_kind=project.transition.kind,
             transition_duration_sec=project.transition.duration_sec,
             total_duration_sec=round(total, 4),
@@ -132,7 +165,9 @@ class Director:
         **centered on the cut** `[C − td/2, C + td/2]` with `p=0` → outgoing
         and `p=1` → incoming (SC-E02/E03). During the window the incoming
         clip's local time is clamped to ≥ 0 (first frame holds before C) and
-        the outgoing's to its duration (last frame holds after C).
+        the outgoing's to the **last decodable frame** `duration − 1/fps`
+        (last frame holds after C; requesting `duration` itself would hit
+        EOF in the decoder).
 
         Global edge fades (`fade_in_sec`/`fade_out_sec`, SC-E14) are reported
         as a 0..1 gain: `fade="in"` starts at 0 (black) at t=0 and reaches 1
@@ -140,16 +175,39 @@ class Director:
         t=total. Overlapping fades (fade_in + fade_out > total) are rejected
         by Project.validate, so the two branches can never both be live.
 
-        `time_sec` is clamped into [0, total] so preview scrubbing past the
-        ends is safe; an empty plan raises ValueError.
+        Non-finite `time_sec` (NaN/±inf) and non-finite numeric fields on an
+        externally supplied `plan` raise ValueError — NaN must never reach
+        frame selection, fades or blend progress. `time_sec` is clamped into
+        [0, total] so preview scrubbing past the ends is safe; an empty plan
+        raises ValueError.
         """
         if plan is None:
             plan = self._cached_plan if self._cached_plan is not None else self.plan()
+        try:
+            t_raw = float(time_sec)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"time_sec must be a number, got {time_sec!r}") from exc
+        if not math.isfinite(t_raw):
+            raise ValueError(f"time_sec must be finite, got {time_sec!r}")
         cuts = plan.cuts
         if not cuts or plan.total_duration_sec <= 0:
             raise ValueError("cannot resolve a segment: plan has no cuts")
+        for name, value in (("total_duration_sec", plan.total_duration_sec),
+                            ("transition_duration_sec", plan.transition_duration_sec),
+                            ("fade_in_sec", plan.fade_in_sec),
+                            ("fade_out_sec", plan.fade_out_sec)):
+            if not math.isfinite(value):
+                raise ValueError(f"Plan.{name} must be finite, got {value!r}")
         total = plan.total_duration_sec
         t = min(max(float(time_sec), 0.0), total)
+
+        fps = plan.fps if isinstance(plan.fps, int) and plan.fps > 0 else 30
+        last_frame_step = 1.0 / fps
+
+        def _local(t_: float, cut: Cut) -> float:
+            """Media time inside `cut`, clamped to a decodable frame."""
+            return min(max(t_ - cut.start_sec, 0.0),
+                       max(cut.duration_sec - last_frame_step, 0.0))
 
         # Active cut: cuts abut sequentially, so the last cut whose start
         # precedes `t` is the active one.
@@ -160,7 +218,7 @@ class Director:
             else:
                 break
         cut = cuts[active]
-        local = min(max(t - cut.start_sec, 0.0), cut.duration_sec)
+        local = _local(t, cut)
 
         # Transition window centered on the cut (SC-E03). Windows never
         # overlap (td < shortest clip, validated), so at most one boundary
@@ -181,15 +239,13 @@ class Director:
                     p = (t - (boundary - half)) / td
                     blend_progress = min(max(p, 0.0), 1.0)
                     outgoing_index = i
-                    outgoing_local = min(max(
-                        t - cuts[i].start_sec, 0.0), cuts[i].duration_sec)
+                    outgoing_local = _local(t, cuts[i])
                     active = i + 1
-                    local = min(max(
-                        t - cuts[i + 1].start_sec, 0.0), cuts[i + 1].duration_sec)
+                    local = _local(t, cuts[i + 1])
                     break
 
-        # Global edge fades (SC-E14): fade-out wins if the windows overlap
-        # (fade_in + fade_out > total).
+        # Global edge fades (SC-E14). Overlap (fade_in + fade_out > total) is
+        # rejected by Project.validate, so at most one branch can be live.
         fade: str | None = None
         fade_progress: float | None = None
         if plan.fade_in_sec > 0 and t <= plan.fade_in_sec:
@@ -205,7 +261,8 @@ class Director:
             blend_kind=blend_kind,
             blend_progress=blend_progress,
             outgoing_index=outgoing_index,
-            outgoing_local_sec=outgoing_local,
+            outgoing_local_sec=(round(outgoing_local, 6)
+                                if outgoing_local is not None else None),
             fade=fade,
             fade_progress=fade_progress,
         )
@@ -216,13 +273,18 @@ class Director:
     def preview_frame(self, time_sec: float):
         """Compose the frame at `time_sec` — shared by GUI preview and render.
 
-        Segment resolution (T012) runs here first; frame decode/blend/overlay
-        is assembled on top of the resolved segment in Phase 7 (T033).
+        Segment resolution (T012) runs here first; the pixel composition is
+        `composer.compose(segment, outgoing_frame, incoming_frame)` — the pure
+        path that runs the transition blend and the global fade gain (SC-E03/
+        SC-E14) and that render will reuse frame by frame (ADR-0001 Pattern A).
+        What remains for Phase 7 (T033) is the *decode* of the two source
+        frames from `SegmentState` and the overlay/mix/encode wiring.
         """
         segment = self.resolve_segment(time_sec)
         raise NotImplementedError(
-            "Phase 7 — renderer.Director.preview_frame "
-            f"(segment: clip={segment.clip_index} @ {segment.time_sec:.3f}s)"
+            "Phase 7 — renderer.Director.preview_frame: frame decode pending "
+            "(composition path: composer.compose on "
+            f"clip={segment.clip_index} @ {segment.time_sec:.3f}s)"
         )
 
     def render(self, writer, cancel_event=None, workers: int | None = None) -> dict:

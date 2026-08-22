@@ -147,6 +147,11 @@ class Project:
         self.transition.validate()
         self.overlays.validate()
         self.voice_over.validate()
+        if not (math.isfinite(self.fade_in_sec) and math.isfinite(self.fade_out_sec)):
+            raise ValidationError(
+                "global fades must be finite "
+                f"(fade_in={self.fade_in_sec!r}, fade_out={self.fade_out_sec!r})"
+            )
         if self.fade_in_sec < 0 or self.fade_out_sec < 0:
             raise ValidationError(
                 "global fades must be >= 0 "

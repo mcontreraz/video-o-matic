@@ -74,6 +74,12 @@ class TestPlan(unittest.TestCase):
         self.assertTrue(plan.cuts[1].snapped)
         self.assertEqual(plan.cuts[1].start_sec, 4.5)  # nearest beat to 4.6
         self.assertTrue(any("snapped" in n for n in plan.notes))
+        # PR #11 P1: el snap NO puede cambiar el total — la política normativa
+        # es total = Σ duraciones (FR-E04). 4.6+3.0 → 7.6, redistribuido:
+        # cut0 trima 0.1 (4.5) y cut1 sostiene 0.1 (3.1).
+        self.assertAlmostEqual(plan.total_duration_sec, 7.6)
+        self.assertAlmostEqual(plan.cuts[0].duration_sec, 4.5)
+        self.assertAlmostEqual(plan.cuts[1].duration_sec, 3.1)
 
     def test_plan_without_beats_when_sync_enabled(self):
         plan = Director(make_project(sync_to_bpm=True), YOUTUBE).plan(None)

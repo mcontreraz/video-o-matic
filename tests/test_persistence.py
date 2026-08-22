@@ -84,6 +84,24 @@ class TestProjectPersistence(unittest.TestCase):
         self.assertEqual(project.fade_in_sec, 0.0)
         self.assertEqual(project.fade_out_sec, 0.0)
 
+    def test_non_finite_fades_load_but_fail_validation(self):
+        # PR #11 P1: NaN/±inf sobreviven la carga tolerante (JSON de Python los
+        # acepta), así que validate() — no el loader — debe rechazarlos.
+        import math
+
+        from videoomatic.models import ValidationError
+
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            data = {
+                "name": "nan",
+                "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+                "fade_in_sec": bad,
+            }
+            project = project_from_dict(data)
+            self.assertFalse(math.isfinite(project.fade_in_sec))
+            with self.assertRaises(ValidationError):
+                project.validate()
+
     def test_loading_tolerates_missing_optional_fields(self):
         data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
         project = project_from_dict(data)

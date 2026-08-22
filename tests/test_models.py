@@ -79,6 +79,13 @@ class TestProject(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 make_project(**kw).validate()
 
+    def test_non_finite_global_fades_rejected(self):
+        # PR #11 P1: NaN/±inf pasan las comparaciones de rango → rechazo explícito.
+        for kw in ({"fade_in_sec": float("nan")}, {"fade_out_sec": float("nan")},
+                   {"fade_in_sec": float("inf")}, {"fade_out_sec": float("-inf")}):
+            with self.assertRaises(ValidationError):
+                make_project(**kw).validate()
+
     def test_overlapping_global_fades_rejected(self):
         with self.assertRaises(ValidationError):
             make_project(fade_in_sec=6.0, fade_out_sec=6.0).validate()
