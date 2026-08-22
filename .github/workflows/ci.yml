@@ -25,7 +25,7 @@ jobs:
             brew install ffmpeg
           fi
       - name: Install core dependencies
-        run: pip install numpy
+        run: pip install numpy Pillow
       - name: Compile
         run: python -m compileall -q videoomatic tests
       - name: Run tests

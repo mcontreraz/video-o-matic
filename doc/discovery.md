@@ -92,7 +92,7 @@ video-o-matic/
 │   ├── trimmer.py            # Extract N-second segments from source videos
 │   ├── clip_analysis.py      # Sparse clip metrics + usable range selection (ADR-0004)
 │   ├── composer.py           # Frame-by-frame clip sequencing + transitions
-│   ├── overlays.py           # Per-frame text/logo rendering (PIL → numpy → cv2)
+│   ├── overlays.py           # Per-frame text + floating PNG overlays, WYSIWYG (ADR-0006)
 │   ├── audio.py              # Voice-over mixing, ducking, normalization
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → beat grid
 │   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
@@ -192,10 +192,26 @@ class OverlayConfig:
     text_font_size: int = 48
     text_color: str = "#FFFFFF"
     text_duration_sec: float | None = None  # None = entire video
-    logo_path: str | None                   # path to alpha PNG
+    logo_path: str | None                   # legacy single logo (migrates → images[0])
     logo_position: str = "top-right"
     logo_scale: float = 1.0
+    images: tuple[ImageOverlay, ...] = ()   # floating overlays (ADR-0006)
+
+@dataclass(frozen=True)
+class ImageOverlay:                          # ADR-0006 WYSIWYG
+    path: str                               # alpha PNG
+    x: float = 0.0                          # normalized 0..1, top-left origin
+    y: float = 0.0
+    width: float = 0.2                      # height = width × PNG aspect
+    opacity: float = 1.0
+    start_sec: float | None = None          # None = entire video
+    end_sec: float | None = None
+    z_order: int = 0                        # higher on top
 ```
+
+Legacy `logo_*` loads → `images[0]` (rect = anchor + `LOGO_WIDTH_NORM × scale`,
+square-aspect assumption at load; actual aspect at render). Saving writes
+`images` and mirrors `logo_*` from `images[0]` for old readers.
 
 ### VoiceOverConfig
 
@@ -409,7 +425,7 @@ Phase 1 ─── models.py + persistence.py ─── data contracts, JSON proj
 Phase 2 ─── trimmer.py ─────────────────── clip extraction
 Phase 2b ── bpm.py ─────────────────────── BPM/beat detection (feeds composer + GUI)
 Phase 3 ─── composer.py ────────────────── clip sequencing + transitions
-Phase 4 ─── overlays.py ────────────────── text + logo rendering
+Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
 Phase 5 ─── audio.py ───────────────────── voice-over mixing + ducking
 Phase 6 ─── encoder.py + formats.py ────── FFmpeg encoding + export profiles
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline

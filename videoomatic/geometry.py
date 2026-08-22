@@ -7,6 +7,53 @@ from the discovery doc: 9:16 output is a center-crop of the 16:9 master
 
 from __future__ import annotations
 
+ANCHORS = ("top-left", "top-center", "top-right",
+           "bottom-left", "bottom-center", "bottom-right", "center")
+
+
+def anchor_to_rect(position: str, width: float, height: float | None = None
+                   ) -> tuple[float, float]:
+    """Normalized (x, y) top-left rect for `width` placed at a frame anchor.
+
+    `height` defaults to `width` (square) — the legacy migration uses this
+    because the PNG aspect is unknown at load time (ADR-0006 §2). At render
+    time the actual aspect replaces it with the same (x, y) origin.
+    """
+    if position not in ANCHORS:
+        raise ValueError(f"invalid anchor {position!r}; expected one of {ANCHORS}")
+    h = width if height is None else height
+    if position == "top-left":
+        return (0.0, 0.0)
+    if position == "top-center":
+        return ((1.0 - width) / 2.0, 0.0)
+    if position == "top-right":
+        return (1.0 - width, 0.0)
+    if position == "center":
+        return ((1.0 - width) / 2.0, (1.0 - h) / 2.0)
+    if position == "bottom-left":
+        return (0.0, 1.0 - h)
+    if position == "bottom-center":
+        return ((1.0 - width) / 2.0, 1.0 - h)
+    # bottom-right
+    return (1.0 - width, 1.0 - h)
+
+
+def rect_to_anchor(x: float, y: float, width: float, height: float | None = None
+                   ) -> str:
+    """Nearest anchor for a normalized rect — legacy `logo_position` rewrite.
+
+    Inverse of `anchor_to_rect` (ties broken by ANCHORS order); used on save so
+    old consumers of `logo_*` keep a meaningful position.
+    """
+    h = width if height is None else height
+    best, best_dist = ANCHORS[0], float("inf")
+    for position in ANCHORS:
+        ax, ay = anchor_to_rect(position, width, h)
+        dist = abs(ax - x) + abs(ay - y)
+        if dist < best_dist:
+            best, best_dist = position, dist
+    return best
+
 
 def aspect(width: int, height: int) -> float:
     return width / height

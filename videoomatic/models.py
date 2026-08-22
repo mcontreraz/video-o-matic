@@ -18,6 +18,7 @@ TEXT_POSITIONS = (
     "bottom-left", "bottom-center", "bottom-right",
     "center",
 )
+LOGO_WIDTH_NORM = 0.2   # legacy logo base width (fraction of frame width)
 REFRAMING_KINDS = ("center-crop", "pillarbox", "letterbox")
 SELECTION_MODES = ("auto", "fixed")   # ADR-0004
 
@@ -66,17 +67,69 @@ class TransitionConfig:
 
 
 @dataclass(frozen=True)
+class ImageOverlay:
+    """A floating alpha-PNG overlay with a normalized rect (ADR-0006, FR-E06).
+
+    Coordinates are normalized to the *output frame* (0..1, top-left origin)
+    so the persisted rect renders identically in preview and master
+    (WYSIWYG, SC-E25). Height is width × PNG aspect — never distorted.
+    """
+
+    path: str                       # alpha PNG
+    x: float = 0.0                  # normalized top-left x (0..1)
+    y: float = 0.0                  # normalized top-left y (0..1)
+    width: float = 0.2              # normalized width; height = width × aspect
+    opacity: float = 1.0            # 0..1 — scales the alpha channel
+    start_sec: float | None = None  # None = whole video
+    end_sec: float | None = None    # None = whole video
+    z_order: int = 0                # higher on top
+
+    def validate(self) -> None:
+        if not self.path.strip():
+            raise ValidationError("ImageOverlay.path must not be empty")
+        for name, value in (("x", self.x), ("y", self.y), ("width", self.width),
+                            ("opacity", self.opacity)):
+            if not math.isfinite(value):
+                raise ValidationError(f"ImageOverlay.{name} must be finite, got {value!r}")
+        if not (0.0 <= self.x <= 1.0):
+            raise ValidationError(f"ImageOverlay.x must be within [0,1], got {self.x!r}")
+        if not (0.0 <= self.y <= 1.0):
+            raise ValidationError(f"ImageOverlay.y must be within [0,1], got {self.y!r}")
+        if not (0.0 < self.width <= 1.0):
+            raise ValidationError(
+                f"ImageOverlay.width must be in (0,1], got {self.width!r}")
+        if not (0.0 <= self.opacity <= 1.0):
+            raise ValidationError(
+                f"ImageOverlay.opacity must be within [0,1], got {self.opacity!r}")
+        for name, value in (("start_sec", self.start_sec), ("end_sec", self.end_sec)):
+            if value is not None:
+                if not math.isfinite(value) or value < 0:
+                    raise ValidationError(
+                        f"ImageOverlay.{name} must be a finite, non-negative "
+                        f"time, got {value!r}")
+        if (self.start_sec is not None and self.end_sec is not None
+                and self.end_sec < self.start_sec):
+            raise ValidationError(
+                "ImageOverlay.end_sec must not be before start_sec "
+                f"({self.start_sec} > {self.end_sec})")
+
+
+@dataclass(frozen=True)
 class OverlayConfig:
-    """Text + logo overlays composited per frame (PIL → numpy RGBA)."""
+    """Text + floating PNG image overlays composited per frame (ADR-0006)."""
 
     text: str | None = None                  # text to render (supports \n)
     text_position: str = "bottom-center"     # anchor from TEXT_POSITIONS
     text_font_size: int = 48
     text_color: str = "#FFFFFF"
     text_duration_sec: float | None = None   # None = entire video
-    logo_path: str | None = None             # path to alpha PNG
+    logo_path: str | None = None             # legacy: single logo (migrates → images[0])
     logo_position: str = "top-right"
     logo_scale: float = 1.0
+    images: tuple[ImageOverlay, ...] = ()    # floating overlays (FR-E06)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "images", tuple(self.images))
 
     def validate(self) -> None:
         if self.text_position not in TEXT_POSITIONS:
@@ -93,6 +146,8 @@ class OverlayConfig:
             raise ValidationError("OverlayConfig.text_font_size must be > 0")
         if self.logo_scale <= 0:
             raise ValidationError("OverlayConfig.logo_scale must be > 0")
+        for overlay in self.images:
+            overlay.validate()
 
 
 @dataclass(frozen=True)

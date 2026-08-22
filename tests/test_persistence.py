@@ -8,6 +8,7 @@ from videoomatic.models import (
     ClipAnalysis,
     ClipConfig,
     ClipRegion,
+    ImageOverlay,
     OverlayConfig,
     Project,
     SelectedClipRange,
@@ -21,6 +22,7 @@ from videoomatic.persistence import (
     load_project,
     load_settings,
     project_from_dict,
+    project_to_dict,
     read_json,
     save_project,
     selected_clip_range_from_dict,
@@ -227,6 +229,93 @@ class TestClipAnalysisPersistence(unittest.TestCase):
         self.assertEqual(loaded.candidate_index, 3)
         self.assertAlmostEqual(loaded.score, 0.92)
         self.assertEqual(loaded.reasons, ("best-motion",))
+
+
+class TestImageOverlayPersistence(unittest.TestCase):
+    """ADR-0006 (T015): images round-trip + legacy logo_* migration (SC-E26)."""
+
+    def test_images_roundtrip(self):
+        project = Project(
+            name="overlays",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=5.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(images=[
+                ImageOverlay(path="logo.png", x=0.1, y=0.2, width=0.3,
+                             opacity=0.5, start_sec=1.0, end_sec=4.0, z_order=2),
+                ImageOverlay(path="watermark.png", z_order=0),
+            ]),
+            voice_over=VoiceOverConfig(),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "project.json")
+            save_project(project, path)
+            loaded = load_project(path)
+        images = loaded.overlays.images
+        self.assertEqual(len(images), 2)
+        self.assertEqual(images[0].path, "logo.png")
+        self.assertAlmostEqual(images[0].x, 0.1)
+        self.assertAlmostEqual(images[0].opacity, 0.5)
+        self.assertEqual(images[0].z_order, 2)
+        self.assertEqual(images[0].start_sec, 1.0)
+        self.assertEqual(images[0].end_sec, 4.0)
+        self.assertEqual(images[1].path, "watermark.png")
+        self.assertEqual(images[1].z_order, 0)
+
+    def test_loading_tolerates_missing_images(self):
+        data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
+        self.assertEqual(project_from_dict(data).overlays.images, ())
+
+    def test_legacy_logo_migrates_to_images0(self):
+        # v1 shape: logo_* sin images → se sintetiza images[0] (SC-E26).
+        data = {
+            "name": "legacy",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+            "overlays": {
+                "logo_path": "logo.png",
+                "logo_position": "top-right",
+                "logo_scale": 1.0,
+            },
+        }
+        project = project_from_dict(data)
+        images = project.overlays.images
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0].path, "logo.png")
+        self.assertAlmostEqual(images[0].width, 0.2)        # LOGO_WIDTH_NORM
+        self.assertAlmostEqual(images[0].x, 0.8)            # top-right anchor
+        self.assertAlmostEqual(images[0].y, 0.0)
+
+    def test_save_rewrites_legacy_fields_from_images0(self):
+        # ADR-0006 §2: al guardar, logo_* se reescriben desde images[0].
+        overlays = OverlayConfig(images=[ImageOverlay(path="l.png", x=0.8, y=0.0,
+                                                      width=0.2)])
+        project = Project(name="x",
+                          sources=[ClipConfig(source_path="s.mp4", duration_sec=3.0)],
+                          transition=TransitionConfig(kind="cut", duration_sec=0.0),
+                          overlays=overlays, voice_over=VoiceOverConfig())
+        data = project_to_dict(project)
+        ov = data["overlays"]
+        self.assertEqual(ov["logo_path"], "l.png")
+        self.assertEqual(ov["logo_position"], "top-right")
+        self.assertAlmostEqual(ov["logo_scale"], 1.0)
+
+    def test_legacy_roundtrip_preserves_migration(self):
+        # Cargar legacy → guardar → recargar: images[0] idéntico en ambas vueltas.
+        data = {
+            "name": "legacy",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+            "overlays": {"logo_path": "logo.png",
+                         "logo_position": "bottom-center", "logo_scale": 2.0},
+        }
+        first = project_from_dict(data)
+        second = project_from_dict(project_to_dict(first))
+        a, b = first.overlays.images[0], second.overlays.images[0]
+        self.assertEqual(a.path, b.path)
+        self.assertAlmostEqual(a.x, b.x)
+        self.assertAlmostEqual(a.y, b.y)
+        self.assertAlmostEqual(a.width, b.width)
+        # width = 0.2 × 2.0 = 0.4, bottom-center → y = 1 − 0.4
+        self.assertAlmostEqual(a.width, 0.4)
+        self.assertAlmostEqual(a.y, 0.6)
 
 
 if __name__ == "__main__":

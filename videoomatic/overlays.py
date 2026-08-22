@@ -1,29 +1,210 @@
-"""Text + logo overlay rendering (Phase 4): PIL → numpy RGBA → cv2 composite.
+"""Text + floating PNG overlay rendering (Phase D, T014/T016; ADR-0006).
 
-Overlay timing: `text_duration_sec=None` means the text spans the whole video;
-otherwise it appears only during the first/last N seconds as configured.
+WYSIWYG: overlays are composed per frame from normalized rects persisted in
+the project, and this module is the only overlay path — the same code feeds
+`Director.preview_frame` and the render loop (ADR-0001 Pattern A ⇒ pixel
+parity, SC-E25).
+
+- Text: PIL `ImageDraw` → numpy RGBA layer → alpha composite (`render_text_layer`).
+- Images: normalized rect → pixel rect, aspect-kept resize (never distorts),
+  `opacity` scales alpha, `start_sec`/`end_sec` window, `z_order` stacking
+  (`render_image_overlays`).
+
+PIL and numpy are imported lazily (AGENTS.md): the module stays import-safe
+without either installed.
 """
 
 from __future__ import annotations
 
-import numpy as np  # noqa: F401  (imported for the phase-4 implementation)
-
+from .geometry import ANCHORS
 from .models import OverlayConfig, Project
 
-
-def render_overlay_frame(frame: np.ndarray, project: Project, time_sec: float) -> np.ndarray:
-    """Phase 4: alpha-composite text (PIL → numpy RGBA) and logo onto a frame."""
-    raise NotImplementedError("Phase 4 — overlays.render_overlay_frame")
+_PNG_CACHE: dict = {}          # path → decoded RGBA (bounded, per-process)
+MAX_CACHE_ENTRIES = 64
+TEXT_MARGIN_FRAC = 0.05        # text inset from the frame edge
 
 
 def text_visible(config: OverlayConfig, time_sec: float, total_sec: float) -> bool:
     """Whether the text overlay is active at `time_sec`.
 
-    None → always visible; otherwise only inside [0, duration) or
-    [total - duration, total) depending on the sign convention chosen in Phase 4.
+    None → always visible; otherwise only during the first
+    `text_duration_sec` seconds (title-at-start convention).
     """
     if config.text is None:
         return False
     if config.text_duration_sec is None:
         return True
     return 0.0 <= time_sec < config.text_duration_sec
+
+
+# --------------------------------------------------------------------------- #
+# Text (T014)
+# --------------------------------------------------------------------------- #
+def _load_font(size: int):
+    """Pillow's bundled scalable font (deterministic across platforms)."""
+    from PIL import ImageFont
+
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # pragma: no cover - Pillow < 10.1
+        return ImageFont.load_default()
+
+
+def _parse_color(hex_color: str) -> tuple[int, int, int]:
+    """'#RRGGBB' (or '#RGB') → (r, g, b)."""
+    value = hex_color.lstrip("#")
+    if len(value) == 3:
+        value = "".join(c * 2 for c in value)
+    if len(value) != 6:
+        raise ValueError(f"invalid color {hex_color!r}; expected #RRGGBB")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _text_anchor(bbox_w: int, bbox_h: int, position: str,
+                 frame_w: int, frame_h: int) -> tuple[int, int]:
+    """Top-left pixel for a text bbox placed at a frame anchor with a margin."""
+    if position not in ANCHORS:
+        raise ValueError(f"invalid text_position {position!r}; expected one of {ANCHORS}")
+    margin = max(4, int(TEXT_MARGIN_FRAC * min(frame_w, frame_h)))
+    if position == "top-left":
+        return (margin, margin)
+    if position == "top-center":
+        return ((frame_w - bbox_w) // 2, margin)
+    if position == "top-right":
+        return (frame_w - bbox_w - margin, margin)
+    if position == "center":
+        return ((frame_w - bbox_w) // 2, (frame_h - bbox_h) // 2)
+    if position == "bottom-left":
+        return (margin, frame_h - bbox_h - margin)
+    if position == "bottom-center":
+        return ((frame_w - bbox_w) // 2, frame_h - bbox_h - margin)
+    # bottom-right
+    return (frame_w - bbox_w - margin, frame_h - bbox_h - margin)
+
+
+def render_text_layer(text: str, *, frame_size: tuple[int, int],
+                      font_size: int = 48, color: str = "#FFFFFF",
+                      position: str = "bottom-center") -> "np.ndarray":
+    """PIL → numpy RGBA layer (transparent background) with `text` drawn.
+
+    Supports `\n` for multi-line text; the bbox is anchored at `position`
+    (one of TEXT_POSITIONS) with a small margin. Returns a full-frame RGBA
+    layer ready for alpha compositing.
+    """
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    frame_w, frame_h = frame_size
+    layer = np.zeros((frame_h, frame_w, 4), dtype=np.uint8)
+    img = Image.fromarray(layer, "RGBA")
+    draw = ImageDraw.Draw(img)
+    font = _load_font(font_size)
+    bbox = draw.multiline_textbbox((0, 0), text, font=font)
+    px, py = _text_anchor(bbox[2] - bbox[0], bbox[3] - bbox[1],
+                          position, frame_w, frame_h)
+    draw.multiline_text((px, py), text, font=font, fill=_parse_color(color) + (255,))
+    return np.asarray(img)
+
+
+def composite_text_layer(frame, layer_rgba) -> "np.ndarray":
+    """Alpha-composite a full-frame RGBA `layer` over a BGR `frame`."""
+    import numpy as np
+
+    a = layer_rgba[..., 3:4].astype(np.float32) / 255.0
+    fg = layer_rgba[..., :3][..., ::-1].astype(np.float32)   # RGBA → BGR
+    return (fg * a + frame.astype(np.float32) * (1.0 - a)).astype(np.uint8)
+
+
+# --------------------------------------------------------------------------- #
+# Images (T016)
+# --------------------------------------------------------------------------- #
+def image_visible(overlay, time_sec: float) -> bool:
+    """Timing window: `start_sec`/`end_sec` (None = whole video)."""
+    if overlay.start_sec is not None and time_sec < overlay.start_sec:
+        return False
+    if overlay.end_sec is not None and time_sec >= overlay.end_sec:
+        return False
+    return True
+
+
+def _load_png_rgba(path: str) -> "np.ndarray":
+    """Decode an alpha PNG once and cache it (bounded) — reused per frame."""
+    import numpy as np
+    from PIL import Image
+
+    cached = _PNG_CACHE.get(path)
+    if cached is not None:
+        return cached
+    arr = np.asarray(Image.open(path).convert("RGBA"))
+    if len(_PNG_CACHE) >= MAX_CACHE_ENTRIES:
+        _PNG_CACHE.clear()
+    _PNG_CACHE[path] = arr
+    return arr
+
+
+def _composite_image(frame_bgr, overlay) -> "np.ndarray":
+    """Alpha-composite one overlay onto `frame_bgr` at its pixel rect."""
+    import numpy as np
+    from PIL import Image
+
+    h, w = frame_bgr.shape[:2]
+    px = int(round(overlay.x * w))
+    py = int(round(overlay.y * h))
+    pw = int(round(overlay.width * w))
+    if pw < 1:
+        return frame_bgr
+    png = _load_png_rgba(overlay.path)
+    png_h, png_w = png.shape[:2]
+    ph = max(1, int(round(pw * png_h / png_w)))            # aspect kept
+
+    x0, y0 = max(px, 0), max(py, 0)
+    x1, y1 = min(px + pw, w), min(py + ph, h)
+    if x1 <= x0 or y1 <= y0:
+        return frame_bgr                                   # fully off-frame
+
+    resized = np.asarray(Image.fromarray(png).resize((pw, ph), Image.LANCZOS))
+    region = resized[y0 - py:y1 - py, x0 - px:x1 - px]
+    a = (region[..., 3:4].astype(np.float32) / 255.0) * float(overlay.opacity)
+    fg = region[..., :3][..., ::-1].astype(np.float32)     # RGBA → BGR
+    bg = frame_bgr[y0:y1, x0:x1].astype(np.float32)
+    frame_bgr[y0:y1, x0:x1] = (fg * a + bg * (1.0 - a)).astype(np.uint8)
+    return frame_bgr
+
+
+def render_image_overlays(frame, images, time_sec: float) -> "np.ndarray":
+    """Composite all overlays (z_order, higher on top) over a BGR frame.
+
+    Returns a new frame; the input is never mutated. Overlays outside their
+    timing window are skipped (SC-E26 window semantics).
+    """
+    out = frame.copy()
+    for overlay in sorted(images, key=lambda o: o.z_order):
+        if not image_visible(overlay, time_sec):
+            continue
+        out = _composite_image(out, overlay)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Combined frame path (WYSIWYG — shared by preview and render)
+# --------------------------------------------------------------------------- #
+def render_overlay_frame(frame, project: Project, time_sec: float,
+                         *, total_sec: float | None = None) -> "np.ndarray":
+    """Compose text + image overlays onto `frame` (BGR uint8).
+
+    The single overlay path used by `Director.preview_frame` and the render
+    loop, so what the preview shows is exactly what the master renders
+    (SC-E25, ADR-0006 §3).
+    """
+    config = project.overlays
+    out = frame
+    if text_visible(config, time_sec, total_sec if total_sec is not None else 0.0):
+        h, w = out.shape[:2]
+        layer = render_text_layer(config.text, frame_size=(w, h),
+                                  font_size=config.text_font_size,
+                                  color=config.text_color,
+                                  position=config.text_position)
+        out = composite_text_layer(out, layer)
+    if config.images:
+        out = render_image_overlays(out, config.images, time_sec)
+    return out
