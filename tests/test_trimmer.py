@@ -5,11 +5,14 @@ segment extraction (±1 frame), fps normalization, fit validation and decode
 error handling. Skipped entirely when ffmpeg/ffprobe are not available.
 """
 
+import io
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -78,6 +81,142 @@ class TestExtractSegment(unittest.TestCase):
         first = next(gen)
         self.assertEqual(first.shape, (360, 640, 3))
         gen.close()
+
+
+class TestPr7ReviewFixes(unittest.TestCase):
+    """P1/P2 findings from the PR #7 review."""
+
+    # -- mocks ---------------------------------------------------------------
+    @staticmethod
+    def _fake_info(**over):
+        base = dict(duration_sec=2.0, width=320, height=240, fps=30.0,
+                    has_audio=False, variable_fps=False)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    @staticmethod
+    def _fake_proc_ok(frames=3, frame_bytes=320 * 240 * 3):
+        chunks = [b"\x00" * frame_bytes] * frames
+
+        class FakeStdout:
+            def __init__(self, data):
+                self.data = data
+                self.i = 0
+
+            def read(self, n):
+                if self.i >= len(self.data):
+                    return b""
+                chunk = self.data[self.i]
+                self.i += 1
+                return chunk
+
+            def close(self):
+                return None
+
+        def factory(cmd, stdout=None, stderr=None):
+            return SimpleNamespace(stdout=FakeStdout(chunks), stderr=io.BytesIO(b""),
+                                   returncode=0, poll=lambda: 0,
+                                   wait=lambda *a, **k: None,
+                                   terminate=lambda: None, kill=lambda: None)
+        return factory
+
+    def test_hw_failure_retries_software(self):
+        # P1 FR-E02: hw run fails before frames → retry without -hwaccel
+        calls = []
+
+        class FailThenOk:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    self.stdout = _EOF()
+                    self.stderr = io.BytesIO(b"hw init failed")
+                    self.returncode = 1
+                else:
+                    self.stdout = _Chunks([b"\x00" * (320 * 240 * 3)] * 3)
+                    self.stderr = io.BytesIO(b"")
+                    self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, *a, **k):
+                return self.returncode
+
+            def terminate(self):
+                return None
+
+            def kill(self):
+                return None
+
+        class _EOF:
+            def read(self, n):
+                return b""
+
+            def close(self):
+                return None
+
+        class _Chunks:
+            def __init__(self, data):
+                self.data = data
+                self.i = 0
+
+            def read(self, n):
+                if self.i >= len(self.data):
+                    return b""
+                c = self.data[self.i]
+                self.i += 1
+                return c
+
+            def close(self):
+                return None
+
+        with mock.patch("videoomatic.trimmer.probe",
+                        return_value=self._fake_info()), \
+             mock.patch("videoomatic.hardware.detect",
+                        return_value=SimpleNamespace(hwaccel="videotoolbox")), \
+             mock.patch("videoomatic.trimmer.subprocess.Popen", side_effect=FailThenOk):
+            frames = list(extract_segment("fake.mp4", 0.0, 0.1))
+        self.assertEqual(len(frames), 3)
+        self.assertIn("-hwaccel", calls[0])
+        self.assertNotIn("-hwaccel", calls[1])
+
+    def test_vfr_applies_fps_even_when_average_matches(self):
+        # P1 FR-E01: VFR source whose avg fps == target still gets the filter
+        with mock.patch("videoomatic.trimmer.probe",
+                        return_value=self._fake_info(fps=30.0, variable_fps=True)), \
+             mock.patch("videoomatic.hardware.detect",
+                        return_value=SimpleNamespace(hwaccel=None)), \
+             mock.patch("videoomatic.trimmer.subprocess.Popen",
+                        side_effect=self._fake_proc_ok()) as popen:
+            list(extract_segment("fake.mp4", 0.0, 1.0, fps=30))
+        cmd = popen.call_args[0][0]
+        self.assertIn("-vf", cmd)
+        self.assertTrue(any("fps=30" in a for a in cmd))
+
+    def test_non_finite_and_invalid_fps_rejected(self):
+        # P2: NaN/inf must fail semantically before reaching FFmpeg
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                extract_segment("fake.mp4", bad, 1.0)
+            with self.assertRaises(ValueError):
+                extract_segment("fake.mp4", 0.0, bad)
+        for bad_fps in (0, -5, 1.5, True):
+            with self.assertRaises(ValueError):
+                extract_segment("fake.mp4", 0.0, 1.0, fps=bad_fps)
+
+    def test_rotation_geometry_preserved(self):
+        # P1: -noautorotate keeps coded geometry (Display Matrix handled later)
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe required")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "rot.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=duration=2:r=30:size=320x240",
+                "-c:v", "libx264", "-metadata:s:v", "rotate=90", str(src),
+            ], check=True)
+            frames = list(extract_segment(src, 0.0, 0.5))
+            self.assertEqual(frames[0].shape, (240, 320, 3))  # coded dims
 
 
 if __name__ == "__main__":
