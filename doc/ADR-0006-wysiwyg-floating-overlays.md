@@ -63,6 +63,10 @@ class OverlayConfig:
   synthesize `images[0]` with the rect derived from the anchor and scale.
 - Saving always writes `images`; the legacy fields are rewritten from `images[0]`
   for readers of the old shape, so old consumers keep working.
+- Migrated entries retain an optional compatibility-only `legacy_anchor` until
+  the user moves them. Rendering resolves that anchor after the PNG and output
+  frame aspects are known; this prevents center/bottom legacy logos from clipping.
+- An explicit `images: []` is authoritative and clears the mirrored legacy logo.
 - The migration must preserve the **visual output**: a v1 project loads and renders
   identically after migration (SC-E21).
 

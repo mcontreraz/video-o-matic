@@ -161,6 +161,16 @@ class TestImageOverlay(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ImageOverlay(path="a.png", start_sec=5.0, end_sec=1.0).validate()
 
+    def test_z_order_must_be_integer(self):
+        for value in (True, 1.5, "front", float("nan")):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", z_order=value).validate()
+
+    def test_legacy_anchor_validation(self):
+        ImageOverlay(path="a.png", legacy_anchor="bottom-right").validate()
+        with self.assertRaises(ValidationError):
+            ImageOverlay(path="a.png", legacy_anchor="middle").validate()
+
     def test_overlay_config_validates_images(self):
         bad = OverlayConfig(images=[ImageOverlay(path="a.png", opacity=2.0)])
         with self.assertRaises(ValidationError):

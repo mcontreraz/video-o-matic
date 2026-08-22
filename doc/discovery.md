@@ -207,10 +207,11 @@ class ImageOverlay:                          # ADR-0006 WYSIWYG
     start_sec: float | None = None          # None = entire video
     end_sec: float | None = None
     z_order: int = 0                        # higher on top
+    legacy_anchor: str | None = None        # migrated logos only; resolved at render
 ```
 
 Legacy `logo_*` loads → `images[0]` (rect = anchor + `LOGO_WIDTH_NORM × scale`,
-square-aspect assumption at load; actual aspect at render). Saving writes
+with `legacy_anchor` resolved against actual PNG/frame aspect at render). Saving writes
 `images` and mirrors `logo_*` from `images[0]` for old readers.
 
 ### VoiceOverConfig

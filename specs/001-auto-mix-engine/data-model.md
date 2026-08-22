@@ -281,6 +281,7 @@ class ImageOverlay:
     start_sec: float | None = None   # None = todo el video
     end_sec: float | None = None
     z_order: int = 0
+    legacy_anchor: str | None = None  # solo migración; aspect real en render
 ```
 
 - `OverlayConfig.images: tuple[ImageOverlay, ...] = ()` — lista de imágenes flotantes.
@@ -288,6 +289,9 @@ class ImageOverlay:
   `images[0]` (rect derivado del anchor + scale); al guardar se escribe `images` y los
   campos legacy se reescriben desde `images[0]` (compat de lectura). La migración
   preserva la salida visual (SC-E26).
+- El overlay migrado conserva `legacy_anchor` hasta que el usuario lo mueva; el
+  render lo resuelve cuando conoce el aspect real del PNG y del frame. Una lista
+  `images: []` explícita es autoritativa y elimina la vista legacy.
 - **Render**: rect normalizado → rect en píxeles del frame de salida; resize con
   aspect del PNG (nunca distorsiona); alpha composite por z_order; ventana
   start/end; `opacity` escala el canal alfa. Texto: PIL `ImageDraw` → RGBA numpy →

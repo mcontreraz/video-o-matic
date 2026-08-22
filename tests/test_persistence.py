@@ -19,6 +19,7 @@ from videoomatic.persistence import (
     atomic_write,
     clip_analysis_from_dict,
     clip_analysis_to_dict,
+    image_overlay_from_dict,
     load_project,
     load_settings,
     project_from_dict,
@@ -263,6 +264,31 @@ class TestImageOverlayPersistence(unittest.TestCase):
 
     def test_loading_tolerates_missing_images(self):
         data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
+        loaded = project_from_dict(data)
+        self.assertEqual(loaded.overlays.images, ())
+        self.assertIsNone(loaded.overlays.logo_path)
+
+    def test_explicit_empty_images_wins_over_legacy_mirror(self):
+        data = {
+            "name": "deleted",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+            "overlays": {"images": [], "logo_path": "old.png"},
+        }
+        loaded = project_from_dict(data)
+        self.assertEqual(loaded.overlays.images, ())
+        self.assertIsNone(loaded.overlays.logo_path)
+
+    def test_saving_empty_images_clears_legacy_view(self):
+        project = Project(
+            name="deleted",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=3.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(images=(), logo_path="old.png"),
+            voice_over=VoiceOverConfig(),
+        )
+        data = project_to_dict(project)
+        self.assertEqual(data["overlays"]["images"], [])
+        self.assertIsNone(data["overlays"]["logo_path"])
         self.assertEqual(project_from_dict(data).overlays.images, ())
 
     def test_legacy_logo_migrates_to_images0(self):
@@ -283,6 +309,16 @@ class TestImageOverlayPersistence(unittest.TestCase):
         self.assertAlmostEqual(images[0].width, 0.2)        # LOGO_WIDTH_NORM
         self.assertAlmostEqual(images[0].x, 0.8)            # top-right anchor
         self.assertAlmostEqual(images[0].y, 0.0)
+        self.assertEqual(images[0].legacy_anchor, "top-right")
+
+    def test_optional_times_are_normalized_to_float(self):
+        overlay = image_overlay_from_dict({
+            "path": "logo.png", "start_sec": "1.25", "end_sec": "2.5"
+        })
+        self.assertEqual(overlay.start_sec, 1.25)
+        self.assertEqual(overlay.end_sec, 2.5)
+        with self.assertRaises(ValueError):
+            image_overlay_from_dict({"path": "logo.png", "start_sec": "later"})
 
     def test_save_rewrites_legacy_fields_from_images0(self):
         # ADR-0006 §2: al guardar, logo_* se reescriben desde images[0].
@@ -313,6 +349,7 @@ class TestImageOverlayPersistence(unittest.TestCase):
         self.assertAlmostEqual(a.x, b.x)
         self.assertAlmostEqual(a.y, b.y)
         self.assertAlmostEqual(a.width, b.width)
+        self.assertEqual(a.legacy_anchor, b.legacy_anchor)
         # width = 0.2 × 2.0 = 0.4, bottom-center → y = 1 − 0.4
         self.assertAlmostEqual(a.width, 0.4)
         self.assertAlmostEqual(a.y, 0.6)

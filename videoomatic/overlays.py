@@ -1,9 +1,8 @@
 """Text + floating PNG overlay rendering (Phase D, T014/T016; ADR-0006).
 
-WYSIWYG: overlays are composed per frame from normalized rects persisted in
-the project, and this module is the only overlay path — the same code feeds
-`Director.preview_frame` and the render loop (ADR-0001 Pattern A ⇒ pixel
-parity, SC-E25).
+Overlays are composed per frame from persisted normalized rects. This module
+provides the single overlay operation that T033 must wire into both
+`Director.preview_frame` and the render loop to establish SC-E25 parity.
 
 - Text: PIL `ImageDraw` → numpy RGBA layer → alpha composite (`render_text_layer`).
 - Images: normalized rect → pixel rect, aspect-kept resize (never distorts),
@@ -16,7 +15,7 @@ without either installed.
 
 from __future__ import annotations
 
-from .geometry import ANCHORS
+from .geometry import ANCHORS, anchor_to_rect
 from .models import OverlayConfig, Project
 
 _PNG_CACHE: dict = {}          # path → decoded RGBA (bounded, per-process)
@@ -148,14 +147,21 @@ def _composite_image(frame_bgr, overlay) -> "np.ndarray":
     from PIL import Image
 
     h, w = frame_bgr.shape[:2]
-    px = int(round(overlay.x * w))
-    py = int(round(overlay.y * h))
     pw = int(round(overlay.width * w))
     if pw < 1:
         return frame_bgr
     png = _load_png_rgba(overlay.path)
     png_h, png_w = png.shape[:2]
     ph = max(1, int(round(pw * png_h / png_w)))            # aspect kept
+    if overlay.legacy_anchor is not None:
+        # Resolve migrated anchors only after both PNG and frame aspects are
+        # known; a square guess at load time clips center/bottom logos.
+        nx, ny = anchor_to_rect(
+            overlay.legacy_anchor, pw / w, height=ph / h)
+        px, py = int(round(nx * w)), int(round(ny * h))
+    else:
+        px = int(round(overlay.x * w))
+        py = int(round(overlay.y * h))
 
     x0, y0 = max(px, 0), max(py, 0)
     x1, y1 = min(px + pw, w), min(py + ph, h)
@@ -186,15 +192,14 @@ def render_image_overlays(frame, images, time_sec: float) -> "np.ndarray":
 
 
 # --------------------------------------------------------------------------- #
-# Combined frame path (WYSIWYG — shared by preview and render)
+# Combined frame operation (shared wiring lands with Director in T033)
 # --------------------------------------------------------------------------- #
 def render_overlay_frame(frame, project: Project, time_sec: float,
                          *, total_sec: float | None = None) -> "np.ndarray":
     """Compose text + image overlays onto `frame` (BGR uint8).
 
-    The single overlay path used by `Director.preview_frame` and the render
-    loop, so what the preview shows is exactly what the master renders
-    (SC-E25, ADR-0006 §3).
+    This is the operation that `Director.preview_frame` and the render loop
+    must share when T033 wires frame decoding and composition (ADR-0006 §3).
     """
     config = project.overlays
     out = frame

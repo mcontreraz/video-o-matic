@@ -5,7 +5,7 @@ Covers SC-E25/E26 and ADR-0006:
 - images: normalized rect → pixel rect, transparency (no black box), opacity,
   aspect-kept resize, z-order, time window, off-frame clipping, 16:9 and 9:16
 - legacy logo_* → images[0] renders identically (SC-E26)
-- WYSIWYG parity: the single overlay path is deterministic (preview == render)
+- deterministic combined overlay operation ready for Director wiring (T033)
 """
 
 import os
@@ -227,8 +227,8 @@ class TestRenderOverlayFrame(unittest.TestCase):
         # El logo (sin ventana) sigue presente en ambos.
         self.assertTrue(near(without[4, 4], (0, 0, 255)))
 
-    def test_wysiwyg_parity_deterministic(self):
-        # Misma entrada → misma salida byte a byte (preview == render, SC-E25).
+    def test_combined_operation_is_deterministic(self):
+        # Pure-operation determinism; actual preview/render parity remains T033/T035.
         a = render_overlay_frame(frame(32, 64, 0), self.project, 0.5)
         b = render_overlay_frame(frame(32, 64, 0), self.project, 0.5)
         self.assertTrue(np.array_equal(a, b))
@@ -268,6 +268,33 @@ class TestLegacyMigrationRendering(unittest.TestCase):
         again = project_from_dict(project_to_dict(migrated))
         out2 = render_image_overlays(frame(32, 64, 0), again.overlays.images, 0.0)
         self.assertTrue(np.array_equal(out1, out2))
+
+    def test_bottom_anchor_uses_real_square_png_height(self):
+        data = {
+            "name": "v1",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 5.0}],
+            "overlays": {"logo_path": str(self.dir / "logo.png"),
+                         "logo_position": "bottom-right", "logo_scale": 1.0},
+        }
+        migrated = project_from_dict(data)
+        out = render_image_overlays(frame(32, 64, 0), migrated.overlays.images, 0.0)
+        ys, xs = np.where(out[..., 2] > 0)
+        self.assertEqual((int(xs.min()), int(xs.max())), (51, 63))
+        self.assertEqual((int(ys.min()), int(ys.max())), (19, 31))
+
+    def test_center_anchor_uses_real_wide_png_height(self):
+        make_png(self.dir / "wide.png", rgb=(255, 0, 0), size=(8, 4))
+        data = {
+            "name": "v1",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 5.0}],
+            "overlays": {"logo_path": str(self.dir / "wide.png"),
+                         "logo_position": "center", "logo_scale": 1.0},
+        }
+        migrated = project_from_dict(data)
+        out = render_image_overlays(frame(32, 64, 0), migrated.overlays.images, 0.0)
+        ys, xs = np.where(out[..., 2] > 0)
+        self.assertEqual((int(xs.min()), int(xs.max())), (26, 38))
+        self.assertEqual((int(ys.min()), int(ys.max())), (13, 18))
 
 
 if __name__ == "__main__":

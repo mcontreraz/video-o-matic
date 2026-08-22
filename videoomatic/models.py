@@ -83,6 +83,7 @@ class ImageOverlay:
     start_sec: float | None = None  # None = whole video
     end_sec: float | None = None    # None = whole video
     z_order: int = 0                # higher on top
+    legacy_anchor: str | None = None  # compatibility-only until user moves it
 
     def validate(self) -> None:
         if not self.path.strip():
@@ -103,7 +104,11 @@ class ImageOverlay:
                 f"ImageOverlay.opacity must be within [0,1], got {self.opacity!r}")
         for name, value in (("start_sec", self.start_sec), ("end_sec", self.end_sec)):
             if value is not None:
-                if not math.isfinite(value) or value < 0:
+                try:
+                    valid_time = math.isfinite(value) and value >= 0
+                except TypeError:
+                    valid_time = False
+                if not valid_time:
                     raise ValidationError(
                         f"ImageOverlay.{name} must be a finite, non-negative "
                         f"time, got {value!r}")
@@ -112,6 +117,15 @@ class ImageOverlay:
             raise ValidationError(
                 "ImageOverlay.end_sec must not be before start_sec "
                 f"({self.start_sec} > {self.end_sec})")
+        if (isinstance(self.z_order, bool)
+                or not isinstance(self.z_order, int)):
+            raise ValidationError(
+                f"ImageOverlay.z_order must be an integer, got {self.z_order!r}")
+        if (self.legacy_anchor is not None
+                and self.legacy_anchor not in TEXT_POSITIONS):
+            raise ValidationError(
+                f"invalid legacy_anchor {self.legacy_anchor!r}; "
+                f"expected one of {TEXT_POSITIONS}")
 
 
 @dataclass(frozen=True)

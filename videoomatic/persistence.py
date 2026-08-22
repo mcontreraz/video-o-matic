@@ -71,6 +71,7 @@ def image_overlay_to_dict(overlay: ImageOverlay) -> JSON:
         "start_sec": overlay.start_sec,
         "end_sec": overlay.end_sec,
         "z_order": overlay.z_order,
+        "legacy_anchor": overlay.legacy_anchor,
     }
 
 
@@ -81,10 +82,15 @@ def image_overlay_from_dict(data: JSON) -> ImageOverlay:
         y=float(data.get("y", 0.0)),
         width=float(data.get("width", LOGO_WIDTH_NORM)),
         opacity=float(data.get("opacity", 1.0)),
-        start_sec=data.get("start_sec"),
-        end_sec=data.get("end_sec"),
+        start_sec=_optional_float(data.get("start_sec")),
+        end_sec=_optional_float(data.get("end_sec")),
         z_order=int(data.get("z_order", 0)),
+        legacy_anchor=data.get("legacy_anchor"),
     )
+
+
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
 
 
 def logo_rect_from_legacy(path: str, position: str, scale: float) -> ImageOverlay:
@@ -97,14 +103,15 @@ def logo_rect_from_legacy(path: str, position: str, scale: float) -> ImageOverla
     width = min(max(LOGO_WIDTH_NORM * scale, 1e-3), 1.0)
     x, y = anchor_to_rect(position, width)
     return ImageOverlay(path=path, x=round(x, 6), y=round(y, 6),
-                        width=round(width, 6))
+                        width=round(width, 6), legacy_anchor=position)
 
 
 def legacy_fields_from_image(overlay: ImageOverlay) -> tuple[str | None, str, float]:
     """Save-side rewrite: `logo_*` mirror `images[0]` for old consumers."""
     scale = overlay.width / LOGO_WIDTH_NORM if overlay.width else 1.0
     return (overlay.path,
-            rect_to_anchor(overlay.x, overlay.y, overlay.width),
+            overlay.legacy_anchor or rect_to_anchor(
+                overlay.x, overlay.y, overlay.width),
             round(max(scale, 1e-3), 6))
 
 
@@ -152,13 +159,11 @@ def project_to_dict(project: Project) -> JSON:
 
 
 def _legacy_logo_fields(overlays: OverlayConfig) -> dict[str, Any]:
-    """logo_* mirror images[0] (ADR-0006 §2); kept as-is when no images."""
+    """logo_* mirror images[0]; an empty canonical list means no legacy logo."""
     if overlays.images:
         path, position, scale = legacy_fields_from_image(overlays.images[0])
         return {"logo_path": path, "logo_position": position, "logo_scale": scale}
-    return {"logo_path": overlays.logo_path,
-            "logo_position": overlays.logo_position,
-            "logo_scale": overlays.logo_scale}
+    return {"logo_path": None, "logo_position": "top-right", "logo_scale": 1.0}
 
 
 def project_from_dict(data: JSON) -> Project:
@@ -190,8 +195,14 @@ def project_from_dict(data: JSON) -> Project:
     logo_position = str(ov.get("logo_position", "top-right"))
     logo_scale = float(ov.get("logo_scale", 1.0))
     raw_images = ov.get("images")
-    if raw_images:
+    # Once present, the canonical list is authoritative even when empty. This
+    # prevents a deleted image from being resurrected by mirrored logo_* fields.
+    if raw_images is not None:
         images = tuple(image_overlay_from_dict(o) for o in raw_images)
+        if not images:
+            logo_path = None
+            logo_position = "top-right"
+            logo_scale = 1.0
     elif logo_path:
         # ADR-0006 §2: legacy project → synthesize images[0] (SC-E26).
         images = (logo_rect_from_legacy(logo_path, logo_position, logo_scale),)
