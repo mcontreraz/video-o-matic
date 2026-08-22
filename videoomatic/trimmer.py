@@ -11,7 +11,9 @@ es responsabilidad del `FrameWriter`, nunca del trimmer.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -30,6 +32,35 @@ class MediaInfo:
     duration_sec: float = 0.0
     has_audio: bool = False
     variable_fps: bool = False
+    rotation_deg: int = 0
+
+    @property
+    def display_width(self) -> int:
+        """Width after FFmpeg applies the stream Display Matrix."""
+        return self.height if self.rotation_deg in (90, 270) else self.width
+
+    @property
+    def display_height(self) -> int:
+        """Height after FFmpeg applies the stream Display Matrix."""
+        return self.width if self.rotation_deg in (90, 270) else self.height
+
+
+def _display_rotation(video: dict) -> int:
+    """Return a canonical quarter-turn rotation from ffprobe stream data."""
+    raw_rotation = None
+    for side_data in video.get("side_data_list", ()):
+        if side_data.get("side_data_type") == "Display Matrix" \
+                and side_data.get("rotation") is not None:
+            raw_rotation = side_data["rotation"]
+            break
+    if raw_rotation is None:
+        raw_rotation = video.get("tags", {}).get("rotate", 0)
+    try:
+        rotation = float(raw_rotation)
+    except (TypeError, ValueError):
+        return 0
+    canonical = int(round(rotation / 90.0) * 90) % 360
+    return canonical if abs(rotation - round(rotation / 90.0) * 90) <= 0.5 else 0
 
 
 def probe(path: str | Path) -> MediaInfo | None:
@@ -69,16 +100,104 @@ def probe(path: str | Path) -> MediaInfo | None:
         duration_sec=round(duration, 3),
         has_audio=audio is not None,
         variable_fps=bool(video.get("r_frame_rate") != video.get("avg_frame_rate")),
+        rotation_deg=_display_rotation(video),
     )
 
 
 def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
                     *, fps: int = 30) -> Iterator["np.ndarray"]:
-    """Yield BGR frames for [start, start+duration], normalized to `fps`.
+    """Yield BGR frames for [start, start+duration], normalized to `fps` (T007).
 
-    Decodes with the hwaccel detected by `hardware.py` (videotoolbox /
-    d3d11va / vaapi) with automatic software fallback. Frames stream — memory
-    is bounded regardless of the source size. Validates that the requested
-    segment fits inside the source (raises ValueError otherwise).
+    - **FR-E02 software fallback**: the run is retried without `-hwaccel` when
+      the accelerated decode fails before producing any frame (hardware
+      availability is only *announced*, not guaranteed to initialize).
+    - **FR-E01 fps normalization**: the `fps` filter is applied when the source
+      is VFR **or** its rate differs from the target (a VFR source whose
+      average happens to equal the target still gets normalized).
+    - **Geometry**: FFmpeg applies the source Display Matrix; `probe()` exposes
+      the canonical rotation so the raw-frame reader uses the resulting visual
+      dimensions. Phone videos therefore arrive upright without losing
+      orientation metadata between pipeline stages.
+    - Streams one frame at a time (bounded memory); validates the segment fits
+      (ValueError) and the inputs are finite (ValueError).
     """
-    raise NotImplementedError("Phase 2 — trimmer.extract_segment (generator)")
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    src = Path(source)
+    if not (math.isfinite(start_sec) and math.isfinite(duration_sec)):
+        raise ValueError("start_sec and duration_sec must be finite")
+    if duration_sec <= 0:
+        raise ValueError("duration_sec must be > 0")
+    if start_sec < 0:
+        raise ValueError("start_sec must be >= 0")
+    if not isinstance(fps, int) or isinstance(fps, bool) or fps <= 0:
+        raise ValueError("fps must be a positive integer")
+
+    info = probe(src)
+    if info is None:
+        raise FileNotFoundError(f"cannot probe source (ffprobe unavailable?): {src}")
+    if start_sec + duration_sec > info.duration_sec + 1e-6:
+        raise ValueError(
+            f"segment [{start_sec:.3f}, {start_sec + duration_sec:.3f}) does not fit "
+            f"source duration {info.duration_sec:.3f}s"
+        )
+
+    from .hardware import detect  # lazy: AGENTS.md import rule
+
+    hwaccel = detect().hwaccel
+    normalize = info.variable_fps or abs(info.fps - fps) > 1e-6
+
+    def _build_cmd(use_hw: bool) -> list[str]:
+        cmd = ["ffmpeg", "-v", "error"]
+        if use_hw and hwaccel:
+            cmd += ["-hwaccel", hwaccel]
+        cmd += ["-i", str(src), "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec:.6f}"]
+        if normalize:
+            cmd += ["-vf", f"fps={fps}"]
+        cmd += ["-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
+        return cmd
+
+    output_width = info.display_width
+    output_height = info.display_height
+    frame_bytes = output_width * output_height * 3
+    shape = (output_height, output_width, 3)
+
+    def gen():
+        use_hw = hwaccel is not None
+        frames_yielded = 0
+        while True:
+            errf = tempfile.TemporaryFile()  # stderr to file → no pipe deadlock
+            proc = subprocess.Popen(_build_cmd(use_hw), stdout=subprocess.PIPE, stderr=errf)
+            err = ""
+            try:
+                while True:
+                    buf = proc.stdout.read(frame_bytes)
+                    if len(buf) < frame_bytes:
+                        break
+                    frames_yielded += 1
+                    yield np.frombuffer(buf, dtype=np.uint8).reshape(*shape)
+                proc.wait()
+                errf.seek(0)
+                err = errf.read().decode(errors="replace").strip()
+            except GeneratorExit:
+                # early close (caller stopped iterating): reap ffmpeg + release fds
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                        proc.kill()
+                        proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+                errf.close()
+            if proc.returncode == 0:
+                return
+            if use_hw and frames_yielded == 0:
+                use_hw = False  # FR-E02: hw failed before frames → retry software
+                frames_yielded = 0
+                continue
+            raise RuntimeError(f"ffmpeg segment extraction failed: {err[:300]}")
+
+    return gen()

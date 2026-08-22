@@ -32,7 +32,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase B — Trim (spec E1, FR-E01/E02/E03)
 
-- [ ] T007 [MVP] [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
+- [x] T007 [MVP] [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
   **generador de frames BGR streaming** con hwaccel de `hardware.py` (API cerrada —
   sin `out_path`; hallazgo #3)
 - [ ] T008 [MVP] [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
