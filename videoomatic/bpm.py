@@ -25,9 +25,12 @@ def _detect_librosa(audio_path: Path, sr: int | None, start_bpm: float, end_bpm:
     import librosa  # local import: optional dependency
 
     y, sr = librosa.load(str(audio_path), sr=sr, mono=True)
-    tempo, beat_frames = librosa.beat.beat_track(
-        y=y, sr=sr, start_bpm=start_bpm, max_tempo=end_bpm
-    )
+    try:
+        tempo, beat_frames = librosa.beat.beat_track(
+            y=y, sr=sr, start_bpm=start_bpm, max_tempo=end_bpm
+        )
+    except TypeError:  # librosa >= 1.0 dropped max_tempo
+        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, start_bpm=start_bpm)
     tempo = float(tempo[0] if hasattr(tempo, "__len__") else tempo)
     beats = [round(float(t), 4) for t in librosa.frames_to_time(beat_frames, sr=sr)]
     # Heuristic downbeats: assume 4/4 and treat the first beat as bar start.

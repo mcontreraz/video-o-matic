@@ -1,0 +1,286 @@
+"""BGM analysis (Phase E, T019/T020/T021; FR-E13/E19, ADR-0007).
+
+Single background-music track in the MVP: average BPM + real beat timestamps
++ confidence, waveform envelope, EBU R128 loudness (`ebur128`) and audible
+bounds (`silencedetect`). Backend defaults to librosa, aubio as BPM fallback;
+unavailable features are represented as low confidence — never fabricated.
+
+librosa/aubio are imported lazily (AGENTS.md). Analysis is deterministic and
+cached by content fingerprint + schema/backend version (FR-E19): a cache
+entry from another backend or version is never reused.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from .bpm import DETECTION_HINT, detect_beat_info
+from .models import AudioAnalysis, ValidationError
+from .persistence import (
+    atomic_write,
+    audio_analysis_from_dict,
+    audio_analysis_to_dict,
+    read_json,
+)
+
+ANALYSIS_VERSION = "e-1"   # bump when the analysis schema/semantics change
+
+WAVEFORM_POINTS = 512      # envelope buckets for the UI
+
+# ebur128 summary block (last indented lines after processing).
+_EBUR_I = re.compile(r"^\s*I:\s+(-?[\d.]+)\s+LUFS\s*$")
+_EBUR_PEAK = re.compile(r"^\s*Peak:\s+(-?[\d.]+)\s+dBFS\s*$")
+_SIL_START = re.compile(r"silence_start:\s+([\d.]+)")
+_SIL_END = re.compile(r"silence_end:\s+([\d.]+)")
+
+
+def backend_signature() -> tuple[str, str]:
+    """(backend, version) known *before* running detection (FR-E19 key)."""
+    try:
+        import librosa  # lazy: AGENTS.md import rule
+
+        return "librosa", str(getattr(librosa, "__version__", "?"))
+    except ImportError:
+        pass
+    try:
+        import aubio  # lazy: AGENTS.md import rule
+
+        return "aubio", str(getattr(aubio, "version", "?"))
+    except ImportError:
+        return "none", "?"
+
+
+def backend_available() -> bool:
+    return backend_signature()[0] != "none"
+
+
+def _fast_fingerprint(path: Path) -> str:
+    """Cheap identity fingerprint: resolved path + size + mtime_ns (FR-E19)."""
+    stat = path.stat()
+    raw = f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cache_path(cache_dir: Path, fingerprint: str) -> Path:
+    backend, version = backend_signature()
+    return cache_dir / (
+        f"analysis-{fingerprint[:16]}-{ANALYSIS_VERSION}-{backend}-{version}.json")
+
+
+def _load_cached(path: Path) -> AudioAnalysis | None:
+    """Read + validate a cache entry; corrupt/mismatched → miss (never fails)."""
+    data = read_json(path)
+    if data is None:
+        return None
+    try:
+        analysis = audio_analysis_from_dict(data)
+        analysis.validate()
+        return analysis
+    except (KeyError, TypeError, ValueError, ValidationError):
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# FFmpeg probes (T020)
+# --------------------------------------------------------------------------- #
+def probe_audio_info(path: Path) -> tuple[float, int] | None:
+    """(duration_sec, sample_rate) of the audio stream via ffprobe."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=duration,sample_rate", "-of", "json",
+         str(path)],
+        capture_output=True, text=True)
+    try:
+        stream = json.loads(proc.stdout)["streams"][0]
+        duration = float(stream.get("duration", 0.0))
+        rate = int(stream.get("sample_rate", 0))
+        if duration > 0 and rate > 0:
+            return round(duration, 3), rate
+    except (KeyError, IndexError, ValueError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def probe_loudness(audio: Path) -> tuple[float | None, float | None]:
+    """EBU R128 integrated loudness (LUFS) + true peak (dBTP) via `ebur128`.
+
+    Returns (None, None) when ffmpeg fails or the summary cannot be parsed.
+    """
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(audio),
+         "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None, None
+    integrated = peak = None
+    for line in proc.stderr.splitlines():
+        match = _EBUR_I.match(line)
+        if match:
+            integrated = float(match.group(1))
+        match = _EBUR_PEAK.match(line)
+        if match:
+            peak = float(match.group(1))
+    return integrated, peak
+
+
+def audible_bounds(audio: Path, duration_sec: float,
+                   noise_db: float = -45.0, min_dur_sec: float = 0.3
+                   ) -> tuple[float, float]:
+    """First/last audible moment via `silencedetect` (leading/trailing gaps).
+
+    Interior silences do not affect the bounds; a fully silent file falls back
+    to the full range (conservative, never fabricated).
+    """
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(audio),
+         "-af", f"silencedetect=noise={noise_db}dB:d={min_dur_sec}",
+         "-f", "null", "-"],
+        capture_output=True, text=True)
+    starts = [float(m) for m in _SIL_START.findall(proc.stderr)]
+    ends = [float(m) for m in _SIL_END.findall(proc.stderr)]
+    start, end = 0.0, duration_sec
+    edge_tolerance = 0.01   # 10 ms — tighter than a frame; decay tails are audio
+    for silence_start, silence_end in zip(starts, ends):
+        if silence_start <= edge_tolerance:
+            start = max(start, silence_end)
+        if silence_end >= duration_sec - edge_tolerance:
+            end = min(end, silence_start)
+    if start > end:
+        return 0.0, duration_sec
+    return round(start, 3), round(end, 3)
+
+
+# --------------------------------------------------------------------------- #
+# Pure metrics (T019)
+# --------------------------------------------------------------------------- #
+def tempo_confidence(beats: tuple[float, ...]) -> float:
+    """Beat-grid regularity in [0, 1] — CV of inter-beat intervals.
+
+    A metronomic grid (CV ≈ 0) scores ≈ 1; irregular/sparse beats score low.
+    Deterministic heuristic; never fabricated (no beats → 0).
+    """
+    if len(beats) < 4:
+        return 0.0
+    intervals = [b - a for a, b in zip(beats, beats[1:])]
+    mean = sum(intervals) / len(intervals)
+    if mean <= 0:
+        return 0.0
+    variance = sum((iv - mean) ** 2 for iv in intervals) / len(intervals)
+    cv = variance ** 0.5 / mean
+    return round(max(0.0, min(1.0, 1.0 - cv * 2.5)), 4)
+
+
+def waveform_envelope(y, points: int = WAVEFORM_POINTS) -> tuple[float, ...]:
+    """Downsampled |amplitude| envelope normalized to [0, 1] (UI waveform)."""
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    y = np.asarray(y, dtype=np.float32)
+    n = len(y)
+    if n == 0:
+        return ()
+    seg = max(1, n // points)
+    usable = n // seg * seg
+    envelope = abs(y[:usable]).reshape(-1, seg).max(axis=1)
+    peak = envelope.max() if len(envelope) else 0.0
+    if peak > 0:
+        envelope = envelope / peak
+    return tuple(round(float(v), 6) for v in envelope)
+
+
+def _load_wave(path: Path, sr: int | None) -> "list[float]":
+    """Mono float waveform via librosa (aubio fallback for the aubio-only case)."""
+    try:
+        import librosa  # lazy: AGENTS.md import rule
+
+        y, _ = librosa.load(str(path), sr=sr, mono=True)
+        return list(y)
+    except ImportError:
+        pass
+    try:
+        import aubio  # lazy: AGENTS.md import rule
+
+        src = aubio.source(str(path))
+        samples: list[float] = []
+        while True:
+            chunk, read = src()
+            samples.extend(float(v) for v in chunk)
+            if read < src.hop_size:
+                break
+        return samples
+    except ImportError:
+        return []
+
+
+# --------------------------------------------------------------------------- #
+# Main entry (T019 + T021)
+# --------------------------------------------------------------------------- #
+def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
+                  sr: int | None = None, start_bpm: float = 90.0,
+                  end_bpm: float = 160.0) -> AudioAnalysis:
+    """Analyze a single BGM (MVP, FR-E13): deterministic + cached (FR-E19).
+
+    The default BPM prior (90–160, typical music tempo) avoids the
+    half/double-tempo lock that a wide 60–200 window invites on metronomic
+    click tracks. Raises FileNotFoundError when the file is missing or
+    unprobeable, and RuntimeError when no analysis backend (librosa/aubio) is
+    installed.
+    """
+    path = Path(audio)
+    if not path.is_file():
+        raise FileNotFoundError(f"audio file not found: {path}")
+
+    fingerprint = _fast_fingerprint(path)
+    if cache_dir is not None:
+        cache_path = _cache_path(Path(cache_dir), fingerprint)
+        cached = _load_cached(cache_path)
+        if cached is not None:
+            return cached
+
+    info = probe_audio_info(path)
+    if info is None:
+        raise FileNotFoundError(f"cannot probe audio (ffprobe unavailable?): {path}")
+    duration_sec, sample_rate = info
+
+    backend, backend_version = backend_signature()
+    if backend == "none":
+        raise RuntimeError(DETECTION_HINT)
+
+    # BPM + real beat timestamps (librosa preferred; aubio fallback).
+    bpm = None
+    beats: tuple[float, ...] = ()
+    confidence = 0.0
+    beat_info = detect_beat_info(path, sr, start_bpm=start_bpm, end_bpm=end_bpm)
+    if beat_info.bpm and beat_info.bpm > 0 and len(beat_info.beats_sec) >= 2:
+        bpm = beat_info.bpm
+        beats = beat_info.beats_sec
+        confidence = tempo_confidence(beats)
+
+    waveform = waveform_envelope(_load_wave(path, sr))
+    integrated_lufs, true_peak_dbtp = probe_loudness(path)
+    audible_start, audible_end = audible_bounds(path, duration_sec)
+
+    analysis = AudioAnalysis(
+        duration_sec=duration_sec,
+        sample_rate=sample_rate,
+        bpm=bpm,
+        tempo_confidence=confidence,
+        beats_sec=beats,
+        waveform=waveform,
+        integrated_lufs=integrated_lufs,
+        true_peak_dbtp=true_peak_dbtp,
+        audible_start_sec=audible_start,
+        audible_end_sec=audible_end,
+        backend=backend,
+        backend_version=backend_version,
+        source_fingerprint=fingerprint,
+        analysis_version=f"{ANALYSIS_VERSION}-{backend}-{backend_version}",
+    )
+    analysis.validate()
+
+    if cache_dir is not None:
+        atomic_write(cache_path, audio_analysis_to_dict(analysis))
+    return analysis

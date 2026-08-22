@@ -68,16 +68,16 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase E — BGM + planning visual (spec E7, ADR-0007; FR-E13/E16/E19)
 
-- [ ] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
+- [x] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
   con campos avanzados opcionales/default-safe; persistence tolerante + tests
-- [ ] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
+- [x] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
   confianza, waveform y audible bounds; imports pesados lazy
-- [ ] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
-- [ ] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
-- [ ] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
+- [x] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
+- [x] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
+- [x] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
   visuales a beats de la BGM y usa fallback temporal determinista; persiste el plan
-- [ ] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
-- [ ] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
+- [x] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
+- [x] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
   confianza baja, determinismo/cache, snap dentro de un frame y SelectedClipRange
   persistido (SC-E10/E17/E20..E24)
 

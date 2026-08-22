@@ -1,0 +1,208 @@
+"""Tests for videoomatic.mix_planner (Phase E, T024; FR-E16, SC-E10).
+
+Covers snap_timeline (single snapping implementation, shared with
+Director.plan) and plan_mix: SelectedClipRange integration, BGM beat snapping
+within one frame, low-confidence deterministic fallback, and plan
+persistence.
+"""
+
+import unittest
+
+from videoomatic.mix_planner import (
+    BEAT_SNAP_CONFIDENCE,
+    MixPlan,
+    effective_durations,
+    plan_mix,
+    snap_timeline,
+)
+from videoomatic.models import (
+    AudioAnalysis,
+    ClipConfig,
+    ExportProfile,
+    OverlayConfig,
+    Project,
+    SelectedClipRange,
+    TransitionConfig,
+    VoiceOverConfig,
+)
+from videoomatic.persistence import (
+    audio_analysis_from_dict,
+    audio_analysis_to_dict,
+    mix_plan_from_dict,
+    mix_plan_to_dict,
+    transition_plan_from_dict,
+    transition_plan_to_dict,
+)
+
+YOUTUBE = ExportProfile(name="youtube", width=1920, height=1080)
+FRAME_SEC = 1.0 / 30.0
+
+
+def make_project(*durations, sync=True, kind="crossfade", td=0.5):
+    return Project(
+        name="planner-test",
+        sources=[ClipConfig(source_path=f"c{i}.mp4", duration_sec=d)
+                 for i, d in enumerate(durations)],
+        transition=TransitionConfig(kind=kind, duration_sec=td),
+        overlays=OverlayConfig(),
+        voice_over=VoiceOverConfig(),
+        sync_to_bpm=sync,
+    )
+
+
+def make_analysis(bpm=120.0, beats=None, confidence=0.95, duration=8.0):
+    beats = beats if beats is not None else tuple(round(i * 0.5, 3)
+                                                  for i in range(1, 17))
+    return AudioAnalysis(duration_sec=duration, sample_rate=22050, bpm=bpm,
+                         tempo_confidence=confidence, beats_sec=beats,
+                         backend="librosa", backend_version="1.0.0")
+
+
+class TestSnapTimeline(unittest.TestCase):
+    def test_no_beats_is_sequential(self):
+        starts, flags, effective, notes = snap_timeline([5.0, 3.0], ())
+        self.assertEqual(starts, [0.0, 5.0])
+        self.assertEqual(flags, [False, False])
+        self.assertEqual(effective, [5.0, 3.0])
+        self.assertEqual(notes, [])
+
+    def test_first_cut_never_snaps(self):
+        # The timeline origin is structural (Phase C): cut 0 stays at 0.
+        starts, flags, _, _ = snap_timeline([5.0, 3.0], (4.5, 5.4, 6.3))
+        self.assertEqual(starts[0], 0.0)
+        self.assertFalse(flags[0])
+
+    def test_snap_redistributes_total(self):
+        starts, flags, effective, notes = snap_timeline([5.0, 3.0],
+                                                        (0.0, 4.5, 5.4))
+        self.assertEqual(starts, [0.0, 5.4])       # 5.0 → nearest beat 5.4
+        self.assertTrue(flags[1])
+        self.assertAlmostEqual(sum(effective), 8.0)   # FR-E04 invariant
+        self.assertEqual(effective, [5.4, 2.6])
+        self.assertTrue(any("snapped" in n for n in notes))
+
+    def test_backward_snap_keeps_timeline_ordered(self):
+        # Nearest beat lands BEFORE the content boundary (4.6 → 4.5): the cut
+        # trims and the total stays Σ durations — never negative/overlapping.
+        starts, flags, effective, notes = snap_timeline([4.6, 3.0],
+                                                        (0.0, 4.5, 5.0))
+        self.assertEqual(starts, [0.0, 4.5])
+        self.assertTrue(flags[1])
+        self.assertEqual(effective, [4.5, 3.1])
+        self.assertAlmostEqual(sum(effective), 7.6)
+        self.assertTrue(all(d > 0 for d in effective))
+        self.assertTrue(any("snapped" in n for n in notes))
+
+
+class TestPlanMix(unittest.TestCase):
+    def test_no_bgm_time_based_fallback(self):
+        plan = plan_mix(make_project(5.0, 3.0), None)
+        self.assertEqual(plan.sync_source, "time-based")
+        self.assertEqual(plan.confidence, 0.0)
+        self.assertEqual(plan.total_duration_sec, 8.0)
+        self.assertEqual([c.start_sec for c in plan.cuts], [0.0, 5.0])
+        self.assertFalse(any(c.snapped for c in plan.cuts))
+
+    def test_low_confidence_never_fakes_sync(self):
+        analysis = make_analysis(confidence=BEAT_SNAP_CONFIDENCE - 0.1)
+        plan = plan_mix(make_project(5.0, 3.0), analysis)
+        self.assertEqual(plan.sync_source, "time-based")
+        self.assertFalse(any(c.snapped for c in plan.cuts))
+        self.assertTrue(any("confidence" in n for n in plan.notes))
+
+    def test_bgm_beats_snap_within_frame(self):
+        analysis = make_analysis(bpm=120.0)
+        plan = plan_mix(make_project(5.0, 3.0), analysis)
+        self.assertEqual(plan.sync_source, "bgm-beats")
+        self.assertEqual(plan.bpm, 120.0)
+        self.assertAlmostEqual(plan.confidence, analysis.tempo_confidence)
+        # Every non-first cut lands on a beat within one frame (SC-E10).
+        for cut in plan.cuts[1:]:
+            nearest = min(analysis.beats_sec, key=lambda b: abs(b - cut.start_sec))
+            self.assertLess(abs(cut.start_sec - nearest), FRAME_SEC)
+        self.assertAlmostEqual(plan.total_duration_sec, 8.0)  # invariant
+
+    def test_sync_to_bpm_false_ignores_analysis(self):
+        analysis = make_analysis()
+        plan = plan_mix(make_project(5.0, 3.0, sync=False), analysis)
+        self.assertEqual(plan.sync_source, "time-based")
+        self.assertFalse(any(c.snapped for c in plan.cuts))
+
+    def test_selected_clip_ranges_drive_durations(self):
+        ranges = (SelectedClipRange(clip_index=0, start_sec=1.0, duration_sec=3.0,
+                                    automatic=True),
+                  SelectedClipRange(clip_index=1, start_sec=0.5, duration_sec=2.0,
+                                    automatic=True))
+        plan = plan_mix(make_project(5.0, 3.0), None, ranges)
+        self.assertEqual(plan.total_duration_sec, 5.0)
+        self.assertEqual([c.duration_sec for c in plan.cuts], [3.0, 2.0])
+        self.assertEqual([c.start_sec for c in plan.cuts], [0.0, 3.0])
+
+    def test_effective_durations_default_to_clip(self):
+        project = make_project(5.0, 3.0)
+        self.assertEqual(effective_durations(project), [5.0, 3.0])
+        rng = SelectedClipRange(clip_index=1, start_sec=0.0, duration_sec=1.5,
+                                automatic=True)
+        self.assertEqual(effective_durations(project, [rng]), [5.0, 1.5])
+
+    def test_deterministic(self):
+        a = plan_mix(make_project(5.0, 3.0), make_analysis())
+        b = plan_mix(make_project(5.0, 3.0), make_analysis())
+        self.assertEqual(a, b)
+
+    def test_snap_timeline_matches_director(self):
+        # The shared helper must reproduce Director.plan exactly (Phase C).
+        from videoomatic.models import BeatInfo
+        from videoomatic.renderer import Director
+
+        project = make_project(4.6, 3.0)
+        beats = BeatInfo(bpm=120.0, beats_sec=(0.0, 0.5, 4.5, 5.0),
+                         downbeats_sec=(0.0,))
+        director = Director(project, YOUTUBE).plan(beats)
+        planner = plan_mix(project, make_analysis(beats=beats.beats_sec,
+                                                  confidence=0.95))
+        self.assertEqual(
+            [(c.start_sec, c.duration_sec, c.snapped) for c in director.cuts],
+            [(c.start_sec, c.duration_sec, c.snapped) for c in planner.cuts],
+        )
+
+
+class TestPhaseEContractPersistence(unittest.TestCase):
+    def test_audio_analysis_roundtrip(self):
+        analysis = make_analysis()
+        loaded = audio_analysis_from_dict(audio_analysis_to_dict(analysis))
+        self.assertEqual(loaded, analysis)
+        loaded.validate()
+
+    def test_audio_analysis_tolerant_load(self):
+        # Missing optional fields fall back to defaults; required ones stay
+        # (semantic validation happens at validate(), like the project fades).
+        loaded = audio_analysis_from_dict(
+            {"duration_sec": 5.0, "sample_rate": 22050})
+        self.assertEqual(loaded.sample_rate, 22050)
+        self.assertEqual(loaded.beats_sec, ())
+        self.assertEqual(loaded.tempo_confidence, 0.0)
+        self.assertIsNone(loaded.bpm)
+        loaded.validate()
+
+    def test_transition_plan_roundtrip(self):
+        from videoomatic.models import TransitionPlan
+
+        plan = TransitionPlan(outgoing_index=0, incoming_index=1,
+                              outgoing_start_sec=4.75, incoming_start_sec=5.0,
+                              duration_sec=0.5, confidence=0.8,
+                              notes=("snapped to beat",))
+        loaded = transition_plan_from_dict(transition_plan_to_dict(plan))
+        self.assertEqual(loaded, plan)
+        loaded.validate()
+
+    def test_mix_plan_roundtrip(self):
+        plan = plan_mix(make_project(5.0, 3.0), make_analysis())
+        loaded = mix_plan_from_dict(mix_plan_to_dict(plan))
+        self.assertEqual(loaded, plan)
+        self.assertEqual(loaded.sync_source, "bgm-beats")
+        self.assertEqual(len(loaded.cuts), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,7 +8,7 @@ checks belong to the CLI / validate step, not to the data contracts.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 SCHEMA_VERSION = 2   # v2: selection_mode migration by declared version (PR #1)
 
@@ -430,3 +430,145 @@ class BeatInfo:
         if not self.beats_sec:
             return t
         return min(self.beats_sec, key=lambda b: abs(b - t))
+
+
+@dataclass(frozen=True)
+class KeyEstimate:
+    """Tonal estimate (post-MVP fields; MVP keeps tonic/mode None)."""
+
+    tonic: str | None = None          # "C", "G#", ... None si no detectable
+    mode: str | None = None           # "major" | "minor" | None
+    confidence: float = 0.0           # 0..1
+
+    def validate(self) -> None:
+        if self.mode is not None and self.mode not in ("major", "minor"):
+            raise ValidationError(
+                f"KeyEstimate.mode must be 'major'/'minor'/None, got {self.mode!r}")
+        if not math.isfinite(self.confidence) or not (0.0 <= self.confidence <= 1.0):
+            raise ValidationError(
+                f"KeyEstimate.confidence must be within [0,1], got {self.confidence!r}")
+
+
+@dataclass(frozen=True)
+class AudioAnalysis:
+    """Full analysis of the single background music track (T018/T019, FR-E13).
+
+    MVP gate (ADR-0007): `duration_sec`, sample rate, BPM + `tempo_confidence`,
+    real beat timestamps, waveform envelope, EBU R128 loudness and audible
+    bounds are required; key/downbeats/onsets/phrase boundaries stay empty or
+    zero-confidence (post-MVP) — never fabricated.
+    """
+
+    duration_sec: float
+    sample_rate: int
+    bpm: float | None = None
+    tempo_confidence: float = 0.0
+    beats_sec: tuple[float, ...] = ()
+    downbeats_sec: tuple[float, ...] = ()
+    onsets_sec: tuple[float, ...] = ()
+    phrase_boundaries_sec: tuple[float, ...] = ()
+    waveform: tuple[float, ...] = ()
+    key: KeyEstimate = field(default_factory=KeyEstimate)
+    integrated_lufs: float | None = None      # EBU R128
+    true_peak_dbtp: float | None = None
+    audible_start_sec: float = 0.0
+    audible_end_sec: float = 0.0
+    backend: str = ""                         # "librosa" | "aubio" | ...
+    backend_version: str = ""
+    source_fingerprint: str = ""              # cache identity (FR-E19)
+    analysis_version: str = ""                # schema/backend cache version
+
+    def validate(self) -> None:
+        if not math.isfinite(self.duration_sec) or self.duration_sec <= 0:
+            raise ValidationError(
+                f"AudioAnalysis.duration_sec must be a finite, positive time, "
+                f"got {self.duration_sec!r}")
+        if not isinstance(self.sample_rate, int) or self.sample_rate <= 0:
+            raise ValidationError(
+                f"AudioAnalysis.sample_rate must be a positive int, got {self.sample_rate!r}")
+        if self.bpm is not None and (not math.isfinite(self.bpm) or self.bpm <= 0):
+            raise ValidationError(
+                f"AudioAnalysis.bpm must be finite and > 0, got {self.bpm!r}")
+        if not math.isfinite(self.tempo_confidence) \
+                or not (0.0 <= self.tempo_confidence <= 1.0):
+            raise ValidationError(
+                f"AudioAnalysis.tempo_confidence must be within [0,1], "
+                f"got {self.tempo_confidence!r}")
+        for name in ("beats_sec", "downbeats_sec", "onsets_sec",
+                     "phrase_boundaries_sec"):
+            times = getattr(self, name)
+            prev = -1.0
+            for t in times:
+                if not math.isfinite(t) or t < 0.0 or t > self.duration_sec + 1e-6:
+                    raise ValidationError(
+                        f"AudioAnalysis.{name} has out-of-range time {t!r}")
+                if t < prev:
+                    raise ValidationError(
+                        f"AudioAnalysis.{name} must be sorted ascending")
+                prev = t
+        for v in self.waveform:
+            if not math.isfinite(v) or not (-1.0 - 1e-6 <= v <= 1.0 + 1e-6):
+                raise ValidationError(
+                    f"AudioAnalysis.waveform has out-of-range value {v!r}")
+        for name, value in (("integrated_lufs", self.integrated_lufs),
+                            ("true_peak_dbtp", self.true_peak_dbtp)):
+            if value is not None and not math.isfinite(value):
+                raise ValidationError(
+                    f"AudioAnalysis.{name} must be finite, got {value!r}")
+        if not (0.0 <= self.audible_start_sec <= self.audible_end_sec
+                <= self.duration_sec + 1e-6):
+            raise ValidationError(
+                "AudioAnalysis audible bounds must satisfy "
+                f"0 <= start <= end <= duration "
+                f"({self.audible_start_sec}, {self.audible_end_sec})")
+        self.key.validate()
+
+
+@dataclass(frozen=True)
+class TransitionPlan:
+    """One transition between two cuts (T018; FR-E14/E15/E21).
+
+    MVP default-safe: `tempo_match` (post-MVP TempoMatchPlan) and pitch/gain
+    fields stay at neutral values; `notes` records planner decisions.
+    """
+
+    outgoing_index: int
+    incoming_index: int
+    outgoing_start_sec: float
+    incoming_start_sec: float
+    duration_sec: float
+    duration_bars: int = 0
+    pitch_shift_semitones: float = 0.0        # cap 2 semitonos; 0 si key incierta
+    gain_out_db: float = 0.0
+    gain_in_db: float = 0.0
+    curve: str = "equal-power"
+    confidence: float = 0.0
+    tempo_match: object | None = None         # post-MVP: TempoMatchPlan
+    notes: tuple[str, ...] = ()
+
+    def validate(self) -> None:
+        for name in ("outgoing_start_sec", "incoming_start_sec"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValidationError(
+                    f"TransitionPlan.{name} must be a finite, non-negative time, "
+                    f"got {value!r}")
+        if not math.isfinite(self.duration_sec) or self.duration_sec <= 0:
+            raise ValidationError(
+                f"TransitionPlan.duration_sec must be finite and > 0, "
+                f"got {self.duration_sec!r}")
+        if self.outgoing_index < 0 or self.incoming_index < 0:
+            raise ValidationError("TransitionPlan clip indices must be >= 0")
+        if self.duration_bars < 0:
+            raise ValidationError("TransitionPlan.duration_bars must be >= 0")
+        for name in ("pitch_shift_semitones", "gain_out_db", "gain_in_db"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValidationError(f"TransitionPlan.{name} must be finite")
+        if self.curve not in ("equal-power", "linear"):
+            raise ValidationError(
+                f"TransitionPlan.curve must be 'equal-power'/'linear', "
+                f"got {self.curve!r}")
+        if not math.isfinite(self.confidence) or not (0.0 <= self.confidence <= 1.0):
+            raise ValidationError(
+                f"TransitionPlan.confidence must be within [0,1], "
+                f"got {self.confidence!r}")
