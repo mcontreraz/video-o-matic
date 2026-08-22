@@ -248,26 +248,92 @@ class TestPr6ReviewFixes(unittest.TestCase):
 
 @unittest.skipIf(not _HAVE_SAMPLER, "T003 sampler not merged yet")
 class TestSelectionWithSampler(unittest.TestCase):
-    def test_black_leadin_video_selects_usable_range(self):
+    """T006 — end-to-end: real sampler → selection (SC-E20..E24)."""
+
+    def _leadin_video(self, tmp, *, frozen: bool = False):
         import shutil
         import subprocess
-        import tempfile
         from pathlib import Path
 
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             self.skipTest("ffmpeg/ffprobe required")
+        src = Path(tmp) / ("frozen_leadin.mp4" if frozen else "leadin.mp4")
+        lead = "color=c=0x336699:d=2:r=30:size=640x360" if frozen \
+            else "color=c=black:d=2:r=30:size=640x360"
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", lead,
+            "-f", "lavfi", "-i", "testsrc2=duration=3:r=30:size=640x360",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", str(src),
+        ], check=True)
+        return src
+
+    def test_black_leadin_video_selects_usable_range(self):
+        import tempfile
+
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "leadin.mp4"
-            subprocess.run([
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "color=c=black:d=2:r=30:size=640x360",
-                "-f", "lavfi", "-i", "testsrc2=duration=3:r=30:size=640x360",
-                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
-                "-pix_fmt", "yuv420p", "-c:v", "libx264", str(src),
-            ], check=True)
+            src = self._leadin_video(tmp)
             analysis = sample_clip(src)
             rng = select_clip_range(analysis, 2.0)
             self.assertGreaterEqual(rng.start_sec, 1.5)
+            self.assertTrue(rng.automatic)
+
+    def test_frozen_leadin_video_selects_later_range(self):
+        # P1 review #9 / SC-E20: ADR-0004 exige black OR frozen lead-in.
+        # 2s estático (color, no negro) + 3s testsrc2 → el rango elegido debe
+        # saltarse el tramo congelado.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._leadin_video(tmp, frozen=True)
+            analysis = sample_clip(src)
+            rng = select_clip_range(analysis, 2.0)
+            self.assertGreaterEqual(rng.start_sec, 1.5)
+            self.assertTrue(rng.automatic)
+
+    def test_fixed_override_exact_with_real_sampler(self):
+        # T006: selection_mode=fixed sobre análisis real conserva el offset
+        # SIN cuantizar (P2 review #9: 0.751234 detectaría un round(value,3))
+        import tempfile
+
+        offset = 0.751234
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._leadin_video(tmp)
+            analysis = sample_clip(src)
+            clip = ClipConfig(source_path=str(src), duration_sec=2.0,
+                              start_offset_sec=offset, selection_mode="fixed")
+            rng = select_clip_range_for_config(analysis, clip)
+            self.assertFalse(rng.automatic)
+            self.assertEqual(rng.start_sec, offset)  # exacto, sin cuantizar
+            self.assertEqual(rng.duration_sec, 2.0)
+            rng.validate()
+
+    def test_fixed_override_from_migrated_v1_project(self):
+        # SC-E21 end-to-end: un proyecto v1 (sin selection_mode → migra a
+        # fixed) con offset > 3 decimales conserva exactamente el offset
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from videoomatic.persistence import load_project
+
+        offset = 0.751234
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._leadin_video(tmp)
+            project_path = Path(tmp) / "project.json"
+            project_path.write_text(json.dumps({
+                "name": "v1",
+                "sources": [{"source_path": str(src), "duration_sec": 2.0,
+                             "start_offset_sec": offset}],  # sin selection_mode
+            }))
+            project = load_project(project_path)
+            clip = project.sources[0]
+            self.assertEqual(clip.selection_mode, "fixed")  # migración v1
+            analysis = sample_clip(src)
+            rng = select_clip_range_for_config(analysis, clip)
+            self.assertFalse(rng.automatic)
+            self.assertEqual(rng.start_sec, offset)
 
 
 class TestSelectForConfig(unittest.TestCase):
