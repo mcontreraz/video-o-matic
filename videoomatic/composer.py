@@ -1,9 +1,13 @@
-"""Frame-by-frame clip sequencing + transitions (Phase 3).
+"""Frame-by-frame clip sequencing + transitions (Phase C, T010/T012).
 
-The Director iterates clips in order; during a transition window it blends the
-outgoing and incoming frames. Supported kinds: cut, crossfade, fade-to-black,
-wipe, slide. BPM alignment: when the project has `sync_to_bpm`, the composer
-suggests cut times snapped to `BeatInfo` (see renderer.plan).
+The Director iterates clips in order (sequential timeline: total = Σ durations);
+during a transition window **centered on the cut** `[C − td/2, C + td/2]` it
+blends the outgoing and incoming frames (ADR-0001 Pattern A — preview and
+render share this code).
+
+MVP gate (ADR-0007): `cut` and `crossfade` (superposición) implemented;
+`fade_to_black`, `wipe` and `slide` are post-MVP (P002) and raise
+`NotImplementedError` while staying registered for config compatibility.
 """
 
 from __future__ import annotations
@@ -19,23 +23,31 @@ def cut(outgoing, incoming, progress: float):
 
 
 def crossfade(outgoing, incoming, progress: float):
-    """Phase 3: alpha-blend outgoing/incoming by `progress` in [0, 1]."""
-    raise NotImplementedError("Phase 3 — composer.crossfade")
+    """Superposición: alpha-blend outgoing/incoming by `progress` in [0, 1].
+
+    `p=0` → pure outgoing; `p=1` → pure incoming; `p=0.5` → equal mix.
+    """
+    import numpy as np  # lazy: AGENTS.md import rule
+
+    p = float(progress)
+    p = 0.0 if p < 0.0 else (1.0 if p > 1.0 else p)
+    return (outgoing.astype(np.float32) * (1.0 - p)
+            + incoming.astype(np.float32) * p).astype(np.uint8)
 
 
 def fade_to_black(outgoing, incoming, progress: float):
-    """Phase 3: fade outgoing to black, then incoming from black."""
-    raise NotImplementedError("Phase 3 — composer.fade_to_black")
+    """Post-MVP (P002): fade outgoing to black, then incoming from black."""
+    raise NotImplementedError("P002 — composer.fade_to_black (post-MVP)")
 
 
 def wipe(outgoing, incoming, progress: float):
-    """Phase 3: directional wipe (incoming sweeps over outgoing)."""
-    raise NotImplementedError("Phase 3 — composer.wipe")
+    """Post-MVP (P002): directional wipe (incoming sweeps over outgoing)."""
+    raise NotImplementedError("P002 — composer.wipe (post-MVP)")
 
 
 def slide(outgoing, incoming, progress: float):
-    """Phase 3: incoming slides in, pushing outgoing out."""
-    raise NotImplementedError("Phase 3 — composer.slide")
+    """Post-MVP (P002): incoming slides in, pushing outgoing out."""
+    raise NotImplementedError("P002 — composer.slide (post-MVP)")
 
 
 def blend(kind: str, outgoing, incoming, progress: float):

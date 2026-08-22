@@ -74,6 +74,18 @@ class TestProject(unittest.TestCase):
         with self.assertRaises(ValidationError):
             make_project(transition=TransitionConfig(kind="crossfade", duration_sec=5.0)).validate()
 
+    def test_negative_global_fades_rejected(self):
+        for kw in ({"fade_in_sec": -1.0}, {"fade_out_sec": -0.5}):
+            with self.assertRaises(ValidationError):
+                make_project(**kw).validate()
+
+    def test_overlapping_global_fades_rejected(self):
+        with self.assertRaises(ValidationError):
+            make_project(fade_in_sec=6.0, fade_out_sec=6.0).validate()
+
+    def test_global_fades_within_total_ok(self):
+        make_project(fade_in_sec=1.0, fade_out_sec=2.0).validate()  # no raise
+
     def test_total_duration(self):
         project = make_project()
         self.assertAlmostEqual(project.total_duration_sec(), 10.0)
