@@ -26,7 +26,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   sin acortar `duration_sec`
 - [x] T005 [MVP] API pura `select_clip_range(analysis, config)`: fixed siempre gana;
   auto devuelve un `SelectedClipRange` con score/reasons, sin aleatoriedad
-- [ ] T006 [MVP] Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
+- [x] T006 [MVP] Tests `test_clip_analysis.py` con media sintética: black lead-in, freeze,
   blur, motion, sin audio, cache corrupto y fallback; selección automática evita el
   inicio muerto y manual fixed conserva exactamente el offset (SC-E20..E24)
 
