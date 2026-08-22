@@ -180,6 +180,34 @@ class TestResolveSegmentTimeline(unittest.TestCase):
         s = d.resolve_segment(plan.total_duration_sec, plan)
         self.assertAlmostEqual(s.local_sec, 3.0 - 1.0 / 30.0, places=6)
 
+    def test_snapped_hold_clamps_to_source_last_frame_and_profile_fps(self):
+        project = make_project(5.0, 3.0)
+        project = Project(
+            name=project.name,
+            sources=project.sources,
+            transition=project.transition,
+            overlays=project.overlays,
+            voice_over=project.voice_over,
+            sync_to_bpm=True,
+        )
+        beats = BeatInfo(
+            bpm=120.0,
+            beats_sec=(0.0, 4.5, 5.4, 6.3, 7.2, 8.1),
+            downbeats_sec=(0.0,),
+        )
+        profile = ExportProfile(name="60fps", width=1920, height=1080, fps=60)
+        director = Director(project, profile)
+        plan = director.plan(beats)
+        self.assertEqual(plan.fps, 60)
+        self.assertEqual(plan.cuts[0].duration_sec, 5.4)  # timeline hold
+        self.assertEqual(plan.cuts[0].media_duration_sec, 5.0)
+        state = director.resolve_segment(5.2, plan)
+        self.assertAlmostEqual(
+            state.outgoing_local_sec,
+            5.0 - 1.0 / 60.0,
+            places=6,
+        )
+
     def test_bpm_snapped_plan_respected_and_total_preserved(self):
         # PR #11 P1: real sync_to_bpm. Beats at 0.0/4.5/5.4 → cut 2 snaps from
         # 5.0 to 5.4; the total MUST stay Σ duraciones = 8.0 (FR-E04): cut 0
@@ -415,6 +443,42 @@ class TestResolveSegmentRejectsNonFinite(unittest.TestCase):
             bad = Plan(**{**base, field_name: value})
             with self.assertRaises(ValueError):
                 d.resolve_segment(1.0, bad)
+
+    def test_non_finite_cut_fields_raise(self):
+        d = Director(make_project(5.0, 3.0), YOUTUBE)
+        for bad_cuts in (
+            (Cut(0, float("nan"), 5.0), Cut(1, 5.0, 3.0)),
+            (Cut(0, 0.0, float("inf")), Cut(1, 5.0, 3.0)),
+            (Cut(0, 0.0, 5.0, media_duration_sec=float("-inf")),
+             Cut(1, 5.0, 3.0)),
+        ):
+            plan = Plan(
+                project_name="x",
+                cuts=bad_cuts,
+                transition_kind="crossfade",
+                transition_duration_sec=0.5,
+                total_duration_sec=8.0,
+            )
+            with self.assertRaises(ValueError):
+                d.resolve_segment(1.0, plan)
+
+    def test_invalid_plan_fps_and_non_contiguous_cuts_raise(self):
+        d = Director(make_project(5.0, 3.0), YOUTUBE)
+        base = dict(
+            project_name="x",
+            cuts=(Cut(0, 0.0, 5.0), Cut(1, 5.0, 3.0)),
+            transition_kind="crossfade",
+            transition_duration_sec=0.5,
+            total_duration_sec=8.0,
+        )
+        for bad_fps in (0, -1, 30.0, float("nan")):
+            with self.assertRaises(ValueError):
+                d.resolve_segment(1.0, Plan(**base, fps=bad_fps))
+        non_contiguous = Plan(
+            **{**base, "cuts": (Cut(0, 0.0, 5.0), Cut(1, 5.1, 2.9))}
+        )
+        with self.assertRaises(ValueError):
+            d.resolve_segment(1.0, non_contiguous)
 
     def test_project_validate_rejects_non_finite_fades(self):
         # NaN/±inf en fades pasan las comparaciones de rango → rechazo explícito.

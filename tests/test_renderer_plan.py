@@ -81,6 +81,20 @@ class TestPlan(unittest.TestCase):
         self.assertAlmostEqual(plan.cuts[0].duration_sec, 4.5)
         self.assertAlmostEqual(plan.cuts[1].duration_sec, 3.1)
 
+    def test_first_cut_stays_at_zero_with_offset_beat_grid(self):
+        beats = BeatInfo(
+            bpm=120.0,
+            beats_sec=(0.1, 5.1, 8.1),
+            downbeats_sec=(),
+        )
+        plan = Director(make_project(sync_to_bpm=True), YOUTUBE).plan(beats)
+        self.assertEqual(plan.cuts[0].start_sec, 0.0)
+        self.assertFalse(plan.cuts[0].snapped)
+        self.assertAlmostEqual(
+            sum(cut.duration_sec for cut in plan.cuts),
+            plan.total_duration_sec,
+        )
+
     def test_plan_without_beats_when_sync_enabled(self):
         plan = Director(make_project(sync_to_bpm=True), YOUTUBE).plan(None)
         self.assertEqual(plan.cuts[1].start_sec, 5.0)

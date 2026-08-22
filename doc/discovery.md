@@ -251,6 +251,7 @@ INPUT: N videos + project config JSON
   │  • Build TempoMatchPlan: playback_rate = target_bpm/source_bpm
   │  • Anchor incoming/outgoing beats at 48 kHz; variable tempo uses beat-to-beat map
   │  • When sync_to_bpm: snap cuts and validate phase error <= 10 ms
+  │  • Timeline origin stays at 0; snapped holds keep source/media duration separate
   │
   ├─ STEP 1: Validate
   │  • Check all source files exist + are readable

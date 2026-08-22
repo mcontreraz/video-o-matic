@@ -27,6 +27,7 @@ class Cut:
     start_sec: float          # timeline start (after BPM snapping when enabled)
     duration_sec: float       # effective duration of this cut
     snapped: bool = False     # True when BPM snapping moved the cut time
+    media_duration_sec: float | None = None  # decodable source duration
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,10 @@ class Director:
         for i, clip in enumerate(project.sources):
             start = base
             snapped = False
-            if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
+            # The timeline origin is structural, not a musical cut: moving it
+            # would create an initial gap and break sum(cut durations) == total.
+            if (i > 0 and project.sync_to_bpm and beat_info is not None
+                    and beat_info.beats_sec):
                 snapped_time = beat_info.snap(start)
                 if abs(snapped_time - start) > 1e-6:
                     snapped = True
@@ -133,7 +137,8 @@ class Director:
         durations.append(last)
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=round(durations[i], 4),
-                snapped=snapped_flags[i])
+                snapped=snapped_flags[i],
+                media_duration_sec=project.sources[i].duration_sec)
             for i in range(len(starts))
         )
 
@@ -149,6 +154,7 @@ class Director:
             notes=tuple(notes),
             fade_in_sec=project.fade_in_sec,
             fade_out_sec=project.fade_out_sec,
+            fps=self.profile.fps,
         )
         self._cached_plan = plan
         return plan
@@ -190,24 +196,86 @@ class Director:
         if not math.isfinite(t_raw):
             raise ValueError(f"time_sec must be finite, got {time_sec!r}")
         cuts = plan.cuts
-        if not cuts or plan.total_duration_sec <= 0:
+        if not cuts:
             raise ValueError("cannot resolve a segment: plan has no cuts")
         for name, value in (("total_duration_sec", plan.total_duration_sec),
                             ("transition_duration_sec", plan.transition_duration_sec),
                             ("fade_in_sec", plan.fade_in_sec),
                             ("fade_out_sec", plan.fade_out_sec)):
-            if not math.isfinite(value):
+            try:
+                finite = math.isfinite(value)
+            except TypeError as exc:
+                raise ValueError(
+                    f"Plan.{name} must be numeric, got {value!r}"
+                ) from exc
+            if not finite:
                 raise ValueError(f"Plan.{name} must be finite, got {value!r}")
+        if plan.total_duration_sec <= 0:
+            raise ValueError("Plan.total_duration_sec must be > 0")
+        if plan.transition_duration_sec < 0:
+            raise ValueError("Plan.transition_duration_sec must be >= 0")
+        if plan.fade_in_sec < 0 or plan.fade_out_sec < 0:
+            raise ValueError("Plan fades must be >= 0")
+        if plan.fade_in_sec + plan.fade_out_sec > plan.total_duration_sec:
+            raise ValueError("Plan fades must not overlap")
+        if (isinstance(plan.fps, bool) or not isinstance(plan.fps, int)
+                or plan.fps <= 0):
+            raise ValueError(f"Plan.fps must be a positive integer, got {plan.fps!r}")
+
+        previous_end = 0.0
+        for position, candidate in enumerate(cuts):
+            if (isinstance(candidate.index, bool)
+                    or not isinstance(candidate.index, int)
+                    or candidate.index != position
+                    or candidate.index >= len(self.project.sources)):
+                raise ValueError(
+                    "Plan cuts must use consecutive source indices starting at 0"
+                )
+            media_duration = (candidate.media_duration_sec
+                              if candidate.media_duration_sec is not None
+                              else self.project.sources[candidate.index].duration_sec)
+            for name, value in (("start_sec", candidate.start_sec),
+                                ("duration_sec", candidate.duration_sec),
+                                ("media_duration_sec", media_duration)):
+                try:
+                    finite = math.isfinite(value)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"Plan.cuts[{position}].{name} must be numeric, got {value!r}"
+                    ) from exc
+                if not finite:
+                    raise ValueError(
+                        f"Plan.cuts[{position}].{name} must be finite, got {value!r}"
+                    )
+            if candidate.start_sec < 0:
+                raise ValueError(f"Plan.cuts[{position}].start_sec must be >= 0")
+            if candidate.duration_sec <= 0 or media_duration <= 0:
+                raise ValueError(f"Plan.cuts[{position}] durations must be > 0")
+            if not math.isclose(candidate.start_sec, previous_end, abs_tol=1e-4):
+                raise ValueError(
+                    f"Plan.cuts[{position}] is not contiguous: "
+                    f"start={candidate.start_sec!r}, expected={previous_end!r}"
+                )
+            previous_end = candidate.start_sec + candidate.duration_sec
+        if not math.isclose(previous_end, plan.total_duration_sec, abs_tol=1e-4):
+            raise ValueError(
+                "Plan cuts do not cover total_duration_sec: "
+                f"end={previous_end!r}, total={plan.total_duration_sec!r}"
+            )
         total = plan.total_duration_sec
         t = min(max(float(time_sec), 0.0), total)
 
-        fps = plan.fps if isinstance(plan.fps, int) and plan.fps > 0 else 30
+        fps = plan.fps
         last_frame_step = 1.0 / fps
 
         def _local(t_: float, cut: Cut) -> float:
             """Media time inside `cut`, clamped to a decodable frame."""
+            media_duration = (cut.media_duration_sec
+                              if cut.media_duration_sec is not None
+                              else self.project.sources[cut.index].duration_sec)
+            decodable_duration = min(cut.duration_sec, media_duration)
             return min(max(t_ - cut.start_sec, 0.0),
-                       max(cut.duration_sec - last_frame_step, 0.0))
+                       max(decodable_duration - last_frame_step, 0.0))
 
         # Active cut: cuts abut sequentially, so the last cut whose start
         # precedes `t` is the active one.
