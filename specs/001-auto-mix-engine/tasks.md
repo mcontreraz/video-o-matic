@@ -54,16 +54,17 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase D — Overlays WYSIWYG (spec E3, FR-E06/E27; ADR-0006)
 
-- [ ] T014 [MVP] [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
-- [ ] T015 [MVP] [P] Contrato `ImageOverlay` + `OverlayConfig.images` + persistence
+- [x] T014 [MVP] [P] `overlays.render_text_layer` (PIL → numpy RGBA → alpha composite)
+- [x] T015 [MVP] [P] Contrato `ImageOverlay` + `OverlayConfig.images` + persistence
   tolerante + migración legacy `logo_*` → `images[0]` (rect derivado del anchor +
   scale; reescritura al guardar) + tests (ADR-0006; SC-E26)
-- [ ] T016 [MVP] `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
+- [x] T016 [MVP] `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
   aspect del PNG (nunca distorsiona), `opacity`, ventana start/end, z-order
   (ADR-0006; SC-E25)
 - [ ] T017 [MVP] Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
   9:16, z-order, ventana de tiempo, migración legacy con salida idéntica y paridad
-  preview==render del overlay (SC-E25/E26)
+  preview==render del overlay (SC-E25/E26). Cobertura pura lista; la paridad real
+  queda pendiente del wiring de `Director` en T033/T035.
 
 ## Phase E — BGM + planning visual (spec E7, ADR-0007; FR-E13/E16/E19)
 

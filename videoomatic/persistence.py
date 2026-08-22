@@ -13,13 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .geometry import anchor_to_rect, rect_to_anchor
 from .models import (
+    LOGO_WIDTH_NORM,
     SCHEMA_VERSION,
     BeatInfo,
     ClipAnalysis,
     ClipConfig,
     ClipRegion,
     ExportProfile,
+    ImageOverlay,
     OverlayConfig,
     Project,
     SelectedClipRange,
@@ -58,6 +61,60 @@ def read_json(path: str | Path, default: JSON | None = None) -> JSON | None:
 # Project serialization
 # --------------------------------------------------------------------------- #
 
+def image_overlay_to_dict(overlay: ImageOverlay) -> JSON:
+    return {
+        "path": overlay.path,
+        "x": overlay.x,
+        "y": overlay.y,
+        "width": overlay.width,
+        "opacity": overlay.opacity,
+        "start_sec": overlay.start_sec,
+        "end_sec": overlay.end_sec,
+        "z_order": overlay.z_order,
+        "legacy_anchor": overlay.legacy_anchor,
+    }
+
+
+def image_overlay_from_dict(data: JSON) -> ImageOverlay:
+    return ImageOverlay(
+        path=str(data["path"]),
+        x=float(data.get("x", 0.0)),
+        y=float(data.get("y", 0.0)),
+        width=float(data.get("width", LOGO_WIDTH_NORM)),
+        opacity=float(data.get("opacity", 1.0)),
+        start_sec=_optional_float(data.get("start_sec")),
+        end_sec=_optional_float(data.get("end_sec")),
+        z_order=int(data.get("z_order", 0)),
+        legacy_anchor=data.get("legacy_anchor"),
+    )
+
+
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def logo_rect_from_legacy(path: str, position: str, scale: float) -> ImageOverlay:
+    """ADR-0006 §2: synthesize `images[0]` from the legacy `logo_*` fields.
+
+    Width = `LOGO_WIDTH_NORM × scale` (clamped to (0, 1]); the rect is placed
+    at the anchor assuming a square aspect (the PNG aspect is unknown at load
+    time — at render the actual height follows the same (x, y) origin).
+    """
+    width = min(max(LOGO_WIDTH_NORM * scale, 1e-3), 1.0)
+    x, y = anchor_to_rect(position, width)
+    return ImageOverlay(path=path, x=round(x, 6), y=round(y, 6),
+                        width=round(width, 6), legacy_anchor=position)
+
+
+def legacy_fields_from_image(overlay: ImageOverlay) -> tuple[str | None, str, float]:
+    """Save-side rewrite: `logo_*` mirror `images[0]` for old consumers."""
+    scale = overlay.width / LOGO_WIDTH_NORM if overlay.width else 1.0
+    return (overlay.path,
+            overlay.legacy_anchor or rect_to_anchor(
+                overlay.x, overlay.y, overlay.width),
+            round(max(scale, 1e-3), 6))
+
+
 def project_to_dict(project: Project) -> JSON:
     return {
         "name": project.name,
@@ -81,9 +138,9 @@ def project_to_dict(project: Project) -> JSON:
             "text_font_size": project.overlays.text_font_size,
             "text_color": project.overlays.text_color,
             "text_duration_sec": project.overlays.text_duration_sec,
-            "logo_path": project.overlays.logo_path,
-            "logo_position": project.overlays.logo_position,
-            "logo_scale": project.overlays.logo_scale,
+            "images": [image_overlay_to_dict(o) for o in project.overlays.images],
+            # ADR-0006 §2: legacy fields mirror images[0] for old consumers.
+            **(_legacy_logo_fields(project.overlays)),
         },
         "voice_over": {
             "intro_path": project.voice_over.intro_path,
@@ -99,6 +156,14 @@ def project_to_dict(project: Project) -> JSON:
         "fade_out_sec": project.fade_out_sec,
         "version": project.version,
     }
+
+
+def _legacy_logo_fields(overlays: OverlayConfig) -> dict[str, Any]:
+    """logo_* mirror images[0]; an empty canonical list means no legacy logo."""
+    if overlays.images:
+        path, position, scale = legacy_fields_from_image(overlays.images[0])
+        return {"logo_path": path, "logo_position": position, "logo_scale": scale}
+    return {"logo_path": None, "logo_position": "top-right", "logo_scale": 1.0}
 
 
 def project_from_dict(data: JSON) -> Project:
@@ -126,15 +191,33 @@ def project_from_dict(data: JSON) -> Project:
         duration_sec=float(data.get("transition", {}).get("duration_sec", 0.5)),
     )
     ov = data.get("overlays", {})
+    logo_path = ov.get("logo_path")
+    logo_position = str(ov.get("logo_position", "top-right"))
+    logo_scale = float(ov.get("logo_scale", 1.0))
+    raw_images = ov.get("images")
+    # Once present, the canonical list is authoritative even when empty. This
+    # prevents a deleted image from being resurrected by mirrored logo_* fields.
+    if raw_images is not None:
+        images = tuple(image_overlay_from_dict(o) for o in raw_images)
+        if not images:
+            logo_path = None
+            logo_position = "top-right"
+            logo_scale = 1.0
+    elif logo_path:
+        # ADR-0006 §2: legacy project → synthesize images[0] (SC-E26).
+        images = (logo_rect_from_legacy(logo_path, logo_position, logo_scale),)
+    else:
+        images = ()
     overlays = OverlayConfig(
         text=ov.get("text"),
         text_position=ov.get("text_position", "bottom-center"),
         text_font_size=int(ov.get("text_font_size", 48)),
         text_color=ov.get("text_color", "#FFFFFF"),
         text_duration_sec=ov.get("text_duration_sec"),
-        logo_path=ov.get("logo_path"),
-        logo_position=ov.get("logo_position", "top-right"),
-        logo_scale=float(ov.get("logo_scale", 1.0)),
+        logo_path=logo_path,
+        logo_position=logo_position,
+        logo_scale=logo_scale,
+        images=images,
     )
     vo = data.get("voice_over", {})
     voice_over = VoiceOverConfig(

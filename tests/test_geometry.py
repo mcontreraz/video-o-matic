@@ -3,11 +3,42 @@
 import unittest
 
 from videoomatic.geometry import (
+    ANCHORS,
+    anchor_to_rect,
     center_crop_box,
     contain_scale,
     cover_crop_box,
+    rect_to_anchor,
     short_crop_from_16_9,
 )
+
+
+class TestAnchors(unittest.TestCase):
+    """ADR-0006 anchor ↔ normalized-rect mapping (legacy logo migration)."""
+
+    def test_anchor_to_rect_corners(self):
+        self.assertEqual(anchor_to_rect("top-left", 0.2), (0.0, 0.0))
+        self.assertEqual(anchor_to_rect("top-right", 0.2), (0.8, 0.0))
+        self.assertEqual(anchor_to_rect("bottom-left", 0.2), (0.0, 0.8))
+        self.assertEqual(anchor_to_rect("bottom-right", 0.2), (0.8, 0.8))
+
+    def test_anchor_to_rect_centers(self):
+        self.assertEqual(anchor_to_rect("top-center", 0.2), (0.4, 0.0))
+        self.assertEqual(anchor_to_rect("center", 0.2), (0.4, 0.4))
+        self.assertEqual(anchor_to_rect("bottom-center", 0.2), (0.4, 0.8))
+
+    def test_anchor_to_rect_uses_height_when_given(self):
+        # Non-square height shifts only the vertical placement.
+        self.assertEqual(anchor_to_rect("bottom-left", 0.2, height=0.3), (0.0, 0.7))
+
+    def test_rect_to_anchor_roundtrip_every_anchor(self):
+        for position in ANCHORS:
+            x, y = anchor_to_rect(position, 0.2)
+            self.assertEqual(rect_to_anchor(x, y, 0.2), position)
+
+    def test_invalid_anchor_rejected(self):
+        with self.assertRaises(ValueError):
+            anchor_to_rect("middle", 0.2)
 
 
 class TestContainScale(unittest.TestCase):

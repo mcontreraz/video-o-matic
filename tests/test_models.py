@@ -8,6 +8,7 @@ from videoomatic.models import (
     ClipConfig,
     ClipRegion,
     ExportProfile,
+    ImageOverlay,
     OverlayConfig,
     Project,
     SelectedClipRange,
@@ -115,6 +116,65 @@ class TestOverlayConfig(unittest.TestCase):
 
     def test_defaults_valid(self):
         OverlayConfig().validate()  # no raise
+
+    def test_images_default_empty_and_tuple(self):
+        self.assertEqual(OverlayConfig().images, ())
+        config = OverlayConfig(images=[ImageOverlay(path="a.png")])
+        self.assertIsInstance(config.images, tuple)
+        self.assertEqual(config.images[0].path, "a.png")
+
+
+class TestImageOverlay(unittest.TestCase):
+    """ADR-0006: normalized-rect contract validation (T015)."""
+
+    def test_defaults_valid(self):
+        ImageOverlay(path="logo.png").validate()  # no raise
+
+    def test_empty_path_rejected(self):
+        with self.assertRaises(ValidationError):
+            ImageOverlay(path="  ").validate()
+
+    def test_rect_out_of_range_rejected(self):
+        for kw in ({"x": -0.1}, {"x": 1.5}, {"y": -0.1}, {"y": 1.5}):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", **kw).validate()
+
+    def test_width_bounds_rejected(self):
+        for kw in ({"width": 0.0}, {"width": -1.0}, {"width": 1.5}):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", **kw).validate()
+
+    def test_opacity_bounds_rejected(self):
+        for kw in ({"opacity": -0.5}, {"opacity": 1.5}):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", **kw).validate()
+
+    def test_non_finite_fields_rejected(self):
+        # Lección PR #11: NaN/inf pasan las comparaciones → rechazo explícito.
+        for kw in ({"x": float("nan")}, {"y": float("inf")},
+                   {"width": float("nan")}, {"opacity": float("-inf")},
+                   {"start_sec": float("nan")}, {"end_sec": float("inf")}):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", **kw).validate()
+
+    def test_timing_window_rejected(self):
+        with self.assertRaises(ValidationError):
+            ImageOverlay(path="a.png", start_sec=5.0, end_sec=1.0).validate()
+
+    def test_z_order_must_be_integer(self):
+        for value in (True, 1.5, "front", float("nan")):
+            with self.assertRaises(ValidationError):
+                ImageOverlay(path="a.png", z_order=value).validate()
+
+    def test_legacy_anchor_validation(self):
+        ImageOverlay(path="a.png", legacy_anchor="bottom-right").validate()
+        with self.assertRaises(ValidationError):
+            ImageOverlay(path="a.png", legacy_anchor="middle").validate()
+
+    def test_overlay_config_validates_images(self):
+        bad = OverlayConfig(images=[ImageOverlay(path="a.png", opacity=2.0)])
+        with self.assertRaises(ValidationError):
+            bad.validate()
 
 
 class TestExportProfile(unittest.TestCase):
