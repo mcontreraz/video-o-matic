@@ -42,14 +42,14 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase C — Compose (spec E2, FR-E04/E05/E17)
 
-- [ ] T010 [MVP] [P] Blends numpy: `crossfade` + fades globales; timeline
+- [x] T010 [MVP] [P] Blends numpy: `crossfade` + fades globales; timeline
   secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones); `models.py`/
   `persistence.py`: `fade_in_sec`/`fade_out_sec` (defaults 0, tolerantes)
 - [ ] T011 [POST-MVP → P002] `fade_to_black`, `wipe` + `wipe_direction`; persistence de
   `wipe_direction`; slide diferido con `NotImplementedError`
-- [ ] T012 [MVP] [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
+- [x] T012 [MVP] [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
   Plan y se usa en `preview_frame`
-- [ ] T013 [MVP] Tests `test_composer.py`: cut/crossfade p=0/0.5/1, ventanas,
+- [x] T013 [MVP] Tests `test_composer.py`: cut/crossfade p=0/0.5/1, ventanas,
   fades globales y límites (SC-E02/E03/E04/E14)
 
 ## Phase D — Overlays WYSIWYG (spec E3, FR-E06/E27; ADR-0006)

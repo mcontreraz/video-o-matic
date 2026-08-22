@@ -95,6 +95,8 @@ def project_to_dict(project: Project) -> JSON:
         "background_music": project.background_music,
         "output_dir": project.output_dir,
         "sync_to_bpm": project.sync_to_bpm,
+        "fade_in_sec": project.fade_in_sec,
+        "fade_out_sec": project.fade_out_sec,
         "version": project.version,
     }
 
@@ -151,6 +153,8 @@ def project_from_dict(data: JSON) -> Project:
         background_music=data.get("background_music"),
         output_dir=str(data.get("output_dir", "output")),
         sync_to_bpm=bool(data.get("sync_to_bpm", False)),
+        fade_in_sec=float(data.get("fade_in_sec", 0.0)),
+        fade_out_sec=float(data.get("fade_out_sec", 0.0)),
         version=declared_version,  # preserve declared version so migration is stable
     )
 

@@ -57,7 +57,50 @@ class TestProjectPersistence(unittest.TestCase):
             self.assertIsInstance(loaded.sources, tuple)
             self.assertEqual(loaded.transition.kind, "cut")
             self.assertTrue(loaded.sync_to_bpm)
+            self.assertEqual(loaded.fade_in_sec, 0.0)   # default when absent
+            self.assertEqual(loaded.fade_out_sec, 0.0)
             self.assertEqual(loaded.version, 2)  # SCHEMA_VERSION after PR #1
+
+    def test_global_fades_roundtrip(self):
+        project = Project(
+            name="fades",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=5.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(),
+            voice_over=VoiceOverConfig(),
+            fade_in_sec=1.25,
+            fade_out_sec=0.75,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "project.json")
+            save_project(project, path)
+            loaded = load_project(path)
+            self.assertEqual(loaded.fade_in_sec, 1.25)
+            self.assertEqual(loaded.fade_out_sec, 0.75)
+
+    def test_loading_tolerates_missing_fades(self):
+        data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
+        project = project_from_dict(data)
+        self.assertEqual(project.fade_in_sec, 0.0)
+        self.assertEqual(project.fade_out_sec, 0.0)
+
+    def test_non_finite_fades_load_but_fail_validation(self):
+        # PR #11 P1: NaN/±inf sobreviven la carga tolerante (JSON de Python los
+        # acepta), así que validate() — no el loader — debe rechazarlos.
+        import math
+
+        from videoomatic.models import ValidationError
+
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            data = {
+                "name": "nan",
+                "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+                "fade_in_sec": bad,
+            }
+            project = project_from_dict(data)
+            self.assertFalse(math.isfinite(project.fade_in_sec))
+            with self.assertRaises(ValidationError):
+                project.validate()
 
     def test_loading_tolerates_missing_optional_fields(self):
         data = {"name": "lean", "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}

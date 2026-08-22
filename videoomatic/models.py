@@ -124,6 +124,8 @@ class Project:
     background_music: str | None = None     # optional BGM path
     output_dir: str = "output"              # where to write results
     sync_to_bpm: bool = False               # snap generated cuts to the beat grid
+    fade_in_sec: float = 0.0                # global fade-in at timeline start
+    fade_out_sec: float = 0.0               # global fade-out at timeline end
     version: int = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -145,6 +147,22 @@ class Project:
         self.transition.validate()
         self.overlays.validate()
         self.voice_over.validate()
+        if not (math.isfinite(self.fade_in_sec) and math.isfinite(self.fade_out_sec)):
+            raise ValidationError(
+                "global fades must be finite "
+                f"(fade_in={self.fade_in_sec!r}, fade_out={self.fade_out_sec!r})"
+            )
+        if self.fade_in_sec < 0 or self.fade_out_sec < 0:
+            raise ValidationError(
+                "global fades must be >= 0 "
+                f"(fade_in={self.fade_in_sec}, fade_out={self.fade_out_sec})"
+            )
+        if self.fade_in_sec + self.fade_out_sec > self.total_duration_sec():
+            raise ValidationError(
+                "global fades must not overlap: "
+                f"fade_in + fade_out ({self.fade_in_sec + self.fade_out_sec}s) "
+                f"> total duration ({self.total_duration_sec()}s)"
+            )
         if self.transition.kind != "cut":
             shortest = min(c.duration_sec for c in self.sources)
             if self.transition.duration_sec >= shortest:
