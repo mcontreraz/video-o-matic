@@ -231,5 +231,74 @@ class TestPr7ReviewFixes(unittest.TestCase):
             self.assertEqual(frames[0].shape, (320, 240, 3))
 
 
+class TestPhaseBClose(unittest.TestCase):
+    """T008/T009 — cierre de Phase B: VFR real + hwaccel en el comando (SC-E01)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            raise unittest.SkipTest("ffmpeg/ffprobe required")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        # fuente VFR real: 1s @25fps (rojo) + 2s @30fps (azul) concatenados.
+        # `-fps_mode vfr` fuerza timestamps VFR explícitamente en la salida —
+        # sin él, algunos builds de FFmpeg normalizan el concat a CFR y
+        # `probe().variable_fps` queda False (CI Ubuntu fallaba aquí).
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=red:duration=1:r=25:size=320x240",
+            "-f", "lavfi", "-i", "color=c=blue:duration=2:r=30:size=320x240",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
+            str(cls.dir / "vfr.mp4"),
+        ], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_vfr_real_media_normalized_to_fps(self):
+        # T008 FR-E01: fuente VFR real → normalizada al fps objetivo (SC-E01).
+        # Intervalo NO trivial [0.5, 2.0) que cruza el cambio de cadencia
+        # (t=1.0: 25fps → 30fps); ambos tramos distinguibles (rojo/azul) para
+        # verificar que el primer y último frame pertenecen al rango pedido —
+        # una regresión que ignorara `start_sec` no pasaría.
+        from videoomatic.trimmer import probe
+
+        info = probe(self.dir / "vfr.mp4")
+        # variable_fps ≡ r_frame_rate != avg_frame_rate (ver probe())
+        self.assertTrue(info.variable_fps,
+                        "fixture must stay VFR (r_frame_rate != avg_frame_rate)")
+        frames = list(extract_segment(self.dir / "vfr.mp4", 0.5, 1.5, fps=30))
+        # SC-E01 estricto: error < 1 frame → |N/fps − duration| < 1/fps.
+        self.assertLess(abs(len(frames) / 30.0 - 1.5), 1.0 / 30.0)
+        # El rango pedido arranca en el tramo rojo (t<1.0) y termina en el azul.
+        self.assertGreater(np.mean(frames[0][..., 2]), np.mean(frames[0][..., 0]))
+        self.assertGreater(np.mean(frames[-1][..., 0]), np.mean(frames[-1][..., 2]))
+        # Ambos tramos presentes → el segmento cruza el cambio de cadencia.
+        reds = sum(np.mean(f[..., 2]) > np.mean(f[..., 0]) for f in frames)
+        self.assertGreater(reds, 0)
+        self.assertGreater(len(frames) - reds, 0)
+        # [0.5, 2.0) contiene 0.5 s rojos y 1.0 s azules a 30 fps.
+        # Si `start_sec` se ignorara, la proporción se invertiría (30/15) y
+        # estas aserciones fallarían aunque primer/último color aún coincidan.
+        self.assertLessEqual(abs(reds - 15), 1)
+        self.assertLessEqual(abs((len(frames) - reds) - 30), 1)
+        self.assertEqual(frames[0].shape, (240, 320, 3))
+
+    def test_hwaccel_included_in_command_when_available(self):
+        # T009: el comando incluye -hwaccel <detectado> cuando hardware lo anuncia
+        with mock.patch("videoomatic.hardware.detect",
+                        return_value=SimpleNamespace(hwaccel="videotoolbox")), \
+             mock.patch("videoomatic.trimmer.probe",
+                        return_value=TestPr7ReviewFixes._fake_info()), \
+             mock.patch("videoomatic.trimmer.subprocess.Popen",
+                        side_effect=TestPr7ReviewFixes._fake_proc_ok()) as popen:
+            list(extract_segment("fake.mp4", 0.0, 0.5))
+        cmd = popen.call_args[0][0]
+        self.assertIn("-hwaccel", cmd)
+        self.assertIn("videotoolbox", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

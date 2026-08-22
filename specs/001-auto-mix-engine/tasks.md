@@ -35,9 +35,9 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T007 [MVP] [P] `trimmer.extract_segment(source, start, duration, *, fps=30)` como
   **generador de frames BGR streaming** con hwaccel de `hardware.py` (API cerrada —
   sin `out_path`; hallazgo #3)
-- [ ] T008 [MVP] [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
+- [x] T008 [MVP] [P] Exactitud `[start,start+duration]` con normalización a 30 fps (VFR
   incluido) y validación de que el clip quepa (reusa `probe()`; ValueError si no)
-- [ ] T009 [MVP] Tests `test_trimmer.py` con fuentes `lavfi`: duración ±1 frame, hwaccel
+- [x] T009 [MVP] Tests `test_trimmer.py` con fuentes `lavfi`: duración ±1 frame, hwaccel
   usado y error si el clip no cabe (SC-E01)
 
 ## Phase C — Compose (spec E2, FR-E04/E05/E17)
