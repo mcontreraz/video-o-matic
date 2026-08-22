@@ -279,6 +279,11 @@ class TestPhaseBClose(unittest.TestCase):
         reds = sum(np.mean(f[..., 2]) > np.mean(f[..., 0]) for f in frames)
         self.assertGreater(reds, 0)
         self.assertGreater(len(frames) - reds, 0)
+        # [0.5, 2.0) contiene 0.5 s rojos y 1.0 s azules a 30 fps.
+        # Si `start_sec` se ignorara, la proporción se invertiría (30/15) y
+        # estas aserciones fallarían aunque primer/último color aún coincidan.
+        self.assertLessEqual(abs(reds - 15), 1)
+        self.assertLessEqual(abs((len(frames) - reds) - 30), 1)
         self.assertEqual(frames[0].shape, (240, 320, 3))
 
     def test_hwaccel_included_in_command_when_available(self):
