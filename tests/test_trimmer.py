@@ -16,7 +16,7 @@ from unittest import mock
 
 import numpy as np
 
-from videoomatic.trimmer import extract_segment
+from videoomatic.trimmer import extract_segment, probe
 
 _HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
@@ -90,7 +90,8 @@ class TestPr7ReviewFixes(unittest.TestCase):
     @staticmethod
     def _fake_info(**over):
         base = dict(duration_sec=2.0, width=320, height=240, fps=30.0,
-                    has_audio=False, variable_fps=False)
+                    has_audio=False, variable_fps=False, rotation_deg=0,
+                    display_width=320, display_height=240)
         base.update(over)
         return SimpleNamespace(**base)
 
@@ -204,19 +205,30 @@ class TestPr7ReviewFixes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extract_segment("fake.mp4", 0.0, 1.0, fps=bad_fps)
 
-    def test_rotation_geometry_preserved(self):
-        # P1: -noautorotate keeps coded geometry (Display Matrix handled later)
+    def test_display_matrix_rotation_is_applied(self):
+        # P1: a real Display Matrix must produce upright visual dimensions.
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             self.skipTest("ffmpeg/ffprobe required")
         with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.mp4"
             src = Path(tmp) / "rot.mp4"
             subprocess.run([
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "lavfi", "-i", "testsrc2=duration=2:r=30:size=320x240",
-                "-c:v", "libx264", "-metadata:s:v", "rotate=90", str(src),
+                "-c:v", "libx264", str(base),
             ], check=True)
+            rotated = subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-display_rotation:v:0", "90",
+                "-i", str(base), "-c", "copy", str(src),
+            ], capture_output=True, text=True)
+            if rotated.returncode != 0:
+                self.skipTest("ffmpeg lacks -display_rotation support")
+            info = probe(src)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.rotation_deg, 90)
+            self.assertEqual((info.display_width, info.display_height), (240, 320))
             frames = list(extract_segment(src, 0.0, 0.5))
-            self.assertEqual(frames[0].shape, (240, 320, 3))  # coded dims
+            self.assertEqual(frames[0].shape, (320, 240, 3))
 
 
 if __name__ == "__main__":

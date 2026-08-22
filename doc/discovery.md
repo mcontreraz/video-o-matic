@@ -261,6 +261,7 @@ INPUT: N videos + project config JSON
   ├─ STEP 2: Trim
   │  • For each ClipConfig, extract [start_offset, start_offset+duration]
   │  • Decode sources with -hwaccel videotoolbox (M1 hardware decode)
+  │  • Honor Display Matrix rotation and emit upright visual frame dimensions
   │  • Write trimmed segments to temp directory as raw frames or temp MP4
   │  • Normalize to target fps (30) if source differs
   │

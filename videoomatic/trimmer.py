@@ -32,6 +32,35 @@ class MediaInfo:
     duration_sec: float = 0.0
     has_audio: bool = False
     variable_fps: bool = False
+    rotation_deg: int = 0
+
+    @property
+    def display_width(self) -> int:
+        """Width after FFmpeg applies the stream Display Matrix."""
+        return self.height if self.rotation_deg in (90, 270) else self.width
+
+    @property
+    def display_height(self) -> int:
+        """Height after FFmpeg applies the stream Display Matrix."""
+        return self.width if self.rotation_deg in (90, 270) else self.height
+
+
+def _display_rotation(video: dict) -> int:
+    """Return a canonical quarter-turn rotation from ffprobe stream data."""
+    raw_rotation = None
+    for side_data in video.get("side_data_list", ()):
+        if side_data.get("side_data_type") == "Display Matrix" \
+                and side_data.get("rotation") is not None:
+            raw_rotation = side_data["rotation"]
+            break
+    if raw_rotation is None:
+        raw_rotation = video.get("tags", {}).get("rotate", 0)
+    try:
+        rotation = float(raw_rotation)
+    except (TypeError, ValueError):
+        return 0
+    canonical = int(round(rotation / 90.0) * 90) % 360
+    return canonical if abs(rotation - round(rotation / 90.0) * 90) <= 0.5 else 0
 
 
 def probe(path: str | Path) -> MediaInfo | None:
@@ -71,6 +100,7 @@ def probe(path: str | Path) -> MediaInfo | None:
         duration_sec=round(duration, 3),
         has_audio=audio is not None,
         variable_fps=bool(video.get("r_frame_rate") != video.get("avg_frame_rate")),
+        rotation_deg=_display_rotation(video),
     )
 
 
@@ -84,9 +114,10 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
     - **FR-E01 fps normalization**: the `fps` filter is applied when the source
       is VFR **or** its rate differs from the target (a VFR source whose
       average happens to equal the target still gets normalized).
-    - **Geometry**: `-noautorotate` keeps the coded dimensions reported by
-      `probe()` — Display-Matrix rotation is left for a common later stage
-      (PR #7 review).
+    - **Geometry**: FFmpeg applies the source Display Matrix; `probe()` exposes
+      the canonical rotation so the raw-frame reader uses the resulting visual
+      dimensions. Phone videos therefore arrive upright without losing
+      orientation metadata between pipeline stages.
     - Streams one frame at a time (bounded memory); validates the segment fits
       (ValueError) and the inputs are finite (ValueError).
     """
@@ -117,7 +148,7 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
     normalize = info.variable_fps or abs(info.fps - fps) > 1e-6
 
     def _build_cmd(use_hw: bool) -> list[str]:
-        cmd = ["ffmpeg", "-v", "error", "-noautorotate"]
+        cmd = ["ffmpeg", "-v", "error"]
         if use_hw and hwaccel:
             cmd += ["-hwaccel", hwaccel]
         cmd += ["-i", str(src), "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec:.6f}"]
@@ -126,8 +157,10 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
         cmd += ["-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
         return cmd
 
-    frame_bytes = info.width * info.height * 3
-    shape = (info.height, info.width, 3)
+    output_width = info.display_width
+    output_height = info.display_height
+    frame_bytes = output_width * output_height * 3
+    shape = (output_height, output_width, 3)
 
     def gen():
         use_hw = hwaccel is not None
