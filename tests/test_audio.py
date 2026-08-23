@@ -27,6 +27,7 @@ from videoomatic.models import (
     ClipConfig,
     OverlayConfig,
     Project,
+    SelectedClipRange,
     TransitionConfig,
     VoiceOverConfig,
 )
@@ -34,17 +35,36 @@ from videoomatic.models import (
 SR = 48000
 
 
-def make_clip(path: Path, freq: float, duration: float, with_audio: bool = True):
+def make_clip(path: Path, freq: float, duration: float, with_audio: bool = True,
+              audio_duration: float | None = None):
     """Tiny H.264 clip with (optional) sine audio via ffmpeg lavfi."""
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-f", "lavfi", "-i", f"testsrc=duration={duration}:r=30:size=160x90"]
     if with_audio:
-        cmd += ["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={duration}",
+        aud = audio_duration if audio_duration is not None else duration
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={aud}",
                 "-shortest", "-c:v", "libx264", "-c:a", "aac",
                 "-pix_fmt", "yuv420p", str(path)]
     else:
         cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)]
     subprocess.run(cmd, check=True)
+
+
+def make_dual_tone_clip(path: Path, total: float = 5.0, cut: float = 2.0,
+                        f1: float = 300.0, f2: float = 600.0):
+    """Clip whose audio is f1 for [0, cut) then f2 for [cut, total)."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error",
+         "-f", "lavfi", "-i", f"testsrc=duration={total}:r=30:size=160x90",
+         "-f", "lavfi", "-i",
+         f"sine=frequency={f1}:duration={cut}:sample_rate=48000",
+         "-f", "lavfi", "-i",
+         f"sine=frequency={f2}:duration={total - cut}:sample_rate=48000",
+         "-filter_complex",
+         "[1:a][2:a]concat=n=2:v=0:a=1[a]",
+         "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-c:a", "aac",
+         "-pix_fmt", "yuv420p", str(path)],
+        check=True)
 
 
 def make_tone(path: Path, freq: float, duration: float, amp: float = 0.5):
@@ -90,12 +110,13 @@ def loudness_of(path: str | Path) -> tuple[float, float]:
     return integ[-1], peak[-1]
 
 
-def make_project(*sources, vo=None, bgm=None):
+def make_project(*sources, vo=None, bgm=None, transition=None, **clip_kw):
     return Project(
         name="audio-test",
-        sources=[ClipConfig(source_path=str(p), duration_sec=d, **kw)
+        sources=[ClipConfig(source_path=str(p), duration_sec=d,
+                            **{**clip_kw, **kw})
                  for p, d, kw in sources],
-        transition=TransitionConfig(kind="cut", duration_sec=0.0),
+        transition=transition or TransitionConfig(kind="cut", duration_sec=0.0),
         overlays=OverlayConfig(),
         voice_over=vo or VoiceOverConfig(),
         background_music=bgm,
@@ -124,10 +145,18 @@ class TestAudioMix(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
         make_clip(cls.dir / "clip440.mp4", 440.0, 3.0)          # 3s @ 440 Hz
+        make_clip(cls.dir / "clip440_2s.mp4", 440.0, 2.0)       # 2s @ 440 Hz
         make_clip(cls.dir / "clip660.mp4", 660.0, 1.0)          # 1s @ 660 Hz
+        make_clip(cls.dir / "clip770_2s.mp4", 770.0, 2.0)       # 2s @ 770 Hz
         make_clip(cls.dir / "silent.mp4", 0.0, 2.0, with_audio=False)
+        make_clip(cls.dir / "short_audio.mp4", 440.0, 2.0, audio_duration=1.0)
+        make_dual_tone_clip(cls.dir / "dual.mp4")               # 300→600 @ 5s
         make_tone(cls.dir / "intro.wav", 330.0, 0.5)            # 0.5 s @ 330 Hz
         make_tone(cls.dir / "outro.wav", 880.0, 0.5)            # 0.5 s @ 880 Hz
+        # Fuentes WAV de duración EXACTA para el test de crossfade (AAC
+        # acorta el audio decodificado por el preroll del encoder).
+        make_tone(cls.dir / "a440.wav", 440.0, 2.0)
+        make_tone(cls.dir / "a770.wav", 770.0, 2.0)
         make_tone(cls.dir / "bgm.wav", 550.0, 4.0)              # 4 s @ 550 Hz
         make_tone(cls.dir / "loud_bgm.wav", 550.0, 3.0, amp=0.98)  # near full-scale
 
@@ -180,21 +209,146 @@ class TestAudioMix(unittest.TestCase):
         self.assertLess(band_peak(y, 440.0), band_peak(y, 550.0) * 0.05)
         self.assertLess(band_peak(y, 660.0), band_peak(y, 550.0) * 0.05)
 
-    def test_ducking_during_vo(self):
-        # E4-1: durante el VO el audio fuente baja duck_source_db y vuelve.
-        vo = VoiceOverConfig(outro_path=str(self.dir / "outro.wav"),
+    def test_ducking_during_vo_and_return(self):
+        # E4-1: durante el VO el audio fuente baja duck_source_db y VUELVE
+        # después. Ventanas de IGUAL longitud (0.3s) para comparar FFTs
+        # (PR #14 review: el test anterior comparaba ventanas desiguales).
+        vo = VoiceOverConfig(intro_path=str(self.dir / "intro.wav"),
                              duck_source_db=-12.0)
         project = make_project((self.dir / "clip440.mp4", 3.0, {}), vo=vo)
         out = self.dir / "master_duck.wav"
         mix_master_audio(project, str(out))
         y = load_mono(out)
-        before = band_peak(y[int(1.0 * SR):int(2.0 * SR)], 440.0)
-        during = band_peak(y[int(2.6 * SR):int(2.95 * SR)], 440.0)
-        ratio = during / before
+        w = int(0.3 * SR)
+        during = band_peak(y[int(0.1 * SR):int(0.1 * SR) + w], 440.0)
+        after = band_peak(y[int(1.0 * SR):int(1.0 * SR) + w], 440.0)
+        ratio = during / after
         self.assertGreater(ratio, 0.15)      # ~0.25 = 10^(-12/20)
         self.assertLess(ratio, 0.35)
-        # El VO (880 Hz) está presente al final.
-        self.assertGreater(band_peak(y[int(2.6 * SR):int(2.95 * SR)], 880.0), 0.0)
+        self.assertGreater(after, 0.0)       # volvió a nivel completo
+        # El VO (330 Hz) está presente durante su ventana.
+        self.assertGreater(band_peak(y[int(0.1 * SR):int(0.1 * SR) + w], 330.0), 0.0)
+
+    def test_ducking_outro_before_window_full(self):
+        # La cama está a nivel completo ANTES de la ventana del outro.
+        vo = VoiceOverConfig(outro_path=str(self.dir / "outro.wav"),
+                             duck_source_db=-12.0)
+        project = make_project((self.dir / "clip440.mp4", 3.0, {}), vo=vo)
+        out = self.dir / "master_duck_outro.wav"
+        mix_master_audio(project, str(out))
+        y = load_mono(out)
+        w = int(0.3 * SR)
+        before = band_peak(y[int(1.0 * SR):int(1.0 * SR) + w], 440.0)
+        during = band_peak(y[int(2.6 * SR):int(2.6 * SR) + w], 440.0)
+        self.assertGreater(during / before, 0.15)
+        self.assertLess(during / before, 0.35)
+
+    def test_ranges_drive_source_fragment(self):
+        # PR #14 review: el rango automático persistido (start_sec=3) decide el
+        # fragmento — no el offset manual del proyecto (normalmente 0).
+        rng = SelectedClipRange(clip_index=0, start_sec=3.0, duration_sec=1.5,
+                                automatic=True, candidate_index=2, score=0.9)
+        project = make_project((self.dir / "dual.mp4", 2.0, {}))
+        out = self.dir / "master_ranges.wav"
+        mix_master_audio(project, str(out), ranges=[rng])
+        y = load_mono(out)
+        self.assertAlmostEqual(dominant_freq(y), 600.0, delta=4)   # desde t=3s
+        out2 = self.dir / "master_no_ranges.wav"
+        mix_master_audio(project, str(out2))                       # offset 0
+        self.assertAlmostEqual(dominant_freq(load_mono(out2)), 300.0, delta=4)
+
+    def test_short_audio_segments_stay_aligned(self):
+        # PR #14 review: un clip de 2s con solo 1s de audio no adelanta a los
+        # siguientes — cada segmento se rellena/recorta a su duración exacta.
+        project = make_project((self.dir / "short_audio.mp4", 2.0, {}),
+                               (self.dir / "clip660.mp4", 1.0, {}))
+        out = self.dir / "master_short.wav"
+        mix_master_audio(project, str(out))
+        y = load_mono(out)
+        # El 660 debe estar en [2.2, 2.9] (su posición correcta)…
+        self.assertGreater(
+            band_peak(y[int(2.2 * SR):int(2.9 * SR)], 660.0),
+            band_peak(y[int(1.2 * SR):int(1.9 * SR)], 660.0) + 1.0)
+        # …y NO en [1.2, 1.9] (el bug lo adelantaba a t≈1).
+        self.assertLess(band_peak(y[int(1.2 * SR):int(1.9 * SR)], 660.0), 1.0)
+
+    def test_mute_source_silences_clip(self):
+        # PR #14 review: ClipConfig.mute_source se respeta — sin BGM un clip
+        # marcado mudo no reaparece en el master.
+        project = make_project((self.dir / "clip440.mp4", 3.0, {}),
+                               (self.dir / "clip660.mp4", 1.0, {}),
+                               mute_source=True)   # aplica a AMBOS clips
+        out = self.dir / "master_mute.wav"
+        mix_master_audio(project, str(out))
+        y = load_mono(out)
+        self.assertLess(band_peak(y, 440.0), 1.0)
+        self.assertLess(band_peak(y, 660.0), 1.0)
+
+    def test_equal_power_crossfade_gains(self):
+        # FR-E18 / ADR-0003 §7: crossfade de audio equal-power centrado en la
+        # ventana del Director [C−td/2, C+td/2]. Ganancias ~1 / 0.707 / 0 en
+        # inicio / centro / fin (cos² + sin² = 1). Fuentes WAV de duración
+        # exacta (el AAC acortaría el audio por el preroll).
+        transition = TransitionConfig(kind="crossfade", duration_sec=1.0)
+        project = make_project((self.dir / "a440.wav", 2.0, {}),
+                               (self.dir / "a770.wav", 2.0, {}),
+                               transition=transition)
+        out = self.dir / "master_xfade.wav"
+        mix_master_audio(project, str(out))
+        y = load_mono(out)
+        w = int(0.05 * SR)                      # ventana estrecha (ganancia cte)
+        start = band_peak(y[int(1.45 * SR):int(1.45 * SR) + w], 440.0)
+        end = band_peak(y[int(2.55 * SR):int(2.55 * SR) + w], 770.0)
+        self.assertGreater(start, 0.0)
+        self.assertGreater(end, 0.0)
+        # Centro (C=2.0): el outgoing termina su contenido en 2.0 y el incoming
+        # empieza en 2.0 → medir cada banda dentro de su propio contenido.
+        c440 = band_peak(y[int(1.95 * SR):int(2.0 * SR)], 440.0)
+        c770 = band_peak(y[int(2.0 * SR):int(2.05 * SR)], 770.0)
+        self.assertAlmostEqual(c440 / start, 0.7071, delta=0.1)
+        self.assertAlmostEqual(c770 / end, 0.7071, delta=0.1)
+
+    def test_fully_silent_master(self):
+        # PR #14 review: proyecto sin ninguna fuente audible (video sin audio,
+        # sin VO/BGM) → loudnorm no puede aplicar (input_i=−inf) → el master
+        # conserva el PCM silencioso de duración exacta, sin crash.
+        project = make_project((self.dir / "silent.mp4", 2.0, {}))
+        out = self.dir / "master_silent_all.wav"
+        mix_master_audio(project, str(out))
+        import json
+
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=codec_name,sample_fmt,duration",
+             "-of", "json", str(out)], capture_output=True, text=True)
+        stream = json.loads(probe.stdout)["streams"][0]
+        self.assertEqual(stream["codec_name"], "pcm_f32le")
+        self.assertAlmostEqual(float(stream["duration"]), 2.0, places=2)
+        y = load_mono(out)
+        self.assertAlmostEqual(float(np.max(np.abs(y))), 0.0, places=6)
+
+    def test_vo_fades_applied(self):
+        # PR #14 review: fade_in_ms/fade_out_ms del VO se aplican (envuelven
+        # la entrada/salida en vez de cortes abruptos).
+        vo = VoiceOverConfig(intro_path=str(self.dir / "intro.wav"),
+                             fade_in_ms=200, fade_out_ms=200)
+        project = make_project((self.dir / "clip440.mp4", 3.0, {}), vo=vo)
+        out = self.dir / "master_fades.wav"
+        mix_master_audio(project, str(out))
+        y = load_mono(out)
+        w = int(0.05 * SR)
+        early = float(np.sqrt(np.mean(y[int(0.02 * SR):int(0.02 * SR) + w] ** 2)))
+        full = float(np.sqrt(np.mean(y[int(0.3 * SR):int(0.3 * SR) + w] ** 2)))
+        self.assertLess(early, full * 0.5)      # rampa de entrada en curso
+
+    def test_atomic_publish_no_tmp_left(self):
+        # PR #14 review: la salida se publica atómicamente (.tmp → rename);
+        # no quedan temporales en el directorio destino.
+        project = make_project((self.dir / "clip440.mp4", 3.0, {}))
+        out = self.dir / "master_atomic.wav"
+        mix_master_audio(project, str(out))
+        leftovers = [p.name for p in self.dir.iterdir() if ".tmp" in p.name]
+        self.assertEqual(leftovers, [])
 
     def test_vo_intro_at_start(self):
         vo = VoiceOverConfig(intro_path=str(self.dir / "intro.wav"))
