@@ -97,10 +97,10 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase G — Encode (spec E5, FR-E08)
 
-- [ ] T030 [MVP] [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
+- [x] T030 [MVP] [P] `encoder.encode_frames`: rawvideo → codec/hwaccel + AAC desde
   `master.wav` + `FrameWriter`
-- [ ] T031 [MVP] Fallback hw→software (libx264) y preflight
-- [ ] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
+- [x] T031 [MVP] Fallback hw→software (libx264) y preflight
+- [x] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 

@@ -96,7 +96,7 @@ video-o-matic/
 │   ├── audio.py              # Voice-over mixing, ducking, normalization
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → beat grid
 │   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
-│   ├── encoder.py            # FFmpeg pipe with VideoToolbox + software fallback
+│   ├── encoder.py            # rawvideo pipe → host codec + AAC, atomic publish, hw fallback (FR-E08)
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
 │   ├── renderer.py           # Director: orchestrates full pipeline
 │   ├── cli.py                # argparse CLI entry point
@@ -428,7 +428,7 @@ Phase 2b ── bpm.py ───────────────────
 Phase 3 ─── composer.py ────────────────── clip sequencing + transitions
 Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
 Phase 5 ─── audio.py ───────────────────── voice-over mixing + ducking
-Phase 6 ─── encoder.py + formats.py ────── FFmpeg encoding + export profiles
+Phase 6 ─── encoder.py + formats.py ────── rawvideo → codec + AAC, publish atómico, fallback software
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point
 Phase 9 ─── Integration test ───────────── end-to-end with sample videos
