@@ -26,9 +26,13 @@ jobs:
             brew install ffmpeg
           fi
       - name: Install core dependencies
-        # aubio covers the librosa-runtime-broken case on 3.14 (backend smoke +
-        # fallback); tests skip when no backend is usable.
-        run: pip install numpy Pillow librosa aubio
+        run: pip install numpy Pillow librosa
+      # aubio covers the librosa-runtime-broken case on 3.14 (backend smoke +
+      # fallback); manylinux wheels only — macOS has no aubio wheel (source
+      # build fails), there librosa covers the detection.
+      - name: Install aubio fallback (Linux)
+        if: runner.os == 'Linux'
+        run: pip install aubio
       - name: Compile
         run: python -m compileall -q videoomatic tests
       - name: Run tests
