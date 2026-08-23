@@ -1,8 +1,9 @@
-"""Tests for the PySide6 GUI shell (Phase I-1, T040).
+"""Tests for the PySide6 GUI shell (Phase I-1, T040 + PR #16 review).
 
 Covers: import-safety without Qt, offscreen launch, clip add/remove/reorder,
-project build + atomic save/load round-trip, and that the timeline preview
-paints the REAL plan (Director.plan) — sequence preview, not sample data.
+project build + atomic save/load round-trip preserving unedited fields,
+shot-duration policy (ADR-0007), MVP-transition gating, validation-before-
+save, dirty-state protection, and the full-timeline scroll canvas.
 """
 
 import os
@@ -15,12 +16,41 @@ from pathlib import Path
 # Qt must never see a display; the offscreen platform is set before import.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from videoomatic.models import (  # noqa: E402  (after the Qt env guard)
+    ClipConfig,
+    OverlayConfig,
+    Project,
+    TransitionConfig,
+    VoiceOverConfig,
+)
+from videoomatic.persistence import load_project  # noqa: E402
+
 
 def make_dummy_media(dir_path: Path, name: str) -> Path:
-    """A tiny file that probes as None (duration defaults to 5.0s)."""
+    """A tiny file that probes as None (shot duration defaults to 5.0s)."""
     path = dir_path / name
     path.write_bytes(b"dummy-media")
     return path
+
+
+def wait_for(condition, timeout=5.0, process_events=True):
+    """Wait for a condition, pumping the Qt event loop so queued worker
+    signals (QueuedConnection) actually get delivered."""
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if process_events and app is not None:
+            app.processEvents()
+        if condition():
+            return True
+        time.sleep(0.01)
+    if process_events and app is not None:
+        app.processEvents()
+    return condition()
 
 
 class TestImportSafe(unittest.TestCase):
@@ -54,14 +84,20 @@ class TestGuiShell(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def _window(self):
+    def _window(self, project=None):
         from videoomatic.gui_impl import MainWindow
-        from videoomatic.models import Project
 
-        return MainWindow(project=Project(name="t"))
+        window = MainWindow(project=project)
+        # Always stop the media worker — even when a test fails midway, so
+        # Qt never aborts on a destroyed-but-running QThread.
+        self.addCleanup(window._worker.shutdown)
+        return window
+
+    def _add_sync(self, window, path: Path):
+        """Add a clip synchronously (probe result delivered directly)."""
+        window._on_probe_result((str(path), None))
 
     def test_offscreen_smoke_launch(self):
-        # `python -m videoomatic gui` must start and quit cleanly headless.
         env = dict(os.environ, VIDEOOMATIC_GUI_SMOKE="1")
         proc = subprocess.run(
             [sys.executable, "-m", "videoomatic", "gui"],
@@ -70,32 +106,27 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_empty_project_plan_preview(self):
-        from videoomatic.gui_impl import MainWindow
-
-        window = MainWindow(project=None)   # default untitled project
+        window = self._window(None)
         self.assertIsNotNone(window.timeline.plan)
         self.assertEqual(window.timeline.plan.total_duration_sec, 0.0)
-        # Painting must not crash on the empty plan.
         from PySide6.QtGui import QPixmap
 
         pixmap = QPixmap(400, 200)
         window.timeline.render(pixmap)
         self.assertFalse(pixmap.isNull())
+        window._worker.shutdown()
 
     def test_add_remove_reorder_clips(self):
-        from videoomatic.gui_impl import MainWindow
-
         a = make_dummy_media(self.dir, "a.mp4")
         b = make_dummy_media(self.dir, "b.mp4")
         c = make_dummy_media(self.dir, "c.mp4")
-        window = MainWindow()
+        window = self._window()
         for path in (a, b, c):
-            window._add_clip_path(str(path))
+            self._add_sync(window, path)
         self.assertEqual(window._clips.count(), 3)
         self.assertAlmostEqual(window._build_project().total_duration_sec(),
                                15.0)      # 3 × 5.0s default (unprobeable)
 
-        # reorder: move row 2 up → [a, c, b]
         from PySide6.QtCore import Qt
 
         window._clips.setCurrentRow(2)
@@ -104,57 +135,158 @@ class TestGuiShell(unittest.TestCase):
                  for i in range(window._clips.count())]
         self.assertEqual(order, [str(a), str(c), str(b)])
 
-        # remove selected
         window._clips.setCurrentRow(1)
         window._remove_selected()
         self.assertEqual(window._clips.count(), 2)
+        window._worker.shutdown()
 
-    def test_project_roundtrip_via_ui(self):
+    def test_clip_probe_runs_off_thread(self):
+        # PR #16 review: _add_clip_path submits a job; the item appears via
+        # the worker signal without the caller blocking on ffprobe.
+        a = make_dummy_media(self.dir, "async.mp4")
+        window = self._window()
+        window._add_clip_path(str(a))
+        self.assertEqual(window._clips.count(), 0)   # not yet probed
+        ok = wait_for(lambda: window._clips.count() == 1, timeout=5.0)
+        self.assertTrue(ok, "probe result never delivered")
+        from PySide6.QtCore import Qt
+
+        clip = window._clips.item(0).data(Qt.UserRole)
+        self.assertIsNotNone(clip)
+        self.assertEqual(clip.duration_sec, 5.0)     # unprobeable → 5s default
+        window._worker.shutdown()
+
+    def test_shot_duration_policy(self):
+        # PR #16 review (ADR-0007): never the whole file.
+        from videoomatic.gui_impl import shot_duration
+
+        self.assertEqual(shot_duration(120.0), 5.0)   # 120s video → 5s shot
+        self.assertEqual(shot_duration(3.0), 3.0)     # short clip caps it
+        self.assertEqual(shot_duration(None), 5.0)
+        self.assertEqual(shot_duration(0.0), 5.0)
+
+    def test_roundtrip_preserves_unedited_fields(self):
+        # PR #16 review: images/VO/output_dir/etc. survive a UI save.
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ImageOverlay
+        from videoomatic.persistence import load_project
+
+        full = Project(
+            name="full",
+            sources=[ClipConfig(source_path=str(make_dummy_media(self.dir, "f.mp4")),
+                                duration_sec=4.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(
+                text="TITLE", text_position="top-center", text_font_size=64,
+                text_color="#FFAA00", text_duration_sec=2.0,
+                images=(ImageOverlay(path="logo.png", x=0.8, y=0.1,
+                                     width=0.15, opacity=0.9, z_order=3),)),
+            voice_over=VoiceOverConfig(intro_path="intro.wav",
+                                       outro_path="outro.wav",
+                                       duck_source_db=-9.0,
+                                       fade_in_ms=120, fade_out_ms=340),
+            background_music="bgm.wav",
+            output_dir="custom-out",
+            fade_in_sec=0.5, fade_out_sec=0.75,
+        )
+        window = MainWindow(project=full)
+        out = self.dir / "preserved.json"
+        self.assertTrue(window._save_to(str(out)))
+        reloaded = load_project(out)
+        self.assertEqual(reloaded.name, "full")
+        self.assertEqual(reloaded.overlays.images, full.overlays.images)
+        self.assertEqual(reloaded.overlays.text_color, "#FFAA00")
+        self.assertEqual(reloaded.overlays.text_font_size, 64)
+        self.assertEqual(reloaded.voice_over, full.voice_over)
+        self.assertEqual(reloaded.output_dir, "custom-out")
+        self.assertEqual(reloaded.background_music, "bgm.wav")
+        self.assertEqual(reloaded.fade_in_sec, 0.5)
+        self.assertEqual(reloaded.fade_out_sec, 0.75)
+        window._worker.shutdown()
+
+    def test_mvp_transitions_only(self):
+        # PR #16 review (ADR-0007): only cut/crossfade are offered.
+        import unittest.mock as mock
+
+        from videoomatic.gui_impl import MVP_TRANSITIONS, MainWindow
+
+        self.assertEqual(MVP_TRANSITIONS, ("cut", "crossfade"))
+        window = self._window()
+        items = [window._transition_kind.itemText(i)
+                 for i in range(window._transition_kind.count())]
+        self.assertEqual(items, ["cut", "crossfade"])
+        # A loaded post-MVP kind is preserved + flagged, not offered.
+        wipe = Project(
+            name="w", sources=(),
+            transition=TransitionConfig(kind="wipe", duration_sec=0.5),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+        w2 = self._window(project=wipe)
+        self.assertEqual(w2._preserved_kind, "wipe")
+        self.assertIn("post-MVP", w2._post_mvp_note.text())
+        # A wipe project without clips is invalid → save is blocked (no modal
+        # hang in offscreen tests) and the kind stays untouched in memory.
+        out = self.dir / "wipe.json"
+        with mock.patch("videoomatic.gui_impl.QMessageBox.warning"):
+            saved = w2._save_to(str(out))
+        self.assertFalse(saved)
+        self.assertFalse(out.exists())
+        w2._worker.shutdown()
+        window._worker.shutdown()
+
+    def test_validation_blocks_save(self):
+        # PR #16 review: an invalid project (transition > clip) cannot save.
+        import unittest.mock as mock
+
         from videoomatic.gui_impl import MainWindow
 
-        a = make_dummy_media(self.dir, "clipA.mp4")
-        b = make_dummy_media(self.dir, "clipB.mp4")
-        window = MainWindow()
-        window._add_clip_path(str(a))
-        window._add_clip_path(str(b))
-        window._name_edit.setText("roundtrip")
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "v.mp4"))  # 5s shot
         window._transition_kind.setCurrentIndex(1)      # crossfade
-        window._transition_dur.setValue(1.0)
-        window._fade_in.setValue(0.5)
-        window._fade_out.setValue(1.0)
+        window._transition_edited = True
+        window._transition_dur.setValue(30.0)           # > 5s clip → invalid
+        out = self.dir / "invalid.json"
+        with mock.patch("videoomatic.gui_impl.QMessageBox.warning"):
+            saved = window._save_to(str(out))
+        self.assertFalse(saved)
+        self.assertFalse(out.exists())
+        window._worker.shutdown()
 
-        path = self.dir / "project.json"
-        window._save_to(str(path))
-        self.assertTrue(path.exists())
+    def test_dirty_state_cancel(self):
+        # PR #16 review: Cancel keeps the project; Discard proceeds.
+        import unittest.mock as mock
 
-        window2 = MainWindow()
-        window2._load_from(str(path))
-        self.assertEqual(window2.project.name, "roundtrip")
-        self.assertEqual(len(window2.project.sources), 2)
-        self.assertEqual(window2.project.sources[0].source_path, str(a))
-        self.assertEqual(window2.project.transition.kind, "crossfade")
-        self.assertEqual(window2.project.transition.duration_sec, 1.0)
-        self.assertEqual(window2.project.fade_in_sec, 0.5)
-        self.assertEqual(window2.project.fade_out_sec, 1.0)
-        # UI controls synced back
-        self.assertEqual(window2._name_edit.text(), "roundtrip")
-        self.assertEqual(window2._clips.count(), 2)
-        # Plan preview reflects the loaded project.
-        self.assertAlmostEqual(window2.timeline.plan.total_duration_sec, 10.0)
+        from PySide6.QtWidgets import QMessageBox
 
-    def test_timeline_uses_real_plan_not_sample(self):
         from videoomatic.gui_impl import MainWindow
 
-        a = make_dummy_media(self.dir, "p1.mp4")
-        b = make_dummy_media(self.dir, "p2.mp4")
-        window = MainWindow()
-        window._add_clip_path(str(a))
-        window._add_clip_path(str(b))
+        window = self._window()
+        window._name_edit.setText("changed")            # marks dirty
+        self.assertTrue(window._dirty)
+        with mock.patch.object(QMessageBox, "question",
+                               return_value=QMessageBox.Cancel):
+            self.assertFalse(window._confirm_discard())   # abort
+        self.assertTrue(window._dirty)
+        with mock.patch.object(QMessageBox, "question",
+                               return_value=QMessageBox.Discard):
+            self.assertTrue(window._confirm_discard())    # proceed
+        window._worker.shutdown()
+
+    def test_timeline_scrolls_to_full_plan(self):
+        # PR #16 review: the canvas sizes to the plan total — the last cut is
+        # reachable (inside the canvas) instead of clipped by the viewport.
+        from videoomatic.gui_impl import PX_PER_SEC, MainWindow
+
+        window = self._window()
+        for i in range(8):
+            self._add_sync(window, make_dummy_media(self.dir, f"s{i}.mp4"))
         plan = window.timeline.plan
-        self.assertEqual(len(plan.cuts), 2)
-        self.assertEqual(plan.cuts[0].start_sec, 0.0)
-        self.assertEqual(plan.cuts[1].start_sec, 5.0)   # real cumulative cut
-        self.assertAlmostEqual(plan.total_duration_sec, 10.0)
+        self.assertEqual(len(plan.cuts), 8)
+        total_px = int(plan.total_duration_sec * PX_PER_SEC)
+        self.assertGreaterEqual(window.timeline.minimumWidth(), total_px + 40)
+        last_end_x = int((plan.cuts[-1].start_sec
+                          + plan.cuts[-1].duration_sec) * PX_PER_SEC)
+        self.assertLessEqual(last_end_x, window.timeline.minimumWidth())
+        window._worker.shutdown()
 
 
 if __name__ == "__main__":

@@ -39,7 +39,9 @@ def run() -> int:
     # Test hook: VIDEOOMATIC_GUI_SMOKE=1 quits after a short tick so the
     # launch can be verified headless (offscreen) without blocking.
     if os.environ.get("VIDEOOMATIC_GUI_SMOKE") == "1":
-        QTimer.singleShot(300, app.quit)
+        # Close the window (not just app.quit): closeEvent shuts down the
+        # media worker so the process exits cleanly.
+        QTimer.singleShot(300, window.close)
     return app.exec()
 
 
