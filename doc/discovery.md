@@ -98,7 +98,7 @@ video-o-matic/
 │   ├── analysis.py           # Full BGM analysis: BPM/beats/confidence/waveform/loudness (FR-E13)
 │   ├── mix_planner.py        # SelectedClipRange + BGM beat snap + time-based fallback (FR-E16)
 │   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
-│   ├── encoder.py            # FFmpeg pipe with VideoToolbox + software fallback
+│   ├── encoder.py            # rawvideo pipe → host codec + AAC, atomic publish, hw fallback (FR-E08)
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
 │   ├── renderer.py           # Director: orchestrates full pipeline
 │   ├── cli.py                # argparse CLI entry point
@@ -468,7 +468,7 @@ Phase 3 ─── composer.py ────────────────�
 Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
 Phase 4b ── analysis.py + mix_planner.py ─ BGM analysis (FR-E13) + beat-snap planning (FR-E16)
 Phase 5 ─── audio.py ───────────────────── master mix float32 48k: BGM/VO + ducking, -14 LUFS, -1 dBTP
-Phase 6 ─── encoder.py + formats.py ────── FFmpeg encoding + export profiles
+Phase 6 ─── encoder.py + formats.py ────── rawvideo → codec + AAC, publish atómico, fallback software
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point
 Phase 9 ─── Integration test ───────────── end-to-end with sample videos
@@ -558,7 +558,12 @@ def atomic_write(path: str, data: dict) -> None:
 # - Preflight VideoToolbox availability
 # - Open FFmpeg subprocess with stdin pipe
 # - Write raw BGR frames as ffmpeg rawvideo
-# - On failure, retry with libx264 software encoder
+# - Resolve the requested codec through hardware.py and retry with the
+#   matching software family (libx264/libx265) on failure
+# - Encode yuv420p with even dimensions for broad playback compatibility
+# - Treat generated video as the authoritative clock: pad short master audio
+#   and trim long master audio to the rendered frame duration
+# - Publish only after FFmpeg exits successfully, fsyncs, and closes
 ```
 
 ### Pattern D: Two-frame preview queue

@@ -94,6 +94,11 @@ class TestResolveCodec(unittest.TestCase):
         self.assertEqual(resolve_codec("hevc_videotoolbox", "windows", encoders),
                          "hevc_nvenc")
 
+    def test_x265_preference_keeps_hevc_family(self):
+        encoders = {"hevc_nvenc", "libx264"}
+        self.assertEqual(resolve_codec("libx265", "windows", encoders),
+                         "hevc_nvenc")
+
     def test_explicit_available_codec_kept(self):
         self.assertEqual(resolve_codec("libx264", "windows", {"libx264"}), "libx264")
 

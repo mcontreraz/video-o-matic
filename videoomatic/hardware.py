@@ -232,7 +232,7 @@ def resolve_codec(preferred: str, platform: str, encoders: set[str]) -> str:
     """
     if preferred in encoders:
         return preferred
-    prefer_hevc = "hevc" in preferred
+    prefer_hevc = "hevc" in preferred.lower() or "265" in preferred
     codec, _ = _pick_codec(platform, encoders, prefer_hevc=prefer_hevc)
     return codec
 
