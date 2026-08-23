@@ -93,7 +93,7 @@ video-o-matic/
 │   ├── clip_analysis.py      # Sparse clip metrics + usable range selection (ADR-0004)
 │   ├── composer.py           # Frame-by-frame clip sequencing + transitions
 │   ├── overlays.py           # Per-frame text + floating PNG overlays, WYSIWYG (ADR-0006)
-│   ├── audio.py              # Voice-over mixing, ducking, normalization
+│   ├── audio.py              # Master mix float32 48k: BGM/VO+ducking, -14 LUFS, -1 dBTP (FR-E07)
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → BeatInfo (compat)
 │   ├── analysis.py           # Full BGM analysis: BPM/beats/confidence/waveform/loudness (FR-E13)
 │   ├── mix_planner.py        # SelectedClipRange + BGM beat snap + time-based fallback (FR-E16)
@@ -467,7 +467,7 @@ Phase 2b ── bpm.py ───────────────────
 Phase 3 ─── composer.py ────────────────── clip sequencing + transitions
 Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
 Phase 4b ── analysis.py + mix_planner.py ─ BGM analysis (FR-E13) + beat-snap planning (FR-E16)
-Phase 5 ─── audio.py ───────────────────── voice-over mixing + ducking
+Phase 5 ─── audio.py ───────────────────── master mix float32 48k: BGM/VO + ducking, -14 LUFS, -1 dBTP
 Phase 6 ─── encoder.py + formats.py ────── FFmpeg encoding + export profiles
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point
