@@ -43,9 +43,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("project_json")
     p_val.add_argument("--no-probe", action="store_true", help="skip ffprobe of sources")
 
-    p_an = sub.add_parser("analyze", help="detect BPM and beat times of an audio file")
+    p_an = sub.add_parser("analyze", help="analyze a background-music track (BPM, beats, loudness)")
     p_an.add_argument("audio")
     p_an.add_argument("--json", action="store_true", help="print machine-readable output")
+    p_an.add_argument("--cache-dir", help="directory for the deterministic analysis cache")
 
     sub.add_parser("doctor", help="report detected hardware / render capabilities")
 
@@ -134,11 +135,18 @@ def _cmd_validate(args) -> int:
 
 
 def _cmd_doctor(args) -> int:
+    from .analysis import backend_available, backend_signature
     from .hardware import detect, ffmpeg_encoders, ffmpeg_hwaccels
 
     caps = detect()
     print(f"video-o-matic {__version__} — hardware doctor")
     print(caps.summary())
+    backend, version = backend_signature()
+    if backend == "none":
+        print("  analysis backend: NONE — install librosa (preferred) or aubio "
+              "for BPM/beat detection")
+    else:
+        print(f"  analysis backend: {backend} {version}")
     encoders = sorted(e for e in ffmpeg_encoders() if "264" in e or "265" in e)
     hwaccels = sorted(ffmpeg_hwaccels())
     if encoders:
@@ -152,22 +160,27 @@ def _cmd_doctor(args) -> int:
 
 
 def _cmd_analyze(args) -> int:
+    from .analysis import analyze_audio
+    from .persistence import audio_analysis_to_dict
+
     try:
-        info = detect_beat_info(args.audio)
+        analysis = analyze_audio(args.audio, cache_dir=args.cache_dir)
     except (FileNotFoundError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
     if args.json:
-        print(json.dumps({
-            "bpm": info.bpm,
-            "beats": list(info.beats_sec),
-            "downbeats": list(info.downbeats_sec),
-            "bars": info.bars,
-        }, indent=2))
+        print(json.dumps(audio_analysis_to_dict(analysis), indent=2))
     else:
-        print(f"BPM: {info.bpm:.2f}")
-        print(f"beats: {len(info.beats_sec)} (first: {', '.join(f'{b:.2f}s' for b in info.beats_sec[:8])} ...)")
-        print(f"downbeats (bar starts): {len(info.downbeats_sec)}")
+        bpm = f"{analysis.bpm:.2f}" if analysis.bpm is not None else "n/a"
+        lufs = f"{analysis.integrated_lufs:.1f} LUFS" if analysis.integrated_lufs is not None else "n/a"
+        peak = f"{analysis.true_peak_dbtp:.1f} dBTP" if analysis.true_peak_dbtp is not None else "n/a"
+        print(f"BPM: {bpm}  (confidence {analysis.tempo_confidence:.2f})")
+        print(f"beats: {len(analysis.beats_sec)}  "
+              f"(first: {', '.join(f'{b:.2f}s' for b in analysis.beats_sec[:8])} ...)")
+        print(f"loudness: {lufs} integrated / {peak} true peak")
+        print(f"audible: {analysis.audible_start_sec:.2f}s → {analysis.audible_end_sec:.2f}s")
+        print(f"waveform: {len(analysis.waveform)} points")
+        print(f"backend: {analysis.backend} {analysis.backend_version}")
     return EXIT_OK
 
 
