@@ -152,6 +152,19 @@ def _crossfade_gain_expr(lead_window: tuple[float, float] | None,
     return expr
 
 
+def _bounded_vo_fades(duration_sec: float, fade_in_sec: float,
+                      fade_out_sec: float) -> tuple[float, float]:
+    """Fit both VO edge fades inside the clip without overlapping them."""
+    fade_in = min(max(fade_in_sec, 0.0), duration_sec)
+    fade_out = min(max(fade_out_sec, 0.0), duration_sec)
+    combined = fade_in + fade_out
+    if combined > duration_sec and combined > 0:
+        scale = duration_sec / combined
+        fade_in *= scale
+        fade_out *= scale
+    return fade_in, fade_out
+
+
 def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
                    ranges: Sequence[SelectedClipRange]) -> None:
     """Render the pre-normalization mix to a temp float32 PCM WAV."""
@@ -263,21 +276,23 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     if intro_path is not None:
         dur = _probe_any_duration(intro_path)
         src = add_input(intro_path)
-        d_in = min(fade_in, dur)
+        d_in, d_out = _bounded_vo_fades(dur, fade_in, fade_out)
         filters.append(f"{src}aresample={SAMPLE_RATE},"
                        f"aformat=channel_layouts=stereo,"
-                       f"afade=t=in:st=0:d={d_in:.6f}[vo0]")
+                       f"afade=t=in:st=0:d={d_in:.6f},"
+                       f"afade=t=out:st={dur - d_out:.6f}:d={d_out:.6f}[vo0]")
         vo_inputs.append("[vo0]")
         vo_windows.append((0.0, dur))
     if outro_path is not None:
         dur = _probe_any_duration(outro_path)
         src = add_input(outro_path)
         delay_ms = max(0, int(round((total_sec - dur) * 1000)))
-        d_out = min(fade_out, dur)
+        d_in, d_out = _bounded_vo_fades(dur, fade_in, fade_out)
         filters.append(f"{src}aresample={SAMPLE_RATE},"
                        f"aformat=channel_layouts=stereo,"
-                       f"adelay={delay_ms}|{delay_ms},"
-                       f"afade=t=out:st={max(0.0, dur - d_out):.6f}:d={d_out:.6f}[vo1]")
+                       f"afade=t=in:st=0:d={d_in:.6f},"
+                       f"afade=t=out:st={dur - d_out:.6f}:d={d_out:.6f},"
+                       f"adelay={delay_ms}|{delay_ms}[vo1]")
         vo_inputs.append("[vo1]")
         vo_windows.append((max(0.0, total_sec - dur), total_sec))
 
@@ -335,8 +350,12 @@ def _loudnorm_apply(src: Path, dst: Path, measured: dict,
 def _validate_published(path: Path, expected_sec: float) -> None:
     """ffprobe the candidate output and fsync before the atomic replace."""
     duration = _probe_wav(path)
-    if duration is None or duration <= 0:
-        raise RuntimeError(f"master validation failed: {path}")
+    tolerance = 1.0 / SAMPLE_RATE
+    if (duration is None or duration <= 0
+            or abs(duration - expected_sec) > tolerance):
+        raise RuntimeError(
+            f"master validation failed: duration={duration!r}, "
+            f"expected={expected_sec:.6f}: {path}")
     with open(path, "rb") as handle:
         os.fsync(handle.fileno())
 

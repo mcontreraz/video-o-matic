@@ -13,6 +13,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 import numpy as np
@@ -327,19 +328,28 @@ class TestAudioMix(unittest.TestCase):
         y = load_mono(out)
         self.assertAlmostEqual(float(np.max(np.abs(y))), 0.0, places=6)
 
-    def test_vo_fades_applied(self):
-        # PR #14 review: fade_in_ms/fade_out_ms del VO se aplican (envuelven
-        # la entrada/salida en vez de cortes abruptos).
+    def test_vo_fades_wrap_both_edges_of_intro_and_outro(self):
+        # Ambos fades envuelven CADA locución. En particular, el outro debe
+        # aplicar los fades antes de adelay para que sus tiempos sean locales.
         vo = VoiceOverConfig(intro_path=str(self.dir / "intro.wav"),
-                             fade_in_ms=200, fade_out_ms=200)
-        project = make_project((self.dir / "clip440.mp4", 3.0, {}), vo=vo)
+                             outro_path=str(self.dir / "outro.wav"),
+                             fade_in_ms=100, fade_out_ms=100)
+        project = make_project((self.dir / "silent.mp4", 2.0, {}), vo=vo)
         out = self.dir / "master_fades.wav"
         mix_master_audio(project, str(out))
         y = load_mono(out)
-        w = int(0.05 * SR)
-        early = float(np.sqrt(np.mean(y[int(0.02 * SR):int(0.02 * SR) + w] ** 2)))
-        full = float(np.sqrt(np.mean(y[int(0.3 * SR):int(0.3 * SR) + w] ** 2)))
-        self.assertLess(early, full * 0.5)      # rampa de entrada en curso
+        w = int(0.03 * SR)
+
+        def peak(at: float, freq: float) -> float:
+            start = int(at * SR)
+            return band_peak(y[start:start + w], freq)
+
+        intro_mid = peak(0.23, 330.0)
+        self.assertLess(peak(0.01, 330.0), intro_mid * 0.5)
+        self.assertLess(peak(0.46, 330.0), intro_mid * 0.5)
+        outro_mid = peak(1.73, 880.0)
+        self.assertLess(peak(1.51, 880.0), outro_mid * 0.5)
+        self.assertLess(peak(1.96, 880.0), outro_mid * 0.5)
 
     def test_atomic_publish_no_tmp_left(self):
         # PR #14 review: la salida se publica atómicamente (.tmp → rename);
@@ -349,6 +359,23 @@ class TestAudioMix(unittest.TestCase):
         mix_master_audio(project, str(out))
         leftovers = [p.name for p in self.dir.iterdir() if ".tmp" in p.name]
         self.assertEqual(leftovers, [])
+
+    def test_truncated_candidate_preserves_previous_master(self):
+        project = make_project((self.dir / "clip440.mp4", 3.0, {}))
+        out = self.dir / "master_previous.wav"
+        previous = b"PREVIOUS-MASTER"
+        out.write_bytes(previous)
+
+        def write_short_candidate(_src, dst, *_args):
+            import shutil
+            shutil.copyfile(self.dir / "intro.wav", dst)  # 0.5 s, expected 3 s
+
+        with mock.patch("videoomatic.audio._loudnorm_apply",
+                        side_effect=write_short_candidate):
+            with self.assertRaisesRegex(RuntimeError, "duration"):
+                mix_master_audio(project, str(out))
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertFalse(out.with_suffix(".wav.tmp").exists())
 
     def test_vo_intro_at_start(self):
         vo = VoiceOverConfig(intro_path=str(self.dir / "intro.wav"))
