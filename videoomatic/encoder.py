@@ -19,7 +19,6 @@ import subprocess
 from pathlib import Path
 
 FFMPEG_TIMEOUT_SEC = 30
-SOFTWARE_CODEC = "libx264"
 
 
 def preflight_videotoolbox() -> bool:
@@ -67,9 +66,12 @@ def _ffmpeg_command(out_tmp: Path, *, width: int, height: int, fps: int,
         cmd += ["-i", audio_wav]
     cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{width}x{height}", "-r", str(fps), "-i", "-"]
-    cmd += ["-c:v", codec, "-b:v", bitrate]
+    cmd += ["-c:v", codec, "-b:v", bitrate, "-pix_fmt", "yuv420p"]
     if audio_wav is not None:
-        cmd += ["-c:a", audio_codec, "-b:a", audio_bitrate]
+        # Video is the render clock. Pad short audio and trim long audio so the
+        # muxed file never ends before/after the generated frame sequence.
+        cmd += ["-c:a", audio_codec, "-b:a", audio_bitrate,
+                "-af", "apad", "-shortest"]
     # -f mp4 is explicit: the .tmp sibling has no mp4 extension, so ffmpeg
     # must not guess the muxer from the filename (it would exit instantly).
     cmd += ["-movflags", "+faststart", "-f", "mp4", str(out_tmp)]
@@ -88,6 +90,10 @@ class FrameWriter:
                  fps: int, codec: str, bitrate: str = "12M",
                  audio_wav: str | None = None, audio_codec: str = "aac",
                  audio_bitrate: str = "192k"):
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError("width and height must be positive even integers")
+        if fps <= 0:
+            raise ValueError("fps must be a positive integer")
         self.out_path = Path(out_path)
         self.tmp_path = self.out_path.with_suffix(self.out_path.suffix + ".tmp")
         self.width, self.height, self.fps = width, height, fps
@@ -99,59 +105,89 @@ class FrameWriter:
                                       stdout=subprocess.DEVNULL,
                                       stderr=subprocess.PIPE)
         self._closed = False
+        self._succeeded = False
+        self._cancelled = False
+        self._error: str | None = None
         self._published = False
 
     def write(self, frame) -> None:
         """Feed one BGR uint8 frame (exact profile size) to the encoder."""
         if self._closed:
             raise RuntimeError("FrameWriter.write after close")
-        expected = self.width * self.height * 3
-        data = frame.tobytes()
-        if len(data) != expected:
+        import numpy as np
+
+        array = np.asarray(frame)
+        expected_shape = (self.height, self.width, 3)
+        if array.shape != expected_shape or array.dtype != np.uint8:
             raise ValueError(
-                f"frame has {len(data)} bytes, expected {expected} "
-                f"({self.width}x{self.height} bgr24)")
+                f"frame must be uint8 BGR with shape {expected_shape}; "
+                f"got shape={array.shape}, dtype={array.dtype}")
+        data = array.tobytes()
         self._proc.stdin.write(data)  # type: ignore[union-attr]
 
     def close(self) -> None:
         """Finish the pipe and wait for FFmpeg; raises on encode failure."""
         if self._closed:
+            if self._error is not None:
+                raise RuntimeError(self._error)
             return
         self._closed = True
-        self._proc.stdin.close()  # type: ignore[union-attr]
-        stderr = self._proc.stderr.read().decode("utf-8", "replace")  # type: ignore[union-attr]
-        self._proc.stderr.close()  # type: ignore[union-attr]
-        returncode = self._proc.wait(timeout=FFMPEG_TIMEOUT_SEC)
-        if returncode != 0:
-            raise RuntimeError(f"ffmpeg encode failed ({returncode}): {stderr[-800:]}")
-        with open(self.tmp_path, "rb") as handle:
-            os.fsync(handle.fileno())   # durable before the atomic rename
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+                self._proc.stdin = None
+            try:
+                _, stderr_bytes = self._proc.communicate(
+                    timeout=FFMPEG_TIMEOUT_SEC)
+            except subprocess.TimeoutExpired as exc:
+                self._proc.kill()
+                _, stderr_bytes = self._proc.communicate()
+                stderr = stderr_bytes.decode("utf-8", "replace")
+                raise RuntimeError(
+                    f"ffmpeg encode timed out: {stderr[-800:]}") from exc
+            stderr = stderr_bytes.decode("utf-8", "replace")
+            if self._proc.returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg encode failed ({self._proc.returncode}): "
+                    f"{stderr[-800:]}")
+            if not self.tmp_path.is_file() or self.tmp_path.stat().st_size == 0:
+                raise RuntimeError("ffmpeg completed without producing media")
+            with open(self.tmp_path, "rb") as handle:
+                os.fsync(handle.fileno())
+            self._succeeded = True
+        except Exception as exc:
+            self._error = str(exc)
+            self.tmp_path.unlink(missing_ok=True)
+            raise
 
     def cancel(self) -> None:
         """Best-effort abort: kill FFmpeg and remove the `.tmp` (E5-3)."""
-        if not self._closed:
-            self._closed = True
-            if self._proc.poll() is None:
-                self._proc.kill()
+        self._closed = True
+        self._cancelled = True
+        if self._proc.poll() is None:
+            self._proc.kill()
+            try:
+                self._proc.communicate(timeout=FFMPEG_TIMEOUT_SEC)
+            except subprocess.TimeoutExpired:  # pragma: no cover
+                pass
+        for stream in (self._proc.stdin, self._proc.stderr):
+            if stream is not None:
                 try:
-                    self._proc.wait(timeout=FFMPEG_TIMEOUT_SEC)
-                except subprocess.TimeoutExpired:  # pragma: no cover
+                    stream.close()
+                except (OSError, ValueError):  # pragma: no cover
                     pass
-            for stream in (self._proc.stdin, self._proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:  # pragma: no cover
-                        pass
-        if self.tmp_path.exists():
-            self.tmp_path.unlink(missing_ok=True)
+        self.tmp_path.unlink(missing_ok=True)
 
     def publish(self) -> str | None:
         """Atomically move the `.tmp` over the destination; returns the path."""
         if self._published:
             return str(self.out_path)
+        if not self._closed:
+            raise RuntimeError("FrameWriter.publish before close")
+        if not self._succeeded:
+            return None
         if not self.tmp_path.exists():
-            return None                        # cancelled or never finished
+            raise RuntimeError("completed encode has no temporary media")
         self.tmp_path.replace(self.out_path)   # atomic on POSIX/NTFS
         self._published = True
         return str(self.out_path)
@@ -161,9 +197,19 @@ class FrameWriter:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is None:
-            self.close()
+            try:
+                self.close()
+            except Exception:
+                self.cancel()
+                raise
         else:
             self.cancel()
+
+
+def _software_fallback(codec: str) -> str:
+    """Return the software encoder in the same codec family."""
+    lowered = codec.lower()
+    return "libx265" if "hevc" in lowered or "265" in lowered else "libx264"
 
 
 def encode_frames(
@@ -194,11 +240,18 @@ def encode_frames(
     Publishes atomically (`.tmp` → rename): a failed run leaves no `.tmp` and
     the previous output untouched (E5-3).
     """
-    from .hardware import detect
+    from .hardware import detect, ffmpeg_encoders, resolve_codec
+
+    if audio_wav is not None and not Path(audio_wav).is_file():
+        raise FileNotFoundError(audio_wav)
+    if not callable(frames) and iter(frames) is frames:
+        raise TypeError(
+            "frames must be a callable or re-iterable sequence for retry")
 
     caps = detect()
-    codec = codec or caps.encode_codec
-    software = caps.software_fallback
+    requested_codec = codec or caps.encode_codec
+    codec = resolve_codec(requested_codec, caps.platform, ffmpeg_encoders())
+    software = _software_fallback(requested_codec)
     attempt = 0
 
     while True:

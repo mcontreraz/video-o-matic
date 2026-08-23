@@ -518,7 +518,12 @@ def atomic_write(path: str, data: dict) -> None:
 # - Preflight VideoToolbox availability
 # - Open FFmpeg subprocess with stdin pipe
 # - Write raw BGR frames as ffmpeg rawvideo
-# - On failure, retry with libx264 software encoder
+# - Resolve the requested codec through hardware.py and retry with the
+#   matching software family (libx264/libx265) on failure
+# - Encode yuv420p with even dimensions for broad playback compatibility
+# - Treat generated video as the authoritative clock: pad short master audio
+#   and trim long master audio to the rendered frame duration
+# - Publish only after FFmpeg exits successfully, fsyncs, and closes
 ```
 
 ### Pattern D: Two-frame preview queue
