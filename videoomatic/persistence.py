@@ -516,6 +516,7 @@ def mix_plan_to_dict(plan) -> JSON:
         "sync_source": plan.sync_source,
         "confidence": plan.confidence,
         "bpm": plan.bpm,
+        "ranges": [selected_clip_range_to_dict(r) for r in plan.ranges],
         "notes": list(plan.notes),
     }
 
@@ -538,5 +539,7 @@ def mix_plan_from_dict(data: JSON):
         sync_source=str(data.get("sync_source", "time-based")),
         confidence=float(data.get("confidence", 0.0)),
         bpm=data.get("bpm"),
+        ranges=tuple(selected_clip_range_from_dict(r)
+                     for r in data.get("ranges", ())),
         notes=tuple(data.get("notes", ())),
     )

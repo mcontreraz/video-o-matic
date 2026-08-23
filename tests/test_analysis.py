@@ -58,6 +58,19 @@ def make_sine(path: Path, duration_sec: float = 3.0, sr: int = 22050) -> None:
         w.writeframes((y * 32767).astype(np.int16).tobytes())
 
 
+def make_tone(path: Path, freq: float, duration_sec: float, sr: int = 48000) -> None:
+    """Fixed-frequency PCM WAV (deterministic size for in-place swap tests)."""
+    import wave
+
+    t = np.arange(int(sr * duration_sec)) / sr
+    y = 0.5 * np.sin(2 * np.pi * freq * t)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((y * 32767).astype(np.int16).tobytes())
+
+
 class TestTempoConfidence(unittest.TestCase):
     def test_perfect_grid_scores_high(self):
         beats = tuple(round(i * 0.5, 3) for i in range(1, 21))
@@ -91,8 +104,40 @@ class TestWaveformEnvelope(unittest.TestCase):
 
     def test_fewer_samples_than_buckets(self):
         env = waveform_envelope([0.1, 0.2], points=512)
-        self.assertLessEqual(len(env), 512)
+        self.assertEqual(len(env), 2)               # one bucket per sample
         self.assertTrue(all(0.0 <= v <= 1.0 for v in env))
+
+    def test_more_samples_than_buckets_caps_at_points(self):
+        # PR #13 review: floor-division never exceeds the contract limit.
+        self.assertEqual(len(waveform_envelope([1.0] * 700, points=512)), 512)
+        self.assertEqual(len(waveform_envelope([1.0] * 70000, points=512)), 512)
+        self.assertEqual(len(waveform_envelope([1.0] * 1024, points=512)), 512)
+
+
+class TestBackendSignature(unittest.TestCase):
+    def test_broken_backend_not_announced_by_shallow_import(self):
+        # PR #13 review: an importable-but-broken librosa (numba runtime
+        # failure on 3.14) must NOT be announced as available.
+        import unittest.mock as mock
+
+        import videoomatic.analysis as analysis
+
+        class BrokenLibrosa:
+            __version__ = "9.9.9"
+
+            def load(self, *args, **kwargs):
+                raise RuntimeError("cannot cache function ... no locator available")
+
+            def util(self):
+                raise AssertionError("must not reach example_audio_file")
+
+        analysis.backend_signature.cache_clear()
+        try:
+            with mock.patch.dict("sys.modules", {"librosa": BrokenLibrosa()}):
+                backend, _ = analysis.backend_signature()
+            self.assertNotEqual(backend, "librosa")
+        finally:
+            analysis.backend_signature.cache_clear()
 
 
 class TestProbeLoudness(unittest.TestCase):
@@ -180,6 +225,38 @@ class TestAnalyzeAudio(unittest.TestCase):
             cache_file.write_text("{not json")
             fresh = analyze_audio(self.clicks, cache_dir=tmp)   # recomputes
             self.assertIsNotNone(fresh.bpm)
+
+    def test_in_place_content_replacement_invalidates_cache(self):
+        # PR #13 review: the fingerprint is CONTENT, not path/size/mtime.
+        # Regenerate the same path with a different tone (identical size) and
+        # restore mtime → the fingerprint must change and the cache miss.
+        import os as _os
+
+        src = self.dir / "swap.wav"
+        make_tone(src, 300.0, 2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            first = analyze_audio(src, cache_dir=tmp)
+            stat_before = src.stat()
+            make_tone(src, 400.0, 2.0)                       # same size, new content
+            _os.utime(src, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+            second = analyze_audio(src, cache_dir=tmp)
+            self.assertEqual(src.stat().st_size, stat_before.st_size)
+            self.assertEqual(src.stat().st_mtime_ns, stat_before.st_mtime_ns)
+            self.assertNotEqual(first.source_fingerprint, second.source_fingerprint)
+            self.assertEqual(len(os.listdir(tmp)), 2)        # two cache entries
+
+    def test_runtime_detection_failure_degrades_not_crashes(self):
+        # PR #13 review: backend importable but detection raises at runtime →
+        # low-confidence analysis, never a hard crash.
+        import unittest.mock as mock
+
+        with mock.patch("videoomatic.analysis.detect_beat_info",
+                        side_effect=RuntimeError("numba: cannot cache function")):
+            analysis = analyze_audio(self.clicks)
+        analysis.validate()
+        self.assertIsNone(analysis.bpm)
+        self.assertEqual(analysis.tempo_confidence, 0.0)
+        self.assertEqual(analysis.beats_sec, ())
 
     def test_sine_low_confidence_never_fabricated(self):
         path = self.dir / "sine.wav"

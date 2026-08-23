@@ -12,6 +12,7 @@ entry from another backend or version is never reused.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -27,7 +28,8 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-1"   # bump when the analysis schema/semantics change
+ANALYSIS_VERSION = "e-2"   # bump when the analysis schema/semantics change
+                           # e-2: content-hash fingerprint (PR #13 review)
 
 WAVEFORM_POINTS = 512      # envelope buckets for the UI
 
@@ -38,13 +40,34 @@ _SIL_START = re.compile(r"silence_start:\s+([\d.]+)")
 _SIL_END = re.compile(r"silence_end:\s+([\d.]+)")
 
 
+@functools.lru_cache(maxsize=1)
 def backend_signature() -> tuple[str, str]:
-    """(backend, version) known *before* running detection (FR-E19 key)."""
+    """(backend, version) that is **installed AND usable at runtime** (FR-E19).
+
+    Not a shallow import (PR #13 review): a tiny real `librosa.load` smoke run
+    (a self-generated 50 ms WAV resampled to 8 kHz) exercises the numba JIT
+    path. On Python 3.14 an importable-but-broken librosa (numba "no locator
+    available" cache failure) is therefore reported as unavailable and aubio
+    becomes the fallback — availability is never announced from `import` alone.
+    aubio is a C extension: a successful import is a sufficient check.
+    """
     try:
+        import tempfile
+        import wave
+
+        import numpy as np  # lazy: AGENTS.md import rule
         import librosa  # lazy: AGENTS.md import rule
 
+        samples = np.zeros(int(0.05 * 22050), dtype=np.int16)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+            with wave.open(tmp.name, "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(22050)
+                handle.writeframes(samples.tobytes())
+            librosa.load(tmp.name, sr=8000, mono=True)   # forces the resample JIT
         return "librosa", str(getattr(librosa, "__version__", "?"))
-    except ImportError:
+    except Exception:
         pass
     try:
         import aubio  # lazy: AGENTS.md import rule
@@ -59,10 +82,16 @@ def backend_available() -> bool:
 
 
 def _fast_fingerprint(path: Path) -> str:
-    """Cheap identity fingerprint: resolved path + size + mtime_ns (FR-E19)."""
-    stat = path.stat()
-    raw = f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
-    return hashlib.sha256(raw.encode()).hexdigest()
+    """Content fingerprint: streaming sha256 of the file bytes (FR-E19).
+
+    Path/size/mtime are NOT identity (PR #13 review): an in-place replacement
+    with the same size and restored mtime must invalidate the cache.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _cache_path(cache_dir: Path, fingerprint: str) -> Path:
@@ -175,16 +204,24 @@ def tempo_confidence(beats: tuple[float, ...]) -> float:
 
 
 def waveform_envelope(y, points: int = WAVEFORM_POINTS) -> tuple[float, ...]:
-    """Downsampled |amplitude| envelope normalized to [0, 1] (UI waveform)."""
+    """Downsampled |amplitude| envelope normalized to [0, 1] (UI waveform).
+
+    Always returns **exactly `min(n, points)`** buckets (PR #13 review): when
+    the signal has more samples than `points`, they are packed into `points`
+    max-|amplitude| buckets; a shorter signal yields one bucket per sample.
+    """
     import numpy as np  # lazy: AGENTS.md import rule
 
     y = np.asarray(y, dtype=np.float32)
     n = len(y)
     if n == 0:
         return ()
-    seg = max(1, n // points)
-    usable = n // seg * seg
-    envelope = abs(y[:usable]).reshape(-1, seg).max(axis=1)
+    if n <= points:
+        envelope = np.abs(y)
+    else:
+        seg = n // points
+        usable = seg * points
+        envelope = np.abs(y[:usable]).reshape(points, seg).max(axis=1)
     peak = envelope.max() if len(envelope) else 0.0
     if peak > 0:
         envelope = envelope / peak
@@ -192,13 +229,17 @@ def waveform_envelope(y, points: int = WAVEFORM_POINTS) -> tuple[float, ...]:
 
 
 def _load_wave(path: Path, sr: int | None) -> "list[float]":
-    """Mono float waveform via librosa (aubio fallback for the aubio-only case)."""
+    """Mono float waveform via librosa (aubio fallback for the aubio-only case).
+
+    Any runtime backend failure (e.g. numba JIT errors on Python 3.14) falls
+    back instead of crashing — the waveform is best-effort (PR #13 review).
+    """
     try:
         import librosa  # lazy: AGENTS.md import rule
 
         y, _ = librosa.load(str(path), sr=sr, mono=True)
         return list(y)
-    except ImportError:
+    except Exception:
         pass
     try:
         import aubio  # lazy: AGENTS.md import rule
@@ -249,15 +290,22 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     if backend == "none":
         raise RuntimeError(DETECTION_HINT)
 
-    # BPM + real beat timestamps (librosa preferred; aubio fallback).
+    # BPM + real beat timestamps (librosa preferred; aubio fallback inside
+    # detect_beat_info). A backend that is importable but fails at runtime
+    # (e.g. numba JIT errors on Python 3.14) degrades to low confidence —
+    # never fabricated, never a hard crash (PR #13 review).
     bpm = None
     beats: tuple[float, ...] = ()
     confidence = 0.0
-    beat_info = detect_beat_info(path, sr, start_bpm=start_bpm, end_bpm=end_bpm)
-    if beat_info.bpm and beat_info.bpm > 0 and len(beat_info.beats_sec) >= 2:
-        bpm = beat_info.bpm
-        beats = beat_info.beats_sec
-        confidence = tempo_confidence(beats)
+    try:
+        beat_info = detect_beat_info(path, sr, start_bpm=start_bpm,
+                                     end_bpm=end_bpm)
+        if beat_info.bpm and beat_info.bpm > 0 and len(beat_info.beats_sec) >= 2:
+            bpm = beat_info.bpm
+            beats = beat_info.beats_sec
+            confidence = tempo_confidence(beats)
+    except Exception:
+        pass   # backend importable but unusable → low-confidence analysis
 
     waveform = waveform_envelope(_load_wave(path, sr))
     integrated_lufs, true_peak_dbtp = probe_loudness(path)

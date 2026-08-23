@@ -93,6 +93,25 @@ class TestSnapTimeline(unittest.TestCase):
         self.assertTrue(all(d > 0 for d in effective))
         self.assertTrue(any("snapped" in n for n in notes))
 
+    def test_beats_exhausted_no_zero_duration_cuts(self):
+        # PR #13 review: grid ends before the timeline → no zero-length cuts,
+        # total stays Σ durations (FR-E04).
+        starts, flags, effective, notes = snap_timeline(
+            [5.0, 3.0, 3.0], tuple(round(i * 0.5, 1) for i in range(1, 11)))
+        self.assertEqual(effective, [5.0, 3.0, 3.0])
+        self.assertAlmostEqual(sum(effective), 11.0)
+        self.assertTrue(all(d > 0 for d in effective))
+        self.assertTrue(any("feasible window" in n for n in notes))
+
+    def test_sparse_beat_after_total_uses_temporal_fallback(self):
+        # PR #13 review: the only beat lies beyond the total → fallback keeps
+        # [1, 1]; the old code returned [5, 0] (sum 5 ≠ 2, FR-E04 violation).
+        starts, flags, effective, notes = snap_timeline([1.0, 1.0], (5.0,))
+        self.assertEqual(effective, [1.0, 1.0])
+        self.assertAlmostEqual(sum(effective), 2.0)
+        self.assertFalse(any(flags))
+        self.assertTrue(any("feasible window" in n for n in notes))
+
 
 class TestPlanMix(unittest.TestCase):
     def test_no_bgm_time_based_fallback(self):
@@ -137,6 +156,36 @@ class TestPlanMix(unittest.TestCase):
         self.assertEqual(plan.total_duration_sec, 5.0)
         self.assertEqual([c.duration_sec for c in plan.cuts], [3.0, 2.0])
         self.assertEqual([c.start_sec for c in plan.cuts], [0.0, 3.0])
+
+    def test_ranges_persisted_in_full(self):
+        # PR #13 review: the FULL SelectedClipRange rides on the plan (start,
+        # candidate, score, reasons) so preview/render know which fragment to
+        # trim (FR-E26/SC-E24) — not just the effective duration.
+        ranges = (SelectedClipRange(clip_index=0, start_sec=30.0, duration_sec=3.0,
+                                    automatic=True, candidate_index=4, score=0.87,
+                                    reasons=("best-motion", "no-leadin")),)
+        plan = plan_mix(make_project(5.0, 3.0), None, ranges)
+        self.assertEqual(plan.ranges, tuple(ranges))
+        persisted = mix_plan_from_dict(mix_plan_to_dict(plan))
+        self.assertEqual(persisted.ranges, tuple(ranges))   # full object equality
+        r = persisted.ranges[0]
+        self.assertEqual(r.start_sec, 30.0)
+        self.assertEqual(r.candidate_index, 4)
+        self.assertAlmostEqual(r.score, 0.87)
+        self.assertEqual(r.reasons, ("best-motion", "no-leadin"))
+
+    def test_media_duration_carries_decodable_fragment(self):
+        # PR #13 review: a snap that EXTENDS the effective duration past the
+        # selected fragment (3.0 → 3.5) must not make the decoder ask for
+        # beyond-EOF frames — media_duration_sec stays the decodable 3.0 s.
+        analysis = make_analysis(beats=(0.0, 4.5, 6.0))   # cut 2 snaps 5.0 → 4.5
+        rng = SelectedClipRange(clip_index=1, start_sec=12.0, duration_sec=3.0,
+                                automatic=True)
+        plan = plan_mix(make_project(5.0, 3.0), analysis, [rng])
+        self.assertEqual(plan.cuts[0].media_duration_sec, 5.0)   # clip content
+        self.assertEqual(plan.cuts[1].media_duration_sec, 3.0)   # fragment
+        self.assertAlmostEqual(plan.cuts[1].duration_sec, 3.5)   # effective > media
+        self.assertAlmostEqual(plan.cuts[1].start_sec, 4.5)
 
     def test_effective_durations_default_to_clip(self):
         project = make_project(5.0, 3.0)

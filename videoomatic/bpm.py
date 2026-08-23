@@ -74,7 +74,10 @@ def detect_beat_info(
 
     try:
         return _detect_librosa(path, sr, start_bpm, end_bpm)
-    except ImportError:
+    except Exception:
+        # Any backend failure — ImportError, or a runtime error from an
+        # importable-but-broken librosa (e.g. numba JIT cache failures on
+        # Python 3.14) — falls through to aubio (PR #13 review).
         pass
 
     try:
