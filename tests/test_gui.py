@@ -3,7 +3,8 @@
 Covers: import-safety without Qt, offscreen launch, clip add/remove/reorder,
 project build + atomic save/load round-trip preserving unedited fields,
 shot-duration policy (ADR-0007), MVP-transition gating, validation-before-
-save, dirty-state protection, and the full-timeline scroll canvas.
+preview/save, dirty-state protection, analysis/probe generation guards,
+worker-safe close, and the full-timeline scroll canvas.
 """
 
 import os
@@ -95,7 +96,8 @@ class TestGuiShell(unittest.TestCase):
 
     def _add_sync(self, window, path: Path):
         """Add a clip synchronously (probe result delivered directly)."""
-        window._on_probe_result((str(path), None))
+        window._on_probe_result(
+            (window._project_generation, str(path), None))
 
     def test_offscreen_smoke_launch(self):
         env = dict(os.environ, VIDEOOMATIC_GUI_SMOKE="1")
@@ -249,6 +251,83 @@ class TestGuiShell(unittest.TestCase):
             saved = window._save_to(str(out))
         self.assertFalse(saved)
         self.assertFalse(out.exists())
+        window._worker.shutdown()
+
+    def test_validation_blocks_sequence_plan(self):
+        # Never leave a plausible-looking stale plan visible for invalid
+        # fades; preview and save use the same semantic gate.
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "bad-preview.mp4"))
+        self.assertIsNotNone(window.timeline.plan)
+        window._fade_in.setValue(4.0)
+        window._fade_out.setValue(4.0)
+        window._refresh_plan()
+        self.assertIsNone(window.timeline.plan)
+        self.assertIn("invalid project", window.timeline.error_message)
+        window._worker.shutdown()
+
+    def test_analysis_is_keyed_and_not_retried_on_every_refresh(self):
+        import unittest.mock as mock
+
+        window = self._window()
+        window._bgm_edit.setText("music-a.wav")
+        window._sync_check.setChecked(True)
+        window._debounce.stop()
+        project = window._build_project()
+        with mock.patch.object(window._worker, "submit_analysis") as submit:
+            window._maybe_run_analysis(project)
+            window._maybe_run_analysis(project)
+            self.assertEqual(submit.call_count, 1)
+            generation = window._analysis_generation
+            window._on_analysis_result((generation, (), None, "decoder error"))
+            window._maybe_run_analysis(project)
+            self.assertEqual(submit.call_count, 1)
+        self.assertEqual(window._analysis_failed_path, "music-a.wav")
+        window._worker.shutdown()
+
+    def test_new_bgm_never_uses_old_beat_cache(self):
+        import unittest.mock as mock
+
+        window = self._window()
+        window._analysis_path = "old.wav"
+        window._beats = (0.0, 0.5, 1.0)
+        window._bpm = 120.0
+        window._bgm_edit.setText("new.wav")
+        window._sync_check.setChecked(True)
+        window._debounce.stop()
+        with mock.patch.object(window._worker, "submit_analysis") as submit:
+            window._refresh_plan()
+        submit.assert_called_once_with(window._analysis_generation, "new.wav")
+        self.assertEqual(window.timeline.beats_sec, ())
+        self.assertIsNone(window.timeline.bpm)
+        window._worker.shutdown()
+
+    def test_stale_probe_cannot_cross_project_boundary(self):
+        window = self._window()
+        old_generation = window._project_generation
+        window._project_generation += 1       # New/Open happened meanwhile
+        window._on_probe_result(
+            (old_generation, str(self.dir / "old-project.mp4"), 60.0))
+        self.assertEqual(window._clips.count(), 0)
+        window._worker.shutdown()
+
+    def test_close_waits_asynchronously_for_media_worker(self):
+        import unittest.mock as mock
+
+        window = self._window()
+        event = mock.Mock()
+        with (mock.patch.object(window._worker, "request_shutdown") as stop,
+              mock.patch.object(window._worker, "isRunning", return_value=True)):
+            window.closeEvent(event)
+        stop.assert_called_once_with()
+        event.ignore.assert_called_once_with()
+        event.accept.assert_not_called()
+        self.assertTrue(window._closing)
+
+        finished_event = mock.Mock()
+        with mock.patch.object(window._worker, "isRunning", return_value=False):
+            window.closeEvent(finished_event)
+        finished_event.accept.assert_called_once_with()
         window._worker.shutdown()
 
     def test_dirty_state_cancel(self):

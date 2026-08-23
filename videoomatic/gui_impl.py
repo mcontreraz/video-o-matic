@@ -6,7 +6,7 @@ import time. Tests import `gui_impl` directly with `QT_QPA_PLATFORM=offscreen`.
 
 Product shell ahead of Phase H: project editing (clips add/reorder/remove,
 BGM, transition, text overlay, fades) with atomic save/load, and a
-**sequence preview** painted from the real `Director.plan()` (+ BGM beat grid
+**sequence plan** painted from the real `Director.plan()` (+ BGM beat grid
 from `analysis.analyze_audio`) — not sample data. Frame preview and the
 render worker arrive in Phase I-2 (they need T033 / `Director.render`).
 
@@ -97,6 +97,7 @@ class TimelineWidget(QWidget):
         self.beats_sec: tuple[float, ...] = ()
         self.downbeats_sec: tuple[float, ...] = ()
         self.bpm: float | None = None
+        self.error_message: str | None = None
         self.setMinimumHeight(180)
 
     def set_plan(self, plan, beats=(), downbeats=(), bpm=None):
@@ -104,10 +105,22 @@ class TimelineWidget(QWidget):
         self.beats_sec = tuple(beats)
         self.downbeats_sec = tuple(downbeats)
         self.bpm = bpm
+        self.error_message = None
         # Canvas sizes to the whole plan (PR #16 review): the horizontal
         # QScrollArea exposes every cut, not just the viewport width.
         total = plan.total_duration_sec if plan is not None else 0.0
         self.setMinimumWidth(int(total * PX_PER_SEC) + 40)
+        self.update()
+
+    def set_error(self, message: str):
+        """Show an explicit invalid-plan state instead of a stale preview."""
+        self.plan = None
+        self.project = None
+        self.beats_sec = ()
+        self.downbeats_sec = ()
+        self.bpm = None
+        self.error_message = message
+        self.setMinimumWidth(40)
         self.update()
 
     def _x(self, sec: float) -> int:
@@ -146,7 +159,8 @@ class TimelineWidget(QWidget):
         if plan is None:
             painter.setPen(QColor("#8c909f"))
             painter.drawText(12, _RULER_H + 40,
-                             "no plan — add clips to the project")
+                             self.error_message
+                             or "no plan — add clips to the project")
             return
 
         # ---- video lane: one block per cut ---------------------------- #
@@ -206,7 +220,7 @@ class MediaWorker(QThread):
     """
 
     analysis_done = Signal(object)   # (generation, beats, bpm, error)
-    probe_done = Signal(object)      # (path, media_duration | None)
+    probe_done = Signal(object)      # (generation, path, media_duration | None)
 
     def __init__(self):
         super().__init__()
@@ -216,13 +230,18 @@ class MediaWorker(QThread):
     def submit_analysis(self, generation: int, path: str):
         self._jobs.put({"kind": "analyze", "generation": generation, "path": path})
 
-    def submit_probe(self, path: str):
-        self._jobs.put({"kind": "probe", "path": path})
+    def submit_probe(self, generation: int, path: str):
+        self._jobs.put({"kind": "probe", "generation": generation,
+                        "path": path})
 
-    def shutdown(self):
+    def request_shutdown(self):
         self._stop.set()
         self._jobs.put({"kind": "stop"})
-        self.wait(2000)   # never destroy a still-running QThread (abort)
+
+    def shutdown(self):
+        """Synchronous teardown for tests; product close is asynchronous."""
+        self.request_shutdown()
+        self.wait()       # never return while QThread is still alive
 
     def run(self):
         while not self._stop.is_set():
@@ -242,15 +261,16 @@ class MediaWorker(QThread):
                             (generation, analysis.beats_sec, analysis.bpm, None))
                     else:
                         self.analysis_done.emit((generation, (), None, None))
-                except (RuntimeError, FileNotFoundError) as exc:
+                except Exception as exc:  # worker boundary: always report to Qt
                     self.analysis_done.emit((generation, (), None, str(exc)))
             elif job["kind"] == "probe":
                 try:
                     info = probe(job["path"])
                     media = info.duration_sec if info is not None else None
-                except (OSError, ValueError):
+                except Exception:  # worker boundary: unprobeable → fallback shot
                     media = None
-                self.probe_done.emit((job["path"], media))
+                self.probe_done.emit(
+                    (job["generation"], job["path"], media))
 
 
 class MainWindow(QMainWindow):
@@ -263,6 +283,11 @@ class MainWindow(QMainWindow):
         self._bpm: float | None = None
         self._analysis_generation = 0
         self._analysis_running = False
+        self._analysis_running_path: str | None = None
+        self._analysis_path: str | None = None
+        self._analysis_failed_path: str | None = None
+        self._project_generation = 0
+        self._closing = False
         self._transition_edited = False
         self._preserved_kind: str | None = None
         self._syncing = False
@@ -272,6 +297,7 @@ class MainWindow(QMainWindow):
         self._worker = MediaWorker()
         self._worker.analysis_done.connect(self._on_analysis_result)
         self._worker.probe_done.connect(self._on_probe_result)
+        self._worker.finished.connect(self._finish_close)
         self._worker.start()
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -339,24 +365,34 @@ class MainWindow(QMainWindow):
         if project.sources:
             shortest = min(c.duration_sec for c in project.sources)
             self._transition_dur.setMaximum(max(0.0, min(30.0, shortest - 1e-6)))
-        # Preview always renders (even the empty/invalid editor state): errors
-        # surface in the status bar, never as escaping exceptions. Strict
-        # semantic gating happens on SAVE (_save_to → modal validate).
+            # setMaximum may clamp the value and therefore change the project.
+            project = self._build_project()
+            if not self._validate_or_warn(project):
+                self.timeline.set_error(self.statusBar().currentMessage())
+                return
+        # The empty editor has a useful zero-length plan. Once it contains
+        # media, never paint a stale or semantically invalid plan.
         self._maybe_run_analysis(project)
+        analysis_current = self._analysis_path == project.background_music
+        beats = self._beats if analysis_current else ()
+        bpm = self._bpm if analysis_current else None
         profile = profile_by_name(DEFAULT_PROFILE)
         try:
             plan = Director(project, profile).plan(
-                BeatInfo(bpm=self._bpm or 0.0, beats_sec=self._beats,
+                BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
                          downbeats_sec=())
-                if (project.sync_to_bpm and self._beats) else None)
+                if (project.sync_to_bpm and beats) else None)
         except (ValidationError, ValueError) as exc:
-            self.statusBar().showMessage(f"cannot preview: {exc}", 8000)
+            message = f"cannot build sequence plan: {exc}"
+            self.statusBar().showMessage(message, 8000)
+            self.timeline.set_error(message)
             return
         self.timeline.project = project
-        self.timeline.set_plan(plan, beats=self._beats, bpm=self._bpm)
+        self.timeline.set_plan(plan, beats=beats, bpm=bpm)
         sync = ("BGM beats" if plan.bpm else
                 ("analyzing BGM…" if (project.sync_to_bpm
-                                      and self._analysis_running) else
+                                      and self._analysis_running_path
+                                      == project.background_music) else
                  ("sync requested (no beats)" if project.sync_to_bpm
                   else "time-based")))
         self.statusBar().showMessage(
@@ -368,27 +404,51 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # BGM analysis off the Qt thread (PR #16 review)
     # ------------------------------------------------------------------ #
+    def _invalidate_analysis(self):
+        """Invalidate beat data and make every in-flight result stale."""
+        self._analysis_generation += 1
+        self._analysis_running = False
+        self._analysis_running_path = None
+        self._analysis_path = None
+        self._analysis_failed_path = None
+        self._beats, self._bpm = (), None
+
     def _maybe_run_analysis(self, project: Project):
         wanted = (project.background_music if project.sync_to_bpm else None)
         if wanted is None:
-            self._analysis_running = False
-            self._beats, self._bpm = (), None
+            if (self._analysis_path is not None
+                    or self._analysis_running_path is not None
+                    or self._analysis_failed_path is not None):
+                self._invalidate_analysis()
             return
-        if self._beats and self._bpm and not self._analysis_running:
-            return                       # cache already warm for this BGM
-        self._analysis_running = True
+        if wanted in (self._analysis_path, self._analysis_running_path,
+                      self._analysis_failed_path):
+            return  # cached, already queued, or failed until the input changes
         self._analysis_generation += 1
+        self._analysis_running = True
+        self._analysis_running_path = wanted
+        self._analysis_failed_path = None
         self._worker.submit_analysis(self._analysis_generation, wanted)
 
     def _on_analysis_result(self, payload):
         generation, beats, bpm, error = payload
         if generation != self._analysis_generation:
             return                       # stale result — a newer request wins
+        analyzed_path = self._analysis_running_path
         self._analysis_running = False
+        self._analysis_running_path = None
         self._beats, self._bpm = tuple(beats), bpm
         if error:
-            self.statusBar().showMessage(f"BGM analysis failed: {error}", 8000)
+            self._analysis_path = None
+            self._analysis_failed_path = analyzed_path
+        else:
+            # Cache even a legitimate no-beats result; refreshing the form must
+            # not enqueue the same expensive analysis forever.
+            self._analysis_path = analyzed_path
+            self._analysis_failed_path = None
         self._refresh_plan()
+        if error:
+            self.statusBar().showMessage(f"BGM analysis failed: {error}", 8000)
 
     # ------------------------------------------------------------------ #
     # Clip list — probing off the Qt thread (PR #16 review)
@@ -396,11 +456,13 @@ class MainWindow(QMainWindow):
     def _add_clip_path(self, path: str):
         # Shot duration per ADR-0007 (`min(5, media)`); the media length comes
         # from the worker so the UI never blocks on ffprobe.
-        self._worker.submit_probe(path)
+        self._worker.submit_probe(self._project_generation, path)
         self._mark_dirty()
 
     def _on_probe_result(self, payload):
-        path, media = payload
+        generation, path, media = payload
+        if generation != self._project_generation or self._closing:
+            return
         clip = ClipConfig(source_path=path, duration_sec=shot_duration(media))
         self._clips.addItem(self._clips_model_item(clip))
         if media is None:
@@ -456,6 +518,8 @@ class MainWindow(QMainWindow):
             return False
         self.project = project
         self._path = path
+        self._project_generation += 1
+        self._invalidate_analysis()
         self._sync_ui_from_project()
         self._clear_dirty()
         self._refresh_plan()
@@ -477,12 +541,26 @@ class MainWindow(QMainWindow):
         return True                              # Discard
 
     def closeEvent(self, event):  # noqa: N802 (Qt naming)
-        if self._confirm_discard():
-            self._worker.shutdown()
-            self._worker.wait(2000)
-            event.accept()
-        else:
+        if not self._closing:
+            if not self._confirm_discard():
+                event.ignore()
+                return
+            self._closing = True
+            self._project_generation += 1
+            self._invalidate_analysis()
+            self._debounce.stop()
+            self.setEnabled(False)
+            self.statusBar().showMessage("closing after media worker finishes…")
+            self._worker.request_shutdown()
+        if self._worker.isRunning():
             event.ignore()
+        else:
+            event.accept()
+
+    def _finish_close(self):
+        """Finish an asynchronously deferred close once QThread has exited."""
+        if self._closing:
+            self.close()
 
     # ------------------------------------------------------------------ #
     # UI sync from the loaded project
@@ -508,6 +586,7 @@ class MainWindow(QMainWindow):
         if kind in MVP_TRANSITIONS:
             self._transition_kind.setCurrentIndex(list(MVP_TRANSITIONS).index(kind))
             self._preserved_kind = None
+            self._post_mvp_note.setText("")
         else:
             # Post-MVP kind (ADR-0007): preserved, not offered as working.
             self._transition_kind.setCurrentIndex(0)
@@ -689,7 +768,7 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(28)
         h = QHBoxLayout(header)
         h.setContentsMargins(8, 0, 8, 0)
-        title = QLabel("Sequence preview (plan)")
+        title = QLabel("Sequence plan · master WYSIWYG pending Director frames")
         title.setObjectName("trackHeader")
         h.addWidget(title)
         h.addStretch(1)
@@ -731,7 +810,8 @@ class MainWindow(QMainWindow):
             return
         self.project = new_project()
         self._path = None
-        self._beats, self._bpm = (), None
+        self._project_generation += 1
+        self._invalidate_analysis()
         self._sync_ui_from_project()
         self._clear_dirty()
         self._refresh_plan()
@@ -762,10 +842,10 @@ class MainWindow(QMainWindow):
             "", "Audio files (*.wav *.mp3 *.m4a *.ogg)")
         if path:
             self._bgm_edit.setText(path)
-            self._beats, self._bpm = (), None      # invalidate the warm cache
+            self._invalidate_analysis()
             self._on_change()
 
     def _clear_bgm(self):
         self._bgm_edit.clear()
-        self._beats, self._bpm = (), None
+        self._invalidate_analysis()
         self._on_change()
