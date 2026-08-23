@@ -99,7 +99,9 @@ class Director:
         if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
             beats = beat_info.beats_sec
         starts, snapped_flags, durations, notes = snap_timeline(
-            [c.duration_sec for c in project.sources], beats)
+            [c.duration_sec for c in project.sources], beats,
+            min_duration_sec=(project.transition.duration_sec
+                              if project.transition.kind != "cut" else 0.0))
 
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=durations[i],

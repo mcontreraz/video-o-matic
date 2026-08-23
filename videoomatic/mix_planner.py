@@ -45,8 +45,9 @@ class MixPlan:
 
 
 def snap_timeline(durations: Sequence[float],
-                  beats: Sequence[float]) -> tuple[list[float], list[bool],
-                                                   list[float], list[str]]:
+                  beats: Sequence[float], *,
+                  min_duration_sec: float = 0.0
+                  ) -> tuple[list[float], list[bool], list[float], list[str]]:
     """Snap sequential cut starts to `beats`, redistributing the deviation.
 
     Single snapping implementation shared with `Director.plan` (Phase C):
@@ -55,11 +56,11 @@ def snap_timeline(durations: Sequence[float],
       cut never snaps (moving it would create an initial gap and break
       sum(effective) == total).
     - Cut i's base is the previous *snapped* start + its content duration.
-      Only beats inside the **feasible window** `(starts[i−1], total)` are
-      candidates — a snap may never create a zero-length cut nor push the last
-      start past the total (FR-E04). When the grid does not cover the window,
-      the cut falls back to its temporal base, so the timeline stays exactly
-      Σ content durations (PR #13 review: beats exhausted/sparse).
+      Only beats inside a **feasible window** that reserves a positive duration
+      for every remaining cut are candidates. `min_duration_sec` additionally
+      keeps every cut longer than the transition window. When the grid does not
+      cover that window, the cut falls back to its temporal base, clamped to the
+      same feasible interval (PR #13 review: beats exhausted/sparse/far-ahead).
     - Effective duration of each cut = distance to the next snapped start; the
       last cut absorbs the residual — Σ effective == Σ content exactly
       (FR-E04, hallazgo #1). Holds/trims are recorded in `notes`.
@@ -70,14 +71,20 @@ def snap_timeline(durations: Sequence[float],
     starts: list[float] = []
     flags: list[bool] = []
     total = sum(durations)
+    count = len(durations)
+    quantum = 1e-4             # starts/effective durations are persisted at 4 dp
+    minimum = max(quantum, float(min_duration_sec) + quantum)
     base = 0.0
 
     for i, duration in enumerate(durations):
         start = base
         snapped = False
         if i > 0:
+            lower = round(starts[-1] + minimum, 4)
+            upper = round(total - minimum * (count - i), 4)
             if beats:
-                feasible = [b for b in beats if starts[-1] < b < total]
+                feasible = [round(b, 4) for b in beats
+                            if lower <= round(b, 4) <= upper]
                 if feasible:
                     snapped_time = min(feasible, key=lambda b: abs(b - start))
                     if abs(snapped_time - start) > 1e-6:
@@ -86,14 +93,13 @@ def snap_timeline(durations: Sequence[float],
                 else:
                     notes.append(
                         f"clip {i + 1}: no beat in feasible window "
-                        f"({starts[-1]:.2f}s, {total:.2f}s) — temporal fallback")
-            if start >= total:
-                # Holds from earlier snaps can push the content base past the
-                # total; clamp so the last cut keeps a positive duration.
-                start = total - 1e-4
+                        f"[{lower:.4f}s, {upper:.4f}s] — temporal fallback")
+            if start < lower or start > upper:
+                unclamped = start
+                start = min(max(start, lower), upper)
                 notes.append(
                     f"clip {i + 1}: temporal fallback clamped to {start:.2f}s "
-                    f"(content base {base:.2f}s past the total)")
+                    f"(content base {unclamped:.2f}s outside feasible window)")
         starts.append(round(start, 4))
         flags.append(snapped)
         if snapped:
@@ -102,12 +108,8 @@ def snap_timeline(durations: Sequence[float],
 
     effective = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
     last = total - starts[-1]
-    if last < 0:
-        # Defensive: the feasible window already guarantees starts[-1] < total.
-        notes.append(
-            f"clip {len(starts)}: duration clamped to 0 "
-            f"(snap pushed start past the total)")
-        last = 0.0
+    if last <= 0:
+        raise ValueError("snap timeline cannot represent positive cut durations")
     effective.append(last)
     return starts, flags, [round(d, 4) for d in effective], notes
 
@@ -169,7 +171,10 @@ def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
             f"BGM confidence {analysis.tempo_confidence:.2f} < "
             f"{BEAT_SNAP_CONFIDENCE} — time-based cuts, no fake sync")
 
-    starts, flags, effective, snap_notes = snap_timeline(durations, beats)
+    minimum = (project.transition.duration_sec
+               if project.transition.kind != "cut" else 0.0)
+    starts, flags, effective, snap_notes = snap_timeline(
+        durations, beats, min_duration_sec=minimum)
     notes.extend(snap_notes)
     cuts = tuple(
         Cut(index=i, start_sec=starts[i], duration_sec=effective[i],

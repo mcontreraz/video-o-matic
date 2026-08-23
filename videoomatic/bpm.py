@@ -62,6 +62,7 @@ def detect_beat_info(
     *,
     start_bpm: float = 60.0,
     end_bpm: float = 200.0,
+    backend: str | None = None,
 ) -> BeatInfo:
     """Detect BPM and beat times for an audio file.
 
@@ -72,16 +73,23 @@ def detect_beat_info(
     if not path.is_file():
         raise FileNotFoundError(f"audio file not found: {path}")
 
+    if backend not in (None, "librosa", "aubio"):
+        raise ValueError(f"unknown BPM backend: {backend!r}")
+
     try:
-        return _detect_librosa(path, sr, start_bpm, end_bpm)
+        if backend in (None, "librosa"):
+            return _detect_librosa(path, sr, start_bpm, end_bpm)
     except Exception:
+        if backend == "librosa":
+            raise
         # Any backend failure — ImportError, or a runtime error from an
         # importable-but-broken librosa (e.g. numba JIT cache failures on
         # Python 3.14) — falls through to aubio (PR #13 review).
         pass
 
     try:
-        return _detect_aubio(path)
+        if backend in (None, "aubio"):
+            return _detect_aubio(path)
     except ImportError:
         raise RuntimeError(DETECTION_HINT) from None
 

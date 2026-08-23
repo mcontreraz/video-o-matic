@@ -307,6 +307,7 @@ INPUT: N videos + project config JSON
   │  • Anchor incoming/outgoing beats at 48 kHz; variable tempo uses beat-to-beat map
   │  • When sync_to_bpm: snap cuts and validate phase error <= 10 ms
   │  • Timeline origin stays at 0; snapped holds keep source/media duration separate
+  │  • Reject beats that would collapse later cuts or their transition windows
   │
   ├─ STEP 1: Validate
   │  • Check all source files exist + are readable

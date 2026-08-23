@@ -112,6 +112,20 @@ class TestSnapTimeline(unittest.TestCase):
         self.assertFalse(any(flags))
         self.assertTrue(any("feasible window" in n for n in notes))
 
+    def test_far_forward_beat_reserves_every_remaining_cut(self):
+        # A feasible beat for the next boundary is not feasible for the whole
+        # remaining timeline unless it leaves positive space for every cut.
+        starts, _, effective, _ = snap_timeline(
+            [5.0, 5.0, 5.0, 5.0], (19.0,))
+        self.assertTrue(all(d > 0 for d in effective))
+        self.assertEqual(len(set(starts)), len(starts))
+        self.assertAlmostEqual(sum(effective), 20.0)
+
+    def test_transition_duration_is_reserved(self):
+        _, _, effective, _ = snap_timeline(
+            [5.0, 5.0, 5.0, 5.0], (19.0,), min_duration_sec=0.5)
+        self.assertTrue(all(d > 0.5 for d in effective))
+
 
 class TestPlanMix(unittest.TestCase):
     def test_no_bgm_time_based_fallback(self):

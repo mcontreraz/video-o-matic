@@ -113,6 +113,12 @@ class TestWaveformEnvelope(unittest.TestCase):
         self.assertEqual(len(waveform_envelope([1.0] * 70000, points=512)), 512)
         self.assertEqual(len(waveform_envelope([1.0] * 1024, points=512)), 512)
 
+    def test_remainder_tail_peak_is_not_dropped(self):
+        signal = [0.0] * 512 + [1.0]
+        envelope = waveform_envelope(signal, points=512)
+        self.assertEqual(len(envelope), 512)
+        self.assertEqual(max(envelope), 1.0)
+
 
 class TestBackendSignature(unittest.TestCase):
     def test_broken_backend_not_announced_by_shallow_import(self):

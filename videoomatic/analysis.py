@@ -59,13 +59,14 @@ def backend_signature() -> tuple[str, str]:
         import librosa  # lazy: AGENTS.md import rule
 
         samples = np.zeros(int(0.05 * 22050), dtype=np.int16)
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-            with wave.open(tmp.name, "wb") as handle:
+        with tempfile.TemporaryDirectory() as tmp:
+            smoke_path = Path(tmp) / "backend-smoke.wav"
+            with wave.open(str(smoke_path), "wb") as handle:
                 handle.setnchannels(1)
                 handle.setsampwidth(2)
                 handle.setframerate(22050)
                 handle.writeframes(samples.tobytes())
-            librosa.load(tmp.name, sr=8000, mono=True)   # forces the resample JIT
+            librosa.load(str(smoke_path), sr=8000, mono=True)  # forces resample JIT
         return "librosa", str(getattr(librosa, "__version__", "?"))
     except Exception:
         pass
@@ -219,9 +220,12 @@ def waveform_envelope(y, points: int = WAVEFORM_POINTS) -> tuple[float, ...]:
     if n <= points:
         envelope = np.abs(y)
     else:
-        seg = n // points
-        usable = seg * points
-        envelope = np.abs(y[:usable]).reshape(points, seg).max(axis=1)
+        # `array_split` distributes the remainder instead of dropping the tail;
+        # a transient in the final samples must remain visible in the UI.
+        envelope = np.asarray(
+            [chunk.max() for chunk in np.array_split(np.abs(y), points)],
+            dtype=np.float32,
+        )
     peak = envelope.max() if len(envelope) else 0.0
     if peak > 0:
         envelope = envelope / peak
@@ -299,7 +303,7 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     confidence = 0.0
     try:
         beat_info = detect_beat_info(path, sr, start_bpm=start_bpm,
-                                     end_bpm=end_bpm)
+                                     end_bpm=end_bpm, backend=backend)
         if beat_info.bpm and beat_info.bpm > 0 and len(beat_info.beats_sec) >= 2:
             bpm = beat_info.bpm
             beats = beat_info.beats_sec
