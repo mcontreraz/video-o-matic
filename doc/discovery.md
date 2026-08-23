@@ -93,8 +93,10 @@ video-o-matic/
 │   ├── clip_analysis.py      # Sparse clip metrics + usable range selection (ADR-0004)
 │   ├── composer.py           # Frame-by-frame clip sequencing + transitions
 │   ├── overlays.py           # Per-frame text + floating PNG overlays, WYSIWYG (ADR-0006)
-│   ├── audio.py              # Voice-over mixing, ducking, normalization
-│   ├── bpm.py                # BPM/beat detection (librosa/aubio) → beat grid
+│   ├── audio.py              # Master mix float32 48k: BGM/VO+ducking, -14 LUFS, -1 dBTP (FR-E07)
+│   ├── bpm.py                # BPM/beat detection (librosa/aubio) → BeatInfo (compat)
+│   ├── analysis.py           # Full BGM analysis: BPM/beats/confidence/waveform/loudness (FR-E13)
+│   ├── mix_planner.py        # SelectedClipRange + BGM beat snap + time-based fallback (FR-E16)
 │   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
 │   ├── encoder.py            # rawvideo pipe → host codec + AAC, atomic publish, hw fallback (FR-E08)
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
@@ -255,6 +257,42 @@ class BeatInfo:
         """Round t (seconds) to the nearest detected beat."""
 ```
 
+`BeatInfo` is the **compatibility view** of the BPM layer; the full BGM
+analysis lives in `AudioAnalysis` (analysis.py, Phase E).
+
+### AudioAnalysis / TransitionPlan (Phase E, FR-E13/E16)
+
+```python
+@dataclass(frozen=True)
+class AudioAnalysis:
+    duration_sec: float
+    sample_rate: int
+    bpm: float | None = None
+    tempo_confidence: float = 0.0      # beat-grid regularity, 0..1
+    beats_sec: tuple[float, ...] = ()  # real beat timestamps (not constant tempo)
+    downbeats_sec / onsets_sec / phrase_boundaries_sec: ()  # post-MVP
+    waveform: tuple[float, ...] = ()   # |amplitude| envelope, 512 pts, [0,1]
+    key: KeyEstimate = KeyEstimate()   # post-MVP
+    integrated_lufs / true_peak_dbtp: float | None   # EBU R128 via ffmpeg ebur128
+    audible_start_sec / audible_end_sec: float       # via ffmpeg silencedetect
+    backend: str                      # "librosa" | "aubio"
+    backend_version: str
+    source_fingerprint / analysis_version: str      # FR-E19 cache identity
+
+@dataclass(frozen=True)
+class TransitionPlan: ...  # per-transition plan (gains, pitch, tempo_match post-MVP)
+```
+
+- `analysis.analyze_audio(path, cache_dir=...)` — deterministic, cached by
+  fingerprint + schema/backend version (FR-E19); low confidence is real, never
+  fabricated. Default BPM prior 90–160 avoids half/double-tempo lock.
+- `mix_planner.plan_mix(project, analysis, ranges)` — effective durations from
+  `SelectedClipRange`; cuts snap to BGM beats only when
+  `tempo_confidence >= 0.6` (SC-E10), else deterministic time-based fallback.
+  `mix_planner.snap_timeline` is the **single** snapping implementation shared
+  with `Director.plan` (Phase C) — total always = Σ content durations.
+- `MixPlan` is persisted (preview/render determinism, FR-E19).
+
 ---
 
 ## 5. Pipeline (step by step)
@@ -269,6 +307,7 @@ INPUT: N videos + project config JSON
   │  • Anchor incoming/outgoing beats at 48 kHz; variable tempo uses beat-to-beat map
   │  • When sync_to_bpm: snap cuts and validate phase error <= 10 ms
   │  • Timeline origin stays at 0; snapped holds keep source/media duration separate
+  │  • Reject beats that would collapse later cuts or their transition windows
   │
   ├─ STEP 1: Validate
   │  • Check all source files exist + are readable
@@ -424,10 +463,11 @@ faces/action centered).
 ```
 Phase 1 ─── models.py + persistence.py ─── data contracts, JSON project files
 Phase 2 ─── trimmer.py ─────────────────── clip extraction
-Phase 2b ── bpm.py ─────────────────────── BPM/beat detection (feeds composer + GUI)
+Phase 2b ── bpm.py ─────────────────────── BPM/beat detection → BeatInfo (compat view)
 Phase 3 ─── composer.py ────────────────── clip sequencing + transitions
 Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
-Phase 5 ─── audio.py ───────────────────── voice-over mixing + ducking
+Phase 4b ── analysis.py + mix_planner.py ─ BGM analysis (FR-E13) + beat-snap planning (FR-E16)
+Phase 5 ─── audio.py ───────────────────── master mix float32 48k: BGM/VO + ducking, -14 LUFS, -1 dBTP
 Phase 6 ─── encoder.py + formats.py ────── rawvideo → codec + AAC, publish atómico, fallback software
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point

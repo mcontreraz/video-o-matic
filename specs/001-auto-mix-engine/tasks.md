@@ -68,22 +68,22 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase E — BGM + planning visual (spec E7, ADR-0007; FR-E13/E16/E19)
 
-- [ ] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
+- [x] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
   con campos avanzados opcionales/default-safe; persistence tolerante + tests
-- [ ] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
+- [x] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
   confianza, waveform y audible bounds; imports pesados lazy
-- [ ] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
-- [ ] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
-- [ ] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
+- [x] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
+- [x] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
+- [x] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
   visuales a beats de la BGM y usa fallback temporal determinista; persiste el plan
-- [ ] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
-- [ ] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
+- [x] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
+- [x] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
   confianza baja, determinismo/cache, snap dentro de un frame y SelectedClipRange
   persistido (SC-E10/E17/E20..E24)
 
 ## Phase F — Mix MVP y DSP diferido (spec E4, ADR-0007; FR-E07/E18)
 
-- [ ] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
+- [x] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
   mezcla BGM + VO/ducking; sin BGM concatena audio fuente sin transformarlo; gain
   LUFS, ceiling -1 dBTP, `master.wav` PCM y AAC una vez en mux
 - [ ] T026 [POST-MVP → P004/P006] Adapter `atempo` + `librosa.pitch_shift`, caps y
@@ -92,7 +92,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   sample clock 48 kHz vs frame clock y redondeo persistido
 - [ ] T028 [POST-MVP → P005] Pedalboard/Rubber Band GPL-gated, convenio de ratio,
   tempo variable, strict/best-effort y failure modes
-- [ ] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
+- [x] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
   incidental silenciado, audio fuente sin BGM inalterado y 0 encodes lossy
 
 ## Phase G — Encode (spec E5, FR-E08)

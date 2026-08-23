@@ -3,6 +3,7 @@
 import unittest
 
 from videoomatic.models import (
+    AudioAnalysis,
     BeatInfo,
     ClipAnalysis,
     ClipConfig,
@@ -13,6 +14,7 @@ from videoomatic.models import (
     Project,
     SelectedClipRange,
     TransitionConfig,
+    TransitionPlan,
     ValidationError,
     VoiceOverConfig,
 )
@@ -175,6 +177,79 @@ class TestImageOverlay(unittest.TestCase):
         bad = OverlayConfig(images=[ImageOverlay(path="a.png", opacity=2.0)])
         with self.assertRaises(ValidationError):
             bad.validate()
+
+
+class TestAudioAnalysis(unittest.TestCase):
+    """Phase E (T018): frozen contract validation."""
+
+    def test_minimal_valid(self):
+        AudioAnalysis(duration_sec=5.0, sample_rate=22050).validate()
+
+    def test_bad_duration_rejected(self):
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValidationError):
+                AudioAnalysis(duration_sec=bad, sample_rate=22050).validate()
+
+    def test_bad_sample_rate_rejected(self):
+        for bad in (0, -1, 22050.5):
+            with self.assertRaises(ValidationError):
+                AudioAnalysis(duration_sec=5.0, sample_rate=bad).validate()
+
+    def test_beats_out_of_range_or_unsorted_rejected(self):
+        with self.assertRaises(ValidationError):
+            AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                          beats_sec=(1.0, 6.0)).validate()     # > duration
+        with self.assertRaises(ValidationError):
+            AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                          beats_sec=(2.0, 1.0)).validate()     # unsorted
+        with self.assertRaises(ValidationError):
+            AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                          beats_sec=(1.0, float("nan"))).validate()
+
+    def test_confidence_bounds_rejected(self):
+        for bad in (-0.1, 1.5, float("nan")):
+            with self.assertRaises(ValidationError):
+                AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                              tempo_confidence=bad).validate()
+
+    def test_loudness_finite_or_none(self):
+        AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                      integrated_lufs=None, true_peak_dbtp=-1.0).validate()
+        with self.assertRaises(ValidationError):
+            AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                          integrated_lufs=float("nan")).validate()
+
+    def test_audible_bounds_order_rejected(self):
+        with self.assertRaises(ValidationError):
+            AudioAnalysis(duration_sec=5.0, sample_rate=22050,
+                          audible_start_sec=4.0, audible_end_sec=2.0).validate()
+
+
+class TestTransitionPlan(unittest.TestCase):
+    """Phase E (T018): per-transition contract (MVP default-safe)."""
+
+    def test_defaults_valid(self):
+        TransitionPlan(outgoing_index=0, incoming_index=1,
+                       outgoing_start_sec=0.0, incoming_start_sec=1.0,
+                       duration_sec=0.5).validate()
+
+    def test_non_finite_times_rejected(self):
+        with self.assertRaises(ValidationError):
+            TransitionPlan(outgoing_index=0, incoming_index=1,
+                           outgoing_start_sec=float("nan"),
+                           incoming_start_sec=1.0, duration_sec=0.5).validate()
+
+    def test_bad_curve_rejected(self):
+        with self.assertRaises(ValidationError):
+            TransitionPlan(outgoing_index=0, incoming_index=1,
+                           outgoing_start_sec=0.0, incoming_start_sec=1.0,
+                           duration_sec=0.5, curve="smoothstep").validate()
+
+    def test_negative_indices_rejected(self):
+        with self.assertRaises(ValidationError):
+            TransitionPlan(outgoing_index=-1, incoming_index=1,
+                           outgoing_start_sec=0.0, incoming_start_sec=1.0,
+                           duration_sec=0.5).validate()
 
 
 class TestExportProfile(unittest.TestCase):

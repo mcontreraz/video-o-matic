@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .mix_planner import snap_timeline
 from .models import BeatInfo, ExportProfile, Project
 
 
@@ -93,50 +94,17 @@ class Director:
         `notes` so the frozen-frame decision is an explicit part of the plan.
         """
         project = self.project
-        notes: list[str] = []
         total = project.total_duration_sec()
-        starts: list[float] = []
-        snapped_flags: list[bool] = []
-        base = 0.0
+        beats = ()
+        if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
+            beats = beat_info.beats_sec
+        starts, snapped_flags, durations, notes = snap_timeline(
+            [c.duration_sec for c in project.sources], beats,
+            min_duration_sec=(project.transition.duration_sec
+                              if project.transition.kind != "cut" else 0.0))
 
-        for i, clip in enumerate(project.sources):
-            start = base
-            snapped = False
-            # The timeline origin is structural, not a musical cut: moving it
-            # would create an initial gap and break sum(cut durations) == total.
-            if (i > 0 and project.sync_to_bpm and beat_info is not None
-                    and beat_info.beats_sec):
-                snapped_time = beat_info.snap(start)
-                if abs(snapped_time - start) > 1e-6:
-                    snapped = True
-                start = snapped_time
-                if i and start < starts[-1]:
-                    # Degenerate: the nearest beat would move the cut backward
-                    # past the previous cut. Keep the boundary (zero-length cut
-                    # surfaces) so the timeline stays ordered.
-                    start = starts[-1]
-                    notes.append(
-                        f"clip {i + 1}: snap clamped to {start:.2f}s "
-                        f"(nearest beat {snapped_time:.2f}s would overlap)")
-            starts.append(round(start, 4))
-            snapped_flags.append(snapped)
-            if snapped:
-                notes.append(f"clip {i + 1}: cut snapped from {base:.2f}s to {start:.2f}s")
-            base = start + clip.duration_sec   # content end of this clip
-
-        # Effective durations: contiguous cuts from each start to the next; the
-        # last cut fills to the total, so Σ effective durations == Σ content
-        # durations exactly (snap drift is redistributed, never added).
-        durations = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
-        last = total - starts[-1]
-        if last < 0:
-            notes.append(
-                f"clip {len(starts)}: duration clamped to 0 "
-                f"(snap pushed start past the total)")
-            last = 0.0
-        durations.append(last)
         cuts = tuple(
-            Cut(index=i, start_sec=starts[i], duration_sec=round(durations[i], 4),
+            Cut(index=i, start_sec=starts[i], duration_sec=durations[i],
                 snapped=snapped_flags[i],
                 media_duration_sec=project.sources[i].duration_sec)
             for i in range(len(starts))

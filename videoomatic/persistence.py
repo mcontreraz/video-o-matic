@@ -17,16 +17,19 @@ from .geometry import anchor_to_rect, rect_to_anchor
 from .models import (
     LOGO_WIDTH_NORM,
     SCHEMA_VERSION,
+    AudioAnalysis,
     BeatInfo,
     ClipAnalysis,
     ClipConfig,
     ClipRegion,
     ExportProfile,
     ImageOverlay,
+    KeyEstimate,
     OverlayConfig,
     Project,
     SelectedClipRange,
     TransitionConfig,
+    TransitionPlan,
     VoiceOverConfig,
 )
 
@@ -396,4 +399,147 @@ def selected_clip_range_from_dict(data: JSON) -> SelectedClipRange:
         candidate_index=int(data.get("candidate_index", 0)),
         score=float(data.get("score", 0.0)),
         reasons=tuple(data.get("reasons", ())),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Phase E — audio analysis + transition/mix plans (T018/T022)
+# --------------------------------------------------------------------------- #
+def key_estimate_to_dict(key: KeyEstimate) -> JSON:
+    return {"tonic": key.tonic, "mode": key.mode, "confidence": key.confidence}
+
+
+def key_estimate_from_dict(data: JSON) -> KeyEstimate:
+    return KeyEstimate(tonic=data.get("tonic"),
+                       mode=data.get("mode"),
+                       confidence=float(data.get("confidence", 0.0)))
+
+
+def audio_analysis_to_dict(analysis: AudioAnalysis) -> JSON:
+    return {
+        "duration_sec": analysis.duration_sec,
+        "sample_rate": analysis.sample_rate,
+        "bpm": analysis.bpm,
+        "tempo_confidence": analysis.tempo_confidence,
+        "beats_sec": list(analysis.beats_sec),
+        "downbeats_sec": list(analysis.downbeats_sec),
+        "onsets_sec": list(analysis.onsets_sec),
+        "phrase_boundaries_sec": list(analysis.phrase_boundaries_sec),
+        "waveform": list(analysis.waveform),
+        "key": key_estimate_to_dict(analysis.key),
+        "integrated_lufs": analysis.integrated_lufs,
+        "true_peak_dbtp": analysis.true_peak_dbtp,
+        "audible_start_sec": analysis.audible_start_sec,
+        "audible_end_sec": analysis.audible_end_sec,
+        "backend": analysis.backend,
+        "backend_version": analysis.backend_version,
+        "source_fingerprint": analysis.source_fingerprint,
+        "analysis_version": analysis.analysis_version,
+    }
+
+
+def audio_analysis_from_dict(data: JSON) -> AudioAnalysis:
+    return AudioAnalysis(
+        duration_sec=float(data["duration_sec"]),
+        sample_rate=int(data.get("sample_rate", 0)),
+        bpm=data.get("bpm"),
+        tempo_confidence=float(data.get("tempo_confidence", 0.0)),
+        beats_sec=tuple(float(x) for x in data.get("beats_sec", ())),
+        downbeats_sec=tuple(float(x) for x in data.get("downbeats_sec", ())),
+        onsets_sec=tuple(float(x) for x in data.get("onsets_sec", ())),
+        phrase_boundaries_sec=tuple(float(x)
+                                    for x in data.get("phrase_boundaries_sec", ())),
+        waveform=tuple(float(x) for x in data.get("waveform", ())),
+        key=key_estimate_from_dict(data.get("key", {})),
+        integrated_lufs=data.get("integrated_lufs"),
+        true_peak_dbtp=data.get("true_peak_dbtp"),
+        audible_start_sec=float(data.get("audible_start_sec", 0.0)),
+        audible_end_sec=float(data.get("audible_end_sec", 0.0)),
+        backend=str(data.get("backend", "")),
+        backend_version=str(data.get("backend_version", "")),
+        source_fingerprint=str(data.get("source_fingerprint", "")),
+        analysis_version=str(data.get("analysis_version", "")),
+    )
+
+
+def transition_plan_to_dict(plan: TransitionPlan) -> JSON:
+    return {
+        "outgoing_index": plan.outgoing_index,
+        "incoming_index": plan.incoming_index,
+        "outgoing_start_sec": plan.outgoing_start_sec,
+        "incoming_start_sec": plan.incoming_start_sec,
+        "duration_sec": plan.duration_sec,
+        "duration_bars": plan.duration_bars,
+        "pitch_shift_semitones": plan.pitch_shift_semitones,
+        "gain_out_db": plan.gain_out_db,
+        "gain_in_db": plan.gain_in_db,
+        "curve": plan.curve,
+        "confidence": plan.confidence,
+        "notes": list(plan.notes),
+    }
+
+
+def transition_plan_from_dict(data: JSON) -> TransitionPlan:
+    return TransitionPlan(
+        outgoing_index=int(data.get("outgoing_index", 0)),
+        incoming_index=int(data.get("incoming_index", 0)),
+        outgoing_start_sec=float(data.get("outgoing_start_sec", 0.0)),
+        incoming_start_sec=float(data.get("incoming_start_sec", 0.0)),
+        duration_sec=float(data.get("duration_sec", 0.5)),
+        duration_bars=int(data.get("duration_bars", 0)),
+        pitch_shift_semitones=float(data.get("pitch_shift_semitones", 0.0)),
+        gain_out_db=float(data.get("gain_out_db", 0.0)),
+        gain_in_db=float(data.get("gain_in_db", 0.0)),
+        curve=str(data.get("curve", "equal-power")),
+        confidence=float(data.get("confidence", 0.0)),
+        notes=tuple(data.get("notes", ())),
+    )
+
+
+def _cut_to_dict(cut) -> JSON:
+    return {
+        "index": cut.index,
+        "start_sec": cut.start_sec,
+        "duration_sec": cut.duration_sec,
+        "snapped": cut.snapped,
+        "media_duration_sec": cut.media_duration_sec,
+    }
+
+
+def mix_plan_to_dict(plan) -> JSON:
+    return {
+        "project_name": plan.project_name,
+        "cuts": [_cut_to_dict(c) for c in plan.cuts],
+        "transition_kind": plan.transition_kind,
+        "transition_duration_sec": plan.transition_duration_sec,
+        "total_duration_sec": plan.total_duration_sec,
+        "sync_source": plan.sync_source,
+        "confidence": plan.confidence,
+        "bpm": plan.bpm,
+        "ranges": [selected_clip_range_to_dict(r) for r in plan.ranges],
+        "notes": list(plan.notes),
+    }
+
+
+def mix_plan_from_dict(data: JSON):
+    from .mix_planner import MixPlan
+    from .renderer import Cut  # lazy: persistence must not hard-depend on renderer
+
+    return MixPlan(
+        project_name=str(data.get("project_name", "")),
+        cuts=tuple(Cut(index=int(c["index"]),
+                       start_sec=float(c["start_sec"]),
+                       duration_sec=float(c["duration_sec"]),
+                       snapped=bool(c.get("snapped", False)),
+                       media_duration_sec=c.get("media_duration_sec"))
+                   for c in data.get("cuts", ())),
+        transition_kind=str(data.get("transition_kind", "cut")),
+        transition_duration_sec=float(data.get("transition_duration_sec", 0.0)),
+        total_duration_sec=float(data.get("total_duration_sec", 0.0)),
+        sync_source=str(data.get("sync_source", "time-based")),
+        confidence=float(data.get("confidence", 0.0)),
+        bpm=data.get("bpm"),
+        ranges=tuple(selected_clip_range_from_dict(r)
+                     for r in data.get("ranges", ())),
+        notes=tuple(data.get("notes", ())),
     )
