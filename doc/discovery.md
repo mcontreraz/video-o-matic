@@ -102,7 +102,8 @@ video-o-matic/
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
 │   ├── renderer.py           # Director: orchestrates full pipeline
 │   ├── cli.py                # argparse CLI entry point
-│   ├── gui.py                # (Phase 2) PySide6 GUI (ADR-0002)
+│   ├── gui.py                # import-safe GUI launcher (Phase I-1, ADR-0002)
+│   ├── gui_impl.py           # Qt shell: project editor + plan/beat timeline
 │   └── gui_theme.py          # QSS theme from the prototype's Material 3 tokens
 ├── config/
 │   ├── app_settings.json     # Editor preferences
@@ -391,7 +392,7 @@ sec 0.0 ────────────────────────
 | Encoding/decoding | FFmpeg (subprocess pipe) | VideoToolbox HW decode+encode on Apple Silicon (ADR-0001) |
 | Hardware discovery | stdlib + ffmpeg probes (`hardware.py`) | Per-platform codec/hwaccel selection (videotoolbox/nvenc/amf/qsv/vaapi), software fallback (ADR-0001) |
 | CLI | `argparse` | Stdlib, no extra deps |
-| GUI (Phase 2) | PySide6 (Qt), QSS theme, QGraphicsView timeline | In-process preview + real AV sync; ADR-0002 |
+| GUI (I-1) | PySide6 (Qt), QSS theme, project editor + plan/beat timeline | Frame preview + render worker en I-2 (Phase H); ADR-0002 |
 | Testing | `pytest` | Standard |
 | Config | JSON | Versioned, atomic writes (mirrors chroma-tv persistence) |
 

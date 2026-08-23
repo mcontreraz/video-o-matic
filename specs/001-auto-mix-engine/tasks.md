@@ -102,6 +102,22 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T031 [MVP] Fallback hw→software (libx264) y preflight
 - [x] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
+## Phase I-1 — GUI shell de producto (ADR-0002/0007, FR-E28) — arranca ANTES de Phase H
+
+Replanificación (pedida por el owner): la UI se adelanta. Esta primera mitad usa
+solo lo ya mergeado (models + persistence + `Director.plan`): shell de edición +
+preview del PLAN (secuencia/cortes/beats), sin decodificación de frames.
+
+- [x] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
+  videos, selector de BGM opcional, transición + texto overlay y carga/guardado
+  atómico del project (models+persistence ya en main)
+- [x] T039 [MVP] Timeline del plan real: consume `Director.plan()` (cortes,
+  duraciones, snaps, beat grid con `BeatInfo`) y pinta beat-ruler + lanes sobre
+  datos reales — preview de SECUENCIA (reemplaza los `_SAMPLE_*` del scaffold);
+  la preview de frames llega en I-2 (necesita T033)
+- [x] T040 [MVP] Smoke launch `python -m videoomatic gui` (offscreen) + tests de
+  wiring de la shell (import-safe, carga/guardado, reorden/delete)
+
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
 - [ ] T033 [MVP] [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
@@ -116,24 +132,23 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   es el único target y el audio incidental de clips está silenciado
 - [ ] T037 [MVP] Engine acceptance según quickstart + actualizar README/discovery
 
-## Phase I — GUI mínima de producto (ADR-0002/0007, FR-E28)
+## Phase I-2 — Preview de frames + render desde la GUI (post-Phase H)
 
-- [ ] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
-  videos, selector de BGM opcional y carga/guardado atómico del project
-- [ ] T039 [MVP] Preview que consume el mismo Director/plan + acción primaria
-  “Automix & Render”, sin BPM/key/codec/timeline; overlays colocados por rect
-  normalizado del project (el drag en preview es polish post-MVP, P006/GUI)
-- [ ] T040 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
-  acción abrir carpeta de salida; cola acotada según ADR-0001/0002
-- [ ] T041 [MVP] Tests de wiring + smoke launch `python -m videoomatic gui` y product
-  acceptance ingesta→preview→render dual (SC-E27)
+- [ ] T041 [MVP] Preview de FRAMES vía `preview_frame` (mismo Director, SC-E25) +
+  acción primaria “Automix & Render” (necesita T033); overlays por rect
+  normalizado (drag post-MVP, P006/GUI)
+- [ ] T042 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
+  acción abrir carpeta de salida; cola acotada según ADR-0001/0002 (necesita T033)
+- [ ] T043 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
+  ingesta→preview→render dual (SC-E27)
 
 ## Dependencies & Execution Order
 
 A y B pueden comenzar tras sus `[P]`; C/D son independientes (D no depende de A/B/C).
 **E** consume los contratos/resultados de A y precede a F. G depende del contrato
-FrameWriter. H integra el engine; I monta la GUI sobre sus APIs. T026–T028 y T011 no
-son dependencias del MVP.
+FrameWriter. **I-1 (shell + preview del plan) puede ejecutarse antes de H** — solo
+consume models/persistence/`Director.plan`; **I-2 (frames + render worker) requiere
+T033 (Phase H)**. T026–T028 y T011 no son dependencias del MVP.
 Un flag diferido debe rechazarse con error claro, nunca degradarse silenciosamente ni
 declararse aplicado.
 
