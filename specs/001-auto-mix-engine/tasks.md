@@ -83,7 +83,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 
 ## Phase F — Mix MVP y DSP diferido (spec E4, ADR-0007; FR-E07/E18)
 
-- [ ] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
+- [x] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
   mezcla BGM + VO/ducking; sin BGM concatena audio fuente sin transformarlo; gain
   LUFS, ceiling -1 dBTP, `master.wav` PCM y AAC una vez en mux
 - [ ] T026 [POST-MVP → P004/P006] Adapter `atempo` + `librosa.pitch_shift`, caps y
@@ -92,7 +92,7 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   sample clock 48 kHz vs frame clock y redondeo persistido
 - [ ] T028 [POST-MVP → P005] Pedalboard/Rubber Band GPL-gated, convenio de ratio,
   tempo variable, strict/best-effort y failure modes
-- [ ] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
+- [x] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
   incidental silenciado, audio fuente sin BGM inalterado y 0 encodes lossy
 
 ## Phase G — Encode (spec E5, FR-E08)
