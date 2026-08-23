@@ -367,6 +367,100 @@ class TestGuiShell(unittest.TestCase):
         self.assertLessEqual(last_end_x, window.timeline.minimumWidth())
         window._worker.shutdown()
 
+    # ------------------------------------------------------------------ #
+    # Master frame preview (T040)
+    # ------------------------------------------------------------------ #
+    def test_playhead_click_updates_playhead(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "ph.mp4"))  # 5s shot
+        total = window.timeline.plan.total_duration_sec
+        event = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                            QPointF(120.0, 40.0), QPointF(120.0, 40.0),
+                            Qt.MouseButton.LeftButton,
+                            Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        window.timeline.mousePressEvent(event)
+        self.assertAlmostEqual(window.timeline.playhead_sec, 120.0 / 60.0)
+        self.assertAlmostEqual(window._playhead, 2.0)
+        # click beyond the plan clamps to the total
+        event = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                            QPointF(9999.0, 40.0), QPointF(9999.0, 40.0),
+                            Qt.MouseButton.LeftButton,
+                            Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        window.timeline.mousePressEvent(event)
+        self.assertAlmostEqual(window.timeline.playhead_sec, total)
+        window._worker.shutdown()
+
+    def test_master_preview_decodes_real_frame(self):
+        # T040: a real decodable clip produces a frame in the preview label.
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        from videoomatic.gui_impl import MainWindow
+
+        clip = self.dir / "real.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=3:r=30:size=320x180", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", str(clip)],
+            check=True)
+        window = self._window()
+        window._on_probe_result((window._project_generation, str(clip), 3.0))
+        window._refresh_frame()
+        ok = wait_for(lambda: not window._preview.pixmap().isNull(),
+                      timeout=10)
+        self.assertTrue(ok, "frame never decoded into the preview")
+        self.assertFalse(window._preview.pixmap().isNull())
+        window._worker.shutdown()
+
+    def test_preview_placeholder_without_clips(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        window._refresh_frame()
+        self.assertTrue(window._preview.pixmap().isNull())
+        self.assertIn("no clips", window._preview.text())
+        window._worker.shutdown()
+
+    def test_stale_frame_result_discarded(self):
+        # T040: a result from an older generation must not overwrite the
+        # current preview.
+        import numpy as np
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        window._frame_generation = 7
+        window._preview.set_placeholder("current state")
+        window._on_frame_result((6, np.zeros((10, 10, 3), dtype=np.uint8),
+                                 None))      # stale generation 6
+        self.assertTrue(window._preview.pixmap().isNull())
+        self.assertIn("current state", window._preview.text())
+        window._on_frame_result((7, np.zeros((20, 20, 3), dtype=np.uint8),
+                                 None))      # current generation
+        self.assertFalse(window._preview.pixmap().isNull())
+        window._worker.shutdown()
+
+    def test_preview_error_surfaces(self):
+        # T040: a decode failure (missing source) shows the error, not a frame.
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, self.dir / "missing.mp4")   # path does not exist
+        window._refresh_frame()
+        ok = wait_for(lambda: "preview unavailable" in window._preview.text(),
+                      timeout=10)
+        self.assertTrue(ok, "decode error never surfaced")
+        window._worker.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

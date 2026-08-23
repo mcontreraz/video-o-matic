@@ -88,7 +88,13 @@ def shot_duration(media_duration: float | None) -> float:
 
 
 class TimelineWidget(QWidget):
-    """Sequence preview painted from the real `Plan` (T039)."""
+    """Sequence preview painted from the real `Plan` (T039).
+
+    The playhead is navigable (click to scrub, T040): `playhead_changed` fires
+    so the master frame preview can decode the frame at that position.
+    """
+
+    playhead_changed = Signal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -98,7 +104,16 @@ class TimelineWidget(QWidget):
         self.downbeats_sec: tuple[float, ...] = ()
         self.bpm: float | None = None
         self.error_message: str | None = None
+        self.playhead_sec = 0.0
         self.setMinimumHeight(180)
+
+    def mousePressEvent(self, event):  # noqa: N802 (Qt naming)
+        sec = max(0.0, event.position().x() / PX_PER_SEC)
+        if self.plan is not None:
+            sec = min(sec, self.plan.total_duration_sec)
+        self.playhead_sec = sec
+        self.playhead_changed.emit(sec)
+        self.update()
 
     def set_plan(self, plan, beats=(), downbeats=(), bpm=None):
         self.plan = plan
@@ -202,13 +217,43 @@ class TimelineWidget(QWidget):
             painter.drawText(12, y + 34, "no background music")
         y += _LANE_H
 
-        # ---- playhead (static at 0 in the shell) ---------------------- #
+        # ---- playhead (navigable, T040) ------------------------------- #
         painter.setPen(QPen(QColor("#adc6ff"), 1))
-        px = self._x(0.0)
+        px = self._x(self.playhead_sec)
         painter.drawLine(px, 0, px, y)
         painter.setBrush(QColor("#adc6ff"))
         painter.drawPolygon(
             [QPointF(px - 4, 0), QPointF(px + 4, 0), QPointF(px, 8)])
+
+
+class MasterPreview(QLabel):
+    """16:9 WYSIWYG master frame preview (T040)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("previewFrame")
+        self.setMinimumHeight(180)
+        self.setAlignment(Qt.AlignCenter)
+        self.set_placeholder("master preview — click the timeline to scrub")
+
+    def set_placeholder(self, text: str):
+        self.clear()
+        self.setText(text)
+        self.setStyleSheet("color: #8c909f; font-size: 12px;")
+
+    def set_frame(self, bgr):
+        import numpy as np
+        from PySide6.QtGui import QImage, QPixmap
+
+        height, width = bgr.shape[:2]
+        rgb = np.ascontiguousarray(bgr[..., ::-1])
+        image = QImage(rgb.data, width, height, rgb.strides[0],
+                       QImage.Format_RGB888)
+        pixmap = QPixmap.fromImage(image.copy())
+        self.setPixmap(pixmap.scaled(self.width(), max(1, self.height()),
+                                     Qt.KeepAspectRatio,
+                                     Qt.SmoothTransformation))
+        self.setStyleSheet("")
 
 
 class MediaWorker(QThread):
@@ -221,6 +266,7 @@ class MediaWorker(QThread):
 
     analysis_done = Signal(object)   # (generation, beats, bpm, error)
     probe_done = Signal(object)      # (generation, path, media_duration | None)
+    frame_done = Signal(object)      # (generation, bgr_frame | None, error)
 
     def __init__(self):
         super().__init__()
@@ -233,6 +279,12 @@ class MediaWorker(QThread):
     def submit_probe(self, generation: int, path: str):
         self._jobs.put({"kind": "probe", "generation": generation,
                         "path": path})
+
+    def submit_frame(self, generation: int, project_dict: dict,
+                     playhead: float, beats: tuple, bpm: float | None):
+        self._jobs.put({"kind": "frame", "generation": generation,
+                        "project_dict": project_dict, "playhead": playhead,
+                        "beats": beats, "bpm": bpm})
 
     def request_shutdown(self):
         self._stop.set()
@@ -271,6 +323,50 @@ class MediaWorker(QThread):
                     media = None
                 self.probe_done.emit(
                     (job["generation"], job["path"], media))
+            elif job["kind"] == "frame":
+                # Master frame preview (T040): the SAME composition path the
+                # render will use — resolve_segment → trimmer decode →
+                # composer.compose (blend + fade gain) → overlays.
+                generation = job["generation"]
+                try:
+                    from .composer import compose
+                    from .formats import profile_by_name
+                    from .overlays import render_overlay_frame
+                    from .persistence import project_from_dict
+                    from .renderer import Director
+                    from .trimmer import extract_segment
+
+                    project = project_from_dict(job["project_dict"])
+                    profile = profile_by_name(DEFAULT_PROFILE)
+                    director = Director(project, profile)
+                    beats, bpm = job["beats"], job["bpm"]
+                    beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
+                                          downbeats_sec=())
+                                 if beats else None)
+                    plan = director.plan(beat_info)
+                    segment = director.resolve_segment(job["playhead"], plan)
+                    fps = profile.fps
+
+                    def decode(clip_index: int, local_sec: float):
+                        source = project.sources[clip_index].source_path
+                        return next(extract_segment(source, local_sec,
+                                                    1.0 / fps, fps=fps))
+
+                    if (segment.blend_kind is not None
+                            and segment.outgoing_index is not None
+                            and segment.outgoing_local_sec is not None):
+                        outgoing = decode(segment.outgoing_index,
+                                          segment.outgoing_local_sec)
+                        incoming = decode(segment.clip_index, segment.local_sec)
+                        frame = compose(segment, outgoing, incoming)
+                    else:
+                        frame = decode(segment.clip_index, segment.local_sec)
+                    frame = render_overlay_frame(
+                        frame, project, job["playhead"],
+                        total_sec=plan.total_duration_sec)
+                    self.frame_done.emit((generation, frame, None))
+                except Exception as exc:  # worker boundary: always report to Qt
+                    self.frame_done.emit((generation, None, str(exc)))
 
 
 class MainWindow(QMainWindow):
@@ -291,18 +387,26 @@ class MainWindow(QMainWindow):
         self._transition_edited = False
         self._preserved_kind: str | None = None
         self._syncing = False
+        self._frame_generation = 0          # master frame preview (T040)
+        self._playhead = 0.0
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
         self.resize(1280, 800)
         self._build_ui()
         self._worker = MediaWorker()
         self._worker.analysis_done.connect(self._on_analysis_result)
         self._worker.probe_done.connect(self._on_probe_result)
+        self._worker.frame_done.connect(self._on_frame_result)
         self._worker.finished.connect(self._finish_close)
         self._worker.start()
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(DEBOUNCE_MS)
         self._debounce.timeout.connect(self._refresh_plan)
+        self._frame_debounce = QTimer(self)
+        self._frame_debounce.setSingleShot(True)
+        self._frame_debounce.setInterval(120)
+        self._frame_debounce.timeout.connect(self._refresh_frame)
+        self.timeline.playhead_changed.connect(self._on_playhead)
         self._sync_ui_from_project()
         self._refresh_plan()
 
@@ -313,6 +417,7 @@ class MainWindow(QMainWindow):
         if self._syncing:
             return                     # programmatic sync, not user edits
         self._mark_dirty()
+        self._frame_generation += 1    # pending frame results are now stale
         self._debounce.start()
 
     def _mark_dirty(self):
@@ -389,6 +494,8 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        # The plan changed → the master frame preview at the playhead is stale.
+        self._frame_debounce.start()
         sync = ("BGM beats" if plan.bpm else
                 ("analyzing BGM…" if (project.sync_to_bpm
                                       and self._analysis_running_path
@@ -471,6 +578,34 @@ class MainWindow(QMainWindow):
                 f"{shot_duration(None):.1f}s", 5000)
         self._refresh_plan()
 
+    # ------------------------------------------------------------------ #
+    # Master frame preview (T040) — decode off the Qt thread
+    # ------------------------------------------------------------------ #
+    def _on_playhead(self, sec: float):
+        self._playhead = sec
+        self._frame_debounce.start()
+
+    def _refresh_frame(self):
+        project = self._build_project()
+        if not project.sources:
+            self._preview.set_placeholder("no clips — add videos to preview")
+            return
+        self._frame_generation += 1
+        from .persistence import project_to_dict
+
+        self._worker.submit_frame(
+            self._frame_generation, project_to_dict(project),
+            self._playhead, self._beats, self._bpm)
+
+    def _on_frame_result(self, payload):
+        generation, frame, error = payload
+        if generation != self._frame_generation or self._closing:
+            return                       # stale result — a newer request wins
+        if error:
+            self._preview.set_placeholder(f"preview unavailable: {error}")
+            return
+        self._preview.set_frame(frame)
+
     def _pick_clips(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add videos", "", "Video files (*.mp4 *.mov *.mkv *.avi)")
@@ -519,6 +654,7 @@ class MainWindow(QMainWindow):
         self.project = project
         self._path = path
         self._project_generation += 1
+        self._frame_generation += 1          # pending previews are stale
         self._invalidate_analysis()
         self._sync_ui_from_project()
         self._clear_dirty()
@@ -684,6 +820,13 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(8, 4, 8, 4)
 
+        # ---- master frame preview (T040) ------------------------------ #
+        preview_header = QLabel("Master preview (16:9, WYSIWYG)")
+        preview_header.setObjectName("trackHeader")
+        right_layout.addWidget(preview_header)
+        self._preview = MasterPreview()
+        right_layout.addWidget(self._preview, 1)
+
         bgm_row = QHBoxLayout()
         self._bgm_edit = QLineEdit()
         self._bgm_edit.setReadOnly(True)
@@ -811,6 +954,7 @@ class MainWindow(QMainWindow):
         self.project = new_project()
         self._path = None
         self._project_generation += 1
+        self._frame_generation += 1          # pending previews are stale
         self._invalidate_analysis()
         self._sync_ui_from_project()
         self._clear_dirty()

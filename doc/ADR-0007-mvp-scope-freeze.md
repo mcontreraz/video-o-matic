@@ -1,11 +1,16 @@
 # ADR-0007: MVP scope freeze — one-click automatic music video
 
-- **Status**: Accepted and scope-frozen
+- **Status**: Superseded by ADR-0008 for the MVP audio/product contract
 - **Date**: 2026-08-21
 - **Related**: ADR-0001 (core), ADR-0002 (GUI), ADR-0003 (audio quality),
   ADR-0004 (usable clip regions), ADR-0005 (tempo/phase lock), ADR-0006 (overlays)
 - **Release gate**: only items explicitly marked MVP in this ADR and the active
   task list block the first usable release
+
+> Historical decision: the single-BGM policy below is no longer active. ADR-0008
+> restores N-track musical automix as the defining MVP and removes BGM from the
+> product flow. The still-valid visual/GUI/output constraints are carried forward
+> by the active spec and task list.
 
 ## Context
 
