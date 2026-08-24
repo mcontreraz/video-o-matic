@@ -78,8 +78,10 @@ class TestNTrackPlanCommand(unittest.TestCase):
                     backend="fixture")
 
             out = io.StringIO()
-            with patch("videoomatic.analysis.analyze_sources",
-                       return_value=(analysis(128.0), analysis(124.0))) as analyze:
+            with (patch("videoomatic.analysis.analyze_sources",
+                        return_value=(analysis(128.0), analysis(124.0))) as analyze,
+                  patch("videoomatic.audio.phase_lock_backend_available",
+                        return_value=True)):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                     result = _cmd_plan(SimpleNamespace(
                         project_json=str(path), cache_dir=str(root / "cache")))
