@@ -593,6 +593,9 @@ def mix_plan_to_dict(plan) -> JSON:
         "ranges": [selected_clip_range_to_dict(r) for r in plan.ranges],
         "transitions": [transition_plan_to_dict(t) for t in plan.transitions],
         "notes": list(plan.notes),
+        "fade_in_sec": plan.fade_in_sec,
+        "fade_out_sec": plan.fade_out_sec,
+        "fps": plan.fps,
     }
 
 
@@ -619,4 +622,7 @@ def mix_plan_from_dict(data: JSON):
         transitions=tuple(transition_plan_from_dict(t)
                           for t in data.get("transitions", ())),
         notes=tuple(data.get("notes", ())),
+        fade_in_sec=float(data.get("fade_in_sec", 0.0)),
+        fade_out_sec=float(data.get("fade_out_sec", 0.0)),
+        fps=int(data.get("fps", 30)),
     )

@@ -266,6 +266,14 @@ class TestPhaseEContractPersistence(unittest.TestCase):
         self.assertEqual(loaded.sync_source, "track-beats")
         self.assertEqual(len(loaded.cuts), 2)
 
+    def test_mix_plan_roundtrip_keeps_director_clock_fields(self):
+        from dataclasses import replace
+        from videoomatic.persistence import mix_plan_from_dict, mix_plan_to_dict
+
+        plan = replace(plan_mix(make_project(5.0, 3.0), [make_analysis()]),
+                       fade_in_sec=0.2, fade_out_sec=0.3, fps=60)
+        self.assertEqual(mix_plan_from_dict(mix_plan_to_dict(plan)), plan)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -311,6 +319,17 @@ class TestTempoMatchPlan(unittest.TestCase):
         self.assertEqual(plan.playback_rate, 1.0)      # honest no-retime
         self.assertEqual(plan.anchors, ())
 
+    def test_selected_media_offset_never_creates_negative_anchor(self):
+        from videoomatic.tempo import build_tempo_match
+
+        plan = build_tempo_match(
+            self._analysis(124.0), self._analysis(128.0),
+            in_start=1.0, boundary_sec=5.0, td_sec=2.0,
+            source_duration_sec=3.0,
+        )
+        self.assertIsNone(plan.fallback_reason)
+        self.assertGreaterEqual(plan.anchors[0].source_sample, 0)
+
     def test_low_confidence_falls_back(self):
         from videoomatic.tempo import build_tempo_match
 
@@ -335,7 +354,8 @@ class TestTempoMatchPlan(unittest.TestCase):
     def test_plan_mix_embeds_tempo_plans(self):
         # outgoing (clip 0) owns the target tempo: incoming 124 → target 128.
         plan = plan_mix(make_project(5.0, 3.0),
-                        [self._analysis(128.0), self._analysis(124.0)])
+                        [self._analysis(128.0), self._analysis(124.0)],
+                        phase_lock_available=True)
         self.assertEqual(len(plan.transitions), 1)
         t = plan.transitions[0]
         self.assertIsNotNone(t.tempo_match)
@@ -349,9 +369,38 @@ class TestTempoMatchPlan(unittest.TestCase):
         )
 
         plan = plan_mix(make_project(5.0, 3.0),
-                        [self._analysis(128.0), self._analysis(124.0)])
+                        [self._analysis(128.0), self._analysis(124.0)],
+                        phase_lock_available=True)
         tm = plan.transitions[0].tempo_match
         loaded = tempo_match_from_dict(tempo_match_to_dict(tm))
         self.assertEqual(loaded, tm)
         self.assertEqual(loaded.anchors[0].output_sample,
                          tm.anchors[0].output_sample)
+
+    def test_three_tracks_keep_master_coordinates(self):
+        plan = plan_mix(
+            make_project(4.0, 4.0, 4.0),
+            [self._analysis(128.0), self._analysis(124.0),
+             self._analysis(126.0)],
+            phase_lock_available=True,
+        )
+        self.assertEqual(len(plan.transitions), 2)
+        self.assertTrue(all(
+            transition.tempo_match.fallback_reason is None
+            for transition in plan.transitions
+        ))
+        self.assertAlmostEqual(
+            plan.transitions[1].tempo_match.playback_rate, 128.0 / 126.0)
+        self.assertGreater(plan.transitions[1].tempo_match.anchors[0].output_sample,
+                           4 * 48000)
+
+    def test_missing_phase_lock_backend_is_honest_fallback(self):
+        plan = plan_mix(
+            make_project(5.0, 3.0),
+            [self._analysis(128.0), self._analysis(124.0)],
+            phase_lock_available=False,
+        )
+        tempo = plan.transitions[0].tempo_match
+        self.assertIn("Rubber Band required", tempo.fallback_reason)
+        self.assertEqual(tempo.playback_rate, 1.0)
+        self.assertEqual(tempo.anchors, ())

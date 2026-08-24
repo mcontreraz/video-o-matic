@@ -63,7 +63,10 @@ def phase_errors_ms(source_beats: tuple[float, ...],
                     sr: int = SAMPLE_RATE) -> tuple[float, ...]:
     """Phase error of every (k-th) transformed source beat vs its target.
 
-    `phase_error_ms[i] = 1000 * (mapped[i] − target[i]) / sr` (ADR-0005 §5).
+    Beat positions are expressed in seconds, so
+    `phase_error_ms[i] = 1000 * (mapped[i] − target[i])` (ADR-0005 §5).
+    ``sr`` remains in the signature for API compatibility; sample conversion
+    belongs at the BeatAnchor boundary, not in this calculation.
     Errors are paired by index over the overlap window.
     """
     errors = []
@@ -71,7 +74,7 @@ def phase_errors_ms(source_beats: tuple[float, ...],
         if k >= len(target_beats):
             break
         mapped = map_beat(beat, source_anchor, output_anchor, rate)
-        errors.append(round(1000.0 * (mapped - target_beats[k]) / sr, 4))
+        errors.append(round(1000.0 * (mapped - target_beats[k]), 4))
     return tuple(errors)
 
 
@@ -86,7 +89,10 @@ def _fallback(source_bpm: float, target_bpm: float,
 
 
 def build_tempo_match(source, target, in_start: float, boundary_sec: float,
-                      td_sec: float, *, sr: int = SAMPLE_RATE) -> TempoMatchPlan:
+                      td_sec: float, *, sr: int = SAMPLE_RATE,
+                      target_beats_sec: tuple[float, ...] | None = None,
+                      source_duration_sec: float | None = None
+                      ) -> TempoMatchPlan:
     """Plan the incoming→outgoing retiming for one transition (T024b).
 
     ADR-0005 §5: anchor the first incoming beat inside the overlap window to
@@ -94,10 +100,10 @@ def build_tempo_match(source, target, in_start: float, boundary_sec: float,
     window (`<= 10 ms`). Any failure — missing BPM, ratio outside 6%, low
     confidence, variable tempo, phase error — produces an honest fallback.
 
-    `in_start` is the incoming clip's media offset (range/clip start); beats
-    are file-timeline seconds. For sources whose file timeline maps 1:1 onto
-    the master (offset 0), the mapping is exact; otherwise the phase validation
-    is the guard and falls back when misaligned.
+    `in_start` is the incoming clip's media offset (range/clip start). Source
+    beats are file-local seconds. `target_beats_sec`, when provided, is the
+    outgoing beat grid already mapped onto the master timeline; this is what
+    the N-track coordinator passes from the preceding linked A/V segment.
     """
     source_bpm = source.bpm
     target_bpm = target.bpm
@@ -117,14 +123,21 @@ def build_tempo_match(source, target, in_start: float, boundary_sec: float,
 
     window_start = boundary_sec - td_sec / 2.0
     window_end = boundary_sec + td_sec / 2.0
+    source_duration = (max(source.duration_sec - in_start, 0.0)
+                       if source_duration_sec is None
+                       else max(source_duration_sec, 0.0))
     # Incoming beats whose OUTPUT position falls inside the window:
     # file_beat b lands at output `boundary + (b − in_start)`.
     def in_window(b: float) -> bool:
         out = boundary_sec + (b - in_start)
         return window_start <= out <= window_end
 
-    source_window = [b for b in source.beats_sec if in_window(b)]
-    target_window = [b for b in target.beats_sec
+    source_window = [b for b in source.beats_sec
+                     if in_start <= b <= in_start + source_duration
+                     and in_window(b)]
+    target_grid = (target_beats_sec if target_beats_sec is not None
+                   else target.beats_sec)
+    target_window = [b for b in target_grid
                      if window_start <= b <= window_end]
     if not source_window or not target_window:
         return _fallback(source_bpm, target_bpm, "no beats in the overlap window")
@@ -144,12 +157,13 @@ def build_tempo_match(source, target, in_start: float, boundary_sec: float,
         source_sample=int(round((source_anchor - in_start) * sr)),
         output_sample=int(round(output_anchor * sr)),
         is_downbeat=False),)
+    output_start = output_anchor - (source_anchor - in_start) / rate
+    output_end = output_start + source_duration / rate
     segments = (TempoSegment(
         source_start_sample=0,
-        source_end_sample=int(round(max(source.duration_sec - in_start, 0.0)
-                                    * sr)),
-        output_start_sample=int(round(window_start * sr)),
-        output_end_sample=int(round(window_end * sr)),
+        source_end_sample=int(round(source_duration * sr)),
+        output_start_sample=int(round(output_start * sr)),
+        output_end_sample=int(round(output_end * sr)),
         playback_rate=rate),)
     return TempoMatchPlan(
         source_bpm=source_bpm, target_bpm=target_bpm, playback_rate=rate,

@@ -193,7 +193,7 @@ class VoiceOverConfig:
 
 @dataclass(frozen=True)
 class Project:
-    """A full mix project: inputs, transition, overlays, VO, BGM, outputs."""
+    """A full N-track mix project: sources, transition, overlays, VO, outputs."""
 
     name: str
     sources: tuple[ClipConfig, ...]   # immutable sequence of clips
@@ -460,7 +460,7 @@ class KeyEstimate:
 
 @dataclass(frozen=True)
 class AudioAnalysis:
-    """Full analysis of the single background music track (T018/T019, FR-E13).
+    """Full analysis of one source's musical audio (T018/T024a, ADR-0008).
 
     MVP gate (ADR-0007): `duration_sec`, sample rate, BPM + `tempo_confidence`,
     real beat timestamps, waveform envelope, EBU R128 loudness and audible

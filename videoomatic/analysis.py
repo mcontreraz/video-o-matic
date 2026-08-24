@@ -1,6 +1,6 @@
-"""BGM analysis (Phase E, T019/T020/T021; FR-E13/E19, ADR-0007).
+"""Per-source musical analysis (Phase E, T019–T024a; ADR-0008).
 
-Single background-music track in the MVP: average BPM + real beat timestamps
+Each source track yields average BPM + real beat timestamps
 + confidence, waveform envelope, EBU R128 loudness (`ebur128`) and audible
 bounds (`silencedetect`). Backend defaults to librosa, aubio as BPM fallback;
 unavailable features are represented as low confidence — never fabricated.
@@ -267,7 +267,7 @@ def _load_wave(path: Path, sr: int | None) -> "list[float]":
 def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
                   sr: int | None = None, start_bpm: float = 90.0,
                   end_bpm: float = 160.0) -> AudioAnalysis:
-    """Analyze a single BGM (MVP, FR-E13): deterministic + cached (FR-E19).
+    """Analyze one source track: deterministic + cached (FR-E19).
 
     The default BPM prior (90–160, typical music tempo) avoids the
     half/double-tempo lock that a wide 60–200 window invites on metronomic

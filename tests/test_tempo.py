@@ -124,9 +124,11 @@ class TestRetimeExecutor(unittest.TestCase):
                                          128.0 / 124.0)
         self.assertEqual(path, str(out))
         self.assertIn(executor, ("rubberband", "atempo"))
-        bpm, _ = detect_beats(out)
-        self.assertIsNotNone(bpm)
-        self.assertAlmostEqual(bpm, 128.0, delta=3.0)
+        clicks = click_times(out)
+        self.assertGreaterEqual(len(clicks), 4)
+        intervals = [b - a for a, b in zip(clicks, clicks[1:])]
+        measured_bpm = 60.0 / (sum(intervals) / len(intervals))
+        self.assertAlmostEqual(measured_bpm, 128.0, delta=1.0)
 
     def test_out_of_range_rejected(self):
         with self.assertRaises(ValueError):
@@ -155,6 +157,12 @@ class TestRetimeExecutor(unittest.TestCase):
         for k, click in enumerate(clicks[:8]):
             self.assertLessEqual(abs((click - latency) - grid[k]) * 1000.0,
                                  10.0)
+
+    def test_phase_error_uses_seconds_not_sample_units(self):
+        from videoomatic.tempo import phase_errors_ms
+
+        errors = phase_errors_ms((0.0, 0.5), (0.0, 0.6), 0.0, 0.0, 1.0)
+        self.assertEqual(errors, (0.0, -100.0))
 
 
 class TestOverlapPhase(unittest.TestCase):
@@ -195,6 +203,7 @@ class TestOverlapPhase(unittest.TestCase):
         self.assertAlmostEqual(plan.playback_rate, 128.0 / 124.0)
         self.assertTrue(plan.phase_error_ms)
         self.assertLessEqual(max(abs(e) for e in plan.phase_error_ms), 10.0)
+
 
     def test_retimed_track_lands_on_target_grid(self):
         # EXECUTION acceptance (ADR-0008 #3): retime the 124 BPM clip at

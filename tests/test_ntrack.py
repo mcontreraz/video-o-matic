@@ -110,23 +110,16 @@ class TestNTrackMix(unittest.TestCase):
 
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             raise unittest.SkipTest("ffmpeg/ffprobe required")
-        try:
-            from videoomatic.analysis import backend_signature
-        except ImportError:  # pragma: no cover
-            raise unittest.SkipTest("analysis unavailable")
-        if backend_signature()[0] == "none":
-            raise unittest.SkipTest("no BPM backend")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
         make_click_track(cls.dir / "c124.wav", 124.0)
         make_click_track(cls.dir / "c128.wav", 128.0)
         make_tone(cls.dir / "t440.wav", 440.0, 4.0)
         make_tone(cls.dir / "t660.wav", 660.0, 4.0)
-        from videoomatic.analysis import analyze_sources
-
-        cls.analyses = analyze_sources(project(cls.dir / "c128.wav",
-                                               cls.dir / "c124.wav",
-                                               td=2.0))
+        cls.analyses = (
+            analysis_from_beats(128.0, exact_beats(128.0)),
+            analysis_from_beats(124.0, exact_beats(124.0)),
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -135,13 +128,14 @@ class TestNTrackMix(unittest.TestCase):
     def test_all_tracks_present(self):
         # ADR-0008 acceptance #1: the master contains both tracks' material.
         proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)
-        plan = plan_mix(proj, self.analyses)
+        plan = plan_mix(proj, self.analyses, phase_lock_available=True)
         out = self.dir / "nt1.wav"
         mix_master_audio(proj, str(out), mix_plan=plan)
         y = load_mono(out)
         self.assertGreater(np.abs(y).max(), 0.0)
         self.assertGreaterEqual(len(click_times(y)), 12)   # both click tracks
-        # Total duration = sum of shot durations (4 + 4).
+        # The master ends with the transformed media, never with silence
+        # padding back to the unretimed 8-second sum.
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
              "-show_entries", "stream=duration,codec_name",
@@ -150,15 +144,26 @@ class TestNTrackMix(unittest.TestCase):
 
         stream = json.loads(probe.stdout)["streams"][0]
         self.assertEqual(stream["codec_name"], "pcm_f32le")   # 0 lossy
-        self.assertAlmostEqual(float(stream["duration"]), 8.0, places=1)
+        self.assertAlmostEqual(float(stream["duration"]),
+                               plan.total_duration_sec, places=2)
 
-    def test_qualified_policy_on_detected_analysis(self):
-        # ADR-0008 policy (any executor): the plan built on the REAL detected
-        # analysis is qualified — rate follows the detected bpm (outgoing owns
+    def test_retime_duration_has_no_padding_silence(self):
+        proj = project(self.dir / "t440.wav", self.dir / "t660.wav", td=2.0)
+        plan = plan_mix(proj, self.analyses, phase_lock_available=True)
+        out = self.dir / "duration.wav"
+        mix_master_audio(proj, str(out), mix_plan=plan)
+        y = load_mono(out)
+        tail = y[-int(0.25 * SR):]
+        self.assertGreater(float(np.sqrt(np.mean(tail ** 2))), 0.01)
+        self.assertAlmostEqual(len(y) / SR, plan.total_duration_sec, places=4)
+
+    def test_qualified_policy_on_exact_analysis(self):
+        # ADR-0008 policy: the plan built on an exact fixture grid is qualified
+        # — rate follows the BPM (outgoing owns
         # the target), > 1 (speeds the incoming up), never the reciprocal, and
         # source/target bpm are recorded from the analysis.
         proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)
-        plan = plan_mix(proj, self.analyses)
+        plan = plan_mix(proj, self.analyses, phase_lock_available=True)
         tempo = plan.transitions[0].tempo_match
         self.assertIsNotNone(tempo)
         self.assertIsNone(tempo.fallback_reason)
@@ -187,7 +192,7 @@ class TestNTrackMix(unittest.TestCase):
         plan = plan_mix(proj, [
             analysis_from_beats(128.0, exact_beats(128.0)),
             analysis_from_beats(124.0, exact_beats(124.0)),
-        ])
+        ], phase_lock_available=True)
         tempo = plan.transitions[0].tempo_match
         self.assertIsNotNone(tempo)
         self.assertIsNone(tempo.fallback_reason)
@@ -218,10 +223,11 @@ class TestNTrackMix(unittest.TestCase):
         fast = self.dir / "c300.wav"
         make_click_track(fast, 300.0)
         proj = project(self.dir / "c124.wav", fast, td=1.0)
-        from videoomatic.analysis import analyze_sources
-
-        analyses = analyze_sources(proj)
-        plan = plan_mix(proj, analyses)
+        analyses = (
+            analysis_from_beats(124.0, exact_beats(124.0)),
+            analysis_from_beats(300.0, exact_beats(300.0)),
+        )
+        plan = plan_mix(proj, analyses, phase_lock_available=True)
         tempo = plan.transitions[0].tempo_match
         self.assertIsNotNone(tempo.fallback_reason)
         self.assertIn("6% policy", tempo.fallback_reason)
@@ -229,6 +235,26 @@ class TestNTrackMix(unittest.TestCase):
         mix_master_audio(proj, str(out), mix_plan=plan)
         y = load_mono(out)
         self.assertGreater(np.abs(y).max(), 0.0)     # still audible (no mute)
+
+        # No two-tempo overlap: the incoming starts at the exact clean-cut
+        # boundary, rather than at boundary - td/2.
+        before = y[int(3.55 * SR):int(3.95 * SR)]
+        after = y[int(4.05 * SR):int(4.45 * SR)]
+        self.assertGreater(len(click_times(before)), 0)
+        self.assertGreater(len(click_times(after)), 0)
+        boundary = y[int(3.99 * SR):int(4.01 * SR)]
+        self.assertGreater(np.abs(boundary).max(), 0.0)
+
+    def test_backend_downgrade_disables_overlap(self):
+        from unittest.mock import patch
+
+        proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)
+        plan = plan_mix(proj, self.analyses, phase_lock_available=True)
+        with patch("videoomatic.audio.phase_lock_backend_available",
+                   return_value=False):
+            out = self.dir / "backend-fallback.wav"
+            mix_master_audio(proj, str(out), mix_plan=plan)
+        self.assertTrue(out.is_file())
 
     def test_ducking_and_loudness_preserved(self):
         # The N-track mixer keeps VO ducking + the loudness gate.

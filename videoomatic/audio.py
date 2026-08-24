@@ -1,20 +1,16 @@
-"""Audio mixing (Phase F, T025/T029; FR-E07/E18, ADR-0003/0007).
+"""N-track audio mixing (Phase F, T025a/T029a; ADR-0003/0008).
 
-Master = interleaved PCM float32 at 48 kHz. MVP policy (ADR-0007):
-
-- **With BGM**: source-video audio is MUTED (BGM is the only musical anchor);
-  master = BGM at reduced volume (ducked during VO) + intro/outro voice-over.
-- **Without BGM**: source audio is concatenated in clip order **unchanged**
-  (no tempo/pitch transformation) with an **equal-power audio crossfade**
-  centered on each transition window (FR-E18, ADR-0003 §7) + VO with ducking.
-  `ClipConfig.mute_source` and the persisted ADR-0004 `SelectedClipRange`
+Master = interleaved PCM float32 at 48 kHz. Every source contributes its own
+musical audio. Qualified boundaries are tempo-matched with an equal-power
+crossfade; fallback boundaries use a clean cut. VO and ducking remain optional.
+- `ClipConfig.mute_source` and the persisted ADR-0004 `SelectedClipRange`
   (start_sec/duration) drive which fragment is extracted — video and audio
   always belong to the same moment (FR-E26/SC-E24).
-- **Normalization**: gain from integrated loudness (never per-track peak) to
+- Normalization uses integrated loudness (never per-track peak) to
   `target_lufs` (-14 default) with a `true_peak_dbtp` ceiling (-1 default),
   via ffmpeg `loudnorm` two-pass linear mode (preserves dynamics). A fully
   silent master skips normalization (measured −inf) and keeps its PCM.
-- **Lossless + atomic**: writes float32 PCM WAV; the normalized file lands in a
+- Lossless + atomic publication writes float32 PCM WAV; the file lands in a
   sibling `.tmp`, is validated/fsynced, then replaces the destination —
   a failure never truncates a previous master. AAC is encoded exactly once at
   the final mux (Phase G). Zero lossy encodes in the mix chain (T029).
@@ -36,7 +32,6 @@ from typing import Sequence
 
 from .models import Project, SelectedClipRange
 
-BGM_VOLUME_DB = -6.0     # BGM sits under the voice-over (E4-2: "volumen reducido")
 SAMPLE_RATE = 48000      # canonical master rate (ADR-0003 §7)
 
 _LOUDNORM_JSON = re.compile(r"\{.*\}", re.DOTALL)
@@ -53,7 +48,7 @@ def linear_to_db(linear: float) -> float:
 
 
 def duck_gain_db(duck_source_db: float, active: bool) -> float:
-    """Gain in dB applied to the bed (source or BGM) while VO is active."""
+    """Gain in dB applied to the source bed while VO is active."""
     return duck_source_db if active else 0.0
 
 
@@ -130,8 +125,7 @@ def _duck_volume_expr(windows: list[tuple[float, float]], gain_linear: float) ->
 
 
 def _crossfade_gain_expr(lead_window: tuple[float, float] | None,
-                         tail_window: tuple[float, float] | None,
-                         td: float) -> str:
+                         tail_window: tuple[float, float] | None) -> str:
     """Equal-power gain envelope for one clip's segment (FR-E18, ADR-0003 §7).
 
     Outside the transition windows the gain is 1. Inside a **lead** window the
@@ -144,11 +138,11 @@ def _crossfade_gain_expr(lead_window: tuple[float, float] | None,
     if lead_window is not None:
         ws, we = lead_window
         expr = (f"if(between(t,{ws:.6f},{we:.6f}),"
-                f"sin(PI/2*(t-{ws:.6f})/{td:.6f}),{expr})")
+                f"sin(PI/2*(t-{ws:.6f})/{we - ws:.6f}),{expr})")
     if tail_window is not None:
         ws, we = tail_window
         expr = (f"if(between(t,{ws:.6f},{we:.6f}),"
-                f"cos(PI/2*(t-{ws:.6f})/{td:.6f}),{expr})")
+                f"cos(PI/2*(t-{ws:.6f})/{we - ws:.6f}),{expr})")
     return expr
 
 
@@ -205,14 +199,27 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     td = (project.transition.duration_sec
           if project.transition.kind != "cut" else 0.0)
     crossfade = td > 0 and len(project.sources) > 1
-    half = td / 2.0
-    # Sequential boundaries (no BPM snapping here): start of each clip.
-    starts: list[float] = []
-    acc = 0.0
-    for i, clip in enumerate(project.sources):
-        _, dur = segment_for(i, clip)
-        starts.append(acc)
-        acc += dur
+    # A persisted automix plan controls the real master timeline. A fallback
+    # boundary has zero audio overlap: visual transitions may remain, but two
+    # unsynchronised kick grids are never mixed (ADR-0008 acceptance #5).
+    if mix_plan is not None:
+        starts = [cut.start_sec for cut in mix_plan.cuts]
+    else:
+        starts = []
+        acc = 0.0
+        for i, clip in enumerate(project.sources):
+            _, dur = segment_for(i, clip)
+            starts.append(acc)
+            acc += dur
+    boundary_fades: list[float] = []
+    for i in range(max(0, len(project.sources) - 1)):
+        if not crossfade:
+            boundary_fades.append(0.0)
+        elif mix_plan is None:
+            boundary_fades.append(td)
+        else:
+            boundary_fades.append(td if _qualified_tempo(mix_plan, i + 1)
+                                  is not None else 0.0)
     n = len(project.sources)
     seg_labels: list[str] = []
     _retime_meta: dict[int, tuple] = {}
@@ -226,8 +233,8 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
         # on its overlapping side and gains a sin/cos envelope; the segments
         # overlap by td at each boundary and are summed with amix — the
         # window [C−td/2, C+td/2] matches the Director's (no level dip).
-        lead = half if (crossfade and i > 0) else 0.0
-        tail = half if (crossfade and i < n - 1) else 0.0
+        lead = boundary_fades[i - 1] / 2.0 if i > 0 else 0.0
+        tail = boundary_fades[i] / 2.0 if i < n - 1 else 0.0
         span_len = dur + lead + tail
         if clip.mute_source or _probe_audio(path) is None:
             # mute_source or silent clip (E4-3): placeholder silence of the
@@ -252,19 +259,22 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
         else:
             filters.append(_exact_segment(src, span_start, span_len, f"c{i}"))
             seg_labels.append(f"[c{i}]")
-    if crossfade:
+    if any(boundary_fades):
         voiced: list[str] = []
         for i, label in enumerate(seg_labels):
             start = starts[i]
             lead_win = None
             tail_win = None
-            if i > 0:
+            if i > 0 and boundary_fades[i - 1] > 0:
+                half = boundary_fades[i - 1] / 2.0
                 lead_win = (start - half, start + half)
-            if i < n - 1:
-                end = start + segment_for(i, project.sources[i])[1]
+            if i < n - 1 and boundary_fades[i] > 0:
+                half = boundary_fades[i] / 2.0
+                end = starts[i + 1]
                 tail_win = (end - half, end + half)
-            gain = _crossfade_gain_expr(lead_win, tail_win, td)
-            delay_ms = int(round((start - (half if i > 0 else 0.0)) * 1000))
+            gain = _crossfade_gain_expr(lead_win, tail_win)
+            lead_offset = (boundary_fades[i - 1] / 2.0 if i > 0 else 0.0)
+            delay_ms = int(round((start - lead_offset) * 1000))
             if i in _retime_meta:
                 # ADR-0008/T025a: the retimed track is placed so its anchor
                 # lands on the outgoing grid; the executor's constant latency
@@ -272,7 +282,7 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
                 tempo, latency, anchor_in_seg = _retime_meta[i]
                 anchor_sec = tempo.anchors[0].output_sample / SAMPLE_RATE
                 placed = anchor_sec - latency - anchor_in_seg / tempo.playback_rate
-                delay_ms = int(round(placed * 1000))
+                delay_ms = max(0, int(round(placed * 1000)))
             # place the extended segment at its absolute timeline offset
             # and apply its equal-power envelope (volume `t` is absolute).
             filters.append(
@@ -285,9 +295,15 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     elif len(seg_labels) == 1:
         filters.append(f"{seg_labels[0]}apad=whole_dur={total_sec:.6f}[bedp]")
     else:
-        chain = "".join(seg_labels)
-        filters.append(f"{chain}concat=n={len(seg_labels)}:v=0:a=1,"
-                       f"apad=whole_dur={total_sec:.6f}[bedp]")
+        # Clean-cut placement. This also handles a mixture of qualified and
+        # fallback boundaries where all fades happened to be disabled.
+        placed = []
+        for i, label in enumerate(seg_labels):
+            delay_ms = int(round(starts[i] * 1000))
+            filters.append(f"{label}adelay={delay_ms}|{delay_ms}[p{i}]")
+            placed.append(f"[p{i}]")
+        filters.append(f"{''.join(placed)}amix=inputs={len(placed)}:"
+                       f"normalize=0,apad=whole_dur={total_sec:.6f}[bedp]")
 
     # Voice-overs: intro at 0, outro at total − duration, with the configured
     # fades bounded to the VO duration (PR #14 review).
@@ -408,7 +424,9 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
     """
     ranges = tuple(ranges or ())
     ranges_by_index = {r.clip_index: r for r in ranges}
-    if total_sec is None:
+    if total_sec is None and mix_plan is not None:
+        total = float(mix_plan.total_duration_sec)
+    elif total_sec is None:
         total = sum(
             (ranges_by_index[i].duration_sec if i in ranges_by_index
              else c.duration_sec)
@@ -448,6 +466,11 @@ def _ffmpeg_has_filter(name: str) -> bool:
     proc = subprocess.run(["ffmpeg", "-hide_banner", "-filters"],
                           capture_output=True, text=True)
     return proc.returncode == 0 and name in proc.stdout
+
+
+def phase_lock_backend_available() -> bool:
+    """Whether this host has an executor proven to keep beats within 10 ms."""
+    return _ffmpeg_has_filter("rubberband")
 
 
 def retime_track(in_wav: str | Path, out_wav: str | Path,
@@ -565,7 +588,8 @@ def _qualified_tempo(mix_plan, clip_index: int):
     if clip_index - 1 >= len(transitions):
         return None
     tempo = transitions[clip_index - 1].tempo_match
-    if tempo is None or tempo.fallback_reason is not None:
+    if (tempo is None or tempo.fallback_reason is not None
+            or not phase_lock_backend_available()):
         return None
     return tempo
 

@@ -1,8 +1,8 @@
 # video-o-matic
 
-Automatic BPM-synced music-video mix compiler. Given N input videos and a music
-track, it detects the BPM, extracts a configurable duration from each clip,
-sequences them with transitions aligned to the beat grid, applies text/logo
+Automatic BPM-synced music-video mix compiler. Given N input videos, it analyzes
+and automatically mixes their embedded musical tracks, extracts a configurable
+duration from each clip, applies beat-locked transitions and text/logo
 overlays, mixes voice-over, and exports in two formats: **16:9 (YouTube)** and
 **9:16 (TikTok/Shorts)**.
 
@@ -42,8 +42,8 @@ pip install -r requirements.txt
 ```bash
 python -m videoomatic doctor                       # hardware / render capabilities
 python -m videoomatic validate project.json      # semantics + ffprobe sources
-python -m videoomatic analyze music.mp3          # BPM / beat grid
-python -m videoomatic plan project.json --audio music.mp3   # cut timeline (BPM snap)
+python -m videoomatic analyze video/scene1.mp4   # inspect one source track
+python -m videoomatic plan project.json          # analyze N tracks + automix plan
 python -m videoomatic render project.json        # pending Phase 7
 python -m videoomatic gui                        # PySide6 desktop (Phase 2)
 ```
@@ -72,7 +72,6 @@ Run `python -m videoomatic doctor` to see what your machine offers.
   "transition": {"kind": "crossfade", "duration_sec": 0.5},
   "overlays": {"text": "MY MIX", "text_position": "bottom-center"},
   "voice_over": {"outro_path": "audio/suscribete.wav", "duck_source_db": -12},
-  "background_music": "music/track.mp3",
   "sync_to_bpm": true,
   "output_dir": "output"
 }
