@@ -152,31 +152,38 @@ class TestNTrackMix(unittest.TestCase):
         self.assertEqual(stream["codec_name"], "pcm_f32le")   # 0 lossy
         self.assertAlmostEqual(float(stream["duration"]), 8.0, places=1)
 
+    def test_qualified_policy_on_detected_analysis(self):
+        # ADR-0008 policy (any executor): the plan built on the REAL detected
+        # analysis is qualified — rate follows the detected bpm (outgoing owns
+        # the target), > 1 (speeds the incoming up), never the reciprocal, and
+        # source/target bpm are recorded from the analysis.
+        proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)
+        plan = plan_mix(proj, self.analyses)
+        tempo = plan.transitions[0].tempo_match
+        self.assertIsNotNone(tempo)
+        self.assertIsNone(tempo.fallback_reason)
+        self.assertAlmostEqual(tempo.playback_rate,
+                               self.analyses[0].bpm / self.analyses[1].bpm)
+        self.assertGreater(tempo.playback_rate, 1.0)
+        self.assertEqual(tempo.source_bpm, self.analyses[1].bpm)
+        self.assertEqual(tempo.target_bpm, self.analyses[0].bpm)
+
     def test_qualified_incoming_retimed_onto_target_grid(self):
         # ADR-0008 acceptance #3 (execution): the mixer retimes the qualified
         # 124 BPM incoming and places it so its clicks land on the outgoing
         # 128 BPM grid within 10 ms (executor latency compensated). The plan
         # is rebuilt on the fixture's EXACT grid (test_tempo pattern) so the
         # measured clicks are compared against the TRUE 128 BPM grid instead
-        # of the detection-quantized one; the detection-side policy (rate =
-        # detected ratio, > 1, no fallback) is asserted separately on the
-        # real analysis.
+        # of the detection-quantized one. The <=10 ms gate is only reachable
+        # with the CONSTANT-latency rubberband executor (T026): the atempo
+        # fallback jitters transients ~22 ms and is validated by policy tests,
+        # not by this grid measurement.
+        from videoomatic.audio import _ffmpeg_has_filter
+
+        if not _ffmpeg_has_filter("rubberband"):
+            self.skipTest("ffmpeg without rubberband: atempo jitter cannot "
+                          "meet the 10 ms gate")
         proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)
-        # (a) Policy on the REAL detected analysis: qualified, ratio on the
-        # detected bpm (outgoing owns the target), never inverted.
-        plan_real = plan_mix(proj, self.analyses)
-        tempo_real = plan_real.transitions[0].tempo_match
-        self.assertIsNotNone(tempo_real)
-        self.assertIsNone(tempo_real.fallback_reason)
-        self.assertAlmostEqual(
-            tempo_real.playback_rate,
-            self.analyses[0].bpm / self.analyses[1].bpm)
-        self.assertGreater(tempo_real.playback_rate, 1.0)
-        self.assertEqual(tempo_real.source_bpm, self.analyses[1].bpm)
-        self.assertEqual(tempo_real.target_bpm, self.analyses[0].bpm)
-        # (b) Execution: plan over the EXACT fixture grid (124→128). After
-        # placement the retimed incoming must land on the 128 BPM grid within
-        # 10 ms, with its anchor exactly at output_sample / SR.
         plan = plan_mix(proj, [
             analysis_from_beats(128.0, exact_beats(128.0)),
             analysis_from_beats(124.0, exact_beats(124.0)),

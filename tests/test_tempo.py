@@ -201,6 +201,15 @@ class TestOverlapPhase(unittest.TestCase):
         # 128/124, compensate the executor's constant latency (the mixer does
         # this with adelay at placement time) and measure the ACTUAL clicks
         # against the 128 BPM grid — every overlap beat <= 10 ms residual.
+        from videoomatic.audio import _ffmpeg_has_filter
+
+        if not _ffmpeg_has_filter("rubberband"):
+            # The <=10 ms gate is only reachable with the CONSTANT-latency
+            # rubberband executor; the atempo fallback jitters transients
+            # ~22 ms (documented in ADR-0008/T026) and must not pretend to
+            # meet the gate.
+            self.skipTest("ffmpeg without rubberband: atempo jitter cannot "
+                          "meet the 10 ms gate")
         out = self.dir / "incoming_retimed.wav"
         _, _, latency = retime_track(self.dir / "c124.wav", out,
                                      128.0 / 124.0)
