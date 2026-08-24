@@ -28,8 +28,9 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-2"   # bump when the analysis schema/semantics change
+ANALYSIS_VERSION = "e-3"   # e-3: beat hop 128 (10ms phase gate, ADR-0008)
                            # e-2: content-hash fingerprint (PR #13 review)
+BEAT_HOP = 128             # librosa hop for beat timestamps (5.8ms @ 22050)
 
 WAVEFORM_POINTS = 512      # envelope buckets for the UI
 

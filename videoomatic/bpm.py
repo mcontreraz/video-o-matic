@@ -21,18 +21,23 @@ DETECTION_HINT = (
 )
 
 
-def _detect_librosa(audio_path: Path, sr: int | None, start_bpm: float, end_bpm: float) -> BeatInfo:
+def _detect_librosa(audio_path: Path, sr: int | None, start_bpm: float,
+                   end_bpm: float, hop_length: int = 512) -> BeatInfo:
     import librosa  # local import: optional dependency
 
     y, sr = librosa.load(str(audio_path), sr=sr, mono=True)
     try:
         tempo, beat_frames = librosa.beat.beat_track(
-            y=y, sr=sr, start_bpm=start_bpm, max_tempo=end_bpm
+            y=y, sr=sr, start_bpm=start_bpm, max_tempo=end_bpm,
+            hop_length=hop_length,
         )
     except TypeError:  # librosa >= 1.0 dropped max_tempo
-        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, start_bpm=start_bpm)
+        tempo, beat_frames = librosa.beat.beat_track(
+            y=y, sr=sr, start_bpm=start_bpm, hop_length=hop_length)
     tempo = float(tempo[0] if hasattr(tempo, "__len__") else tempo)
-    beats = [round(float(t), 4) for t in librosa.frames_to_time(beat_frames, sr=sr)]
+    beats = [round(float(t), 4)
+             for t in librosa.frames_to_time(beat_frames, sr=sr,
+                                             hop_length=hop_length)]
     # Heuristic downbeats: assume 4/4 and treat the first beat as bar start.
     downbeats = beats[0::4]
     return BeatInfo(bpm=round(tempo, 2), beats_sec=tuple(beats), downbeats_sec=tuple(downbeats))
@@ -63,6 +68,7 @@ def detect_beat_info(
     start_bpm: float = 60.0,
     end_bpm: float = 200.0,
     backend: str | None = None,
+    hop_length: int = 512,
 ) -> BeatInfo:
     """Detect BPM and beat times for an audio file.
 
@@ -78,7 +84,8 @@ def detect_beat_info(
 
     try:
         if backend in (None, "librosa"):
-            return _detect_librosa(path, sr, start_bpm, end_bpm)
+            return _detect_librosa(path, sr, start_bpm, end_bpm,
+                                    hop_length=hop_length)
     except Exception:
         if backend == "librosa":
             raise

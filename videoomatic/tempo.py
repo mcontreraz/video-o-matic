@@ -28,8 +28,16 @@ def playback_rate(target_bpm: float, source_bpm: float) -> float:
 
 
 def is_constant_tempo(beats: tuple[float, ...],
-                      tolerance: float = CONSTANT_VARIATION) -> bool:
-    """Normalized inter-beat interval variation <= `tolerance` → constant."""
+                      tolerance: float | None = None,
+                      quantization_sec: float = 128.0 / 22050.0) -> bool:
+    """Normalized inter-beat interval variation → constant tempo.
+
+    The gate is detection-aware (T026): beat timestamps are quantized to the
+    analyzer hop (`quantization_sec`), which inflates the measured interval
+    variation by up to `2 * quantization / interval`. A track is constant when
+    the measured CV is within that detection floor — otherwise the 10 ms phase
+    gate could never be met by any real (quantized) analysis.
+    """
     if len(beats) < 3:
         return True
     intervals = [b - a for a, b in zip(beats, beats[1:])]
@@ -37,7 +45,10 @@ def is_constant_tempo(beats: tuple[float, ...],
     if mean <= 0:
         return True
     variance = sum((iv - mean) ** 2 for iv in intervals) / len(intervals)
-    return (variance ** 0.5) / mean <= tolerance
+    cv = (variance ** 0.5) / mean
+    floor = (CONSTANT_VARIATION if tolerance is not None
+             else max(CONSTANT_VARIATION, 2.0 * quantization_sec / mean))
+    return cv <= floor
 
 
 def map_beat(source_beat: float, source_anchor: float, output_anchor: float,
@@ -100,7 +111,7 @@ def build_tempo_match(source, target, in_start: float, boundary_sec: float,
     if (source.tempo_confidence < MIN_TEMPO_CONFIDENCE
             or target.tempo_confidence < MIN_TEMPO_CONFIDENCE):
         return _fallback(source_bpm, target_bpm, "low tempo confidence")
-    if not is_constant_tempo(source.beats_sec):
+    if not is_constant_tempo(source.beats_sec, quantization_sec=128.0 / 22050.0):
         return _fallback(source_bpm, target_bpm,
                          "incoming tempo not constant (variable-tempo unsupported)")
 
