@@ -187,7 +187,6 @@ class TestGuiShell(unittest.TestCase):
                                        outro_path="outro.wav",
                                        duck_source_db=-9.0,
                                        fade_in_ms=120, fade_out_ms=340),
-            background_music="bgm.wav",
             output_dir="custom-out",
             fade_in_sec=0.5, fade_out_sec=0.75,
         )
@@ -201,7 +200,7 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(reloaded.overlays.text_font_size, 64)
         self.assertEqual(reloaded.voice_over, full.voice_over)
         self.assertEqual(reloaded.output_dir, "custom-out")
-        self.assertEqual(reloaded.background_music, "bgm.wav")
+        self.assertFalse(hasattr(reloaded, "background_music"))
         self.assertEqual(reloaded.fade_in_sec, 0.5)
         self.assertEqual(reloaded.fade_out_sec, 0.75)
         window._worker.shutdown()
@@ -270,7 +269,9 @@ class TestGuiShell(unittest.TestCase):
         import unittest.mock as mock
 
         window = self._window()
-        window._bgm_edit.setText("music-a.wav")
+        source = make_dummy_media(self.dir, "music-a.mp4")
+        window._clips.addItem(window._clips_model_item(
+            ClipConfig(str(source), 5.0)))
         window._sync_check.setChecked(True)
         window._debounce.stop()
         project = window._build_project()
@@ -282,22 +283,24 @@ class TestGuiShell(unittest.TestCase):
             window._on_analysis_result((generation, (), None, "decoder error"))
             window._maybe_run_analysis(project)
             self.assertEqual(submit.call_count, 1)
-        self.assertEqual(window._analysis_failed_path, "music-a.wav")
+        self.assertEqual(window._analysis_failed_path, str(source))
         window._worker.shutdown()
 
-    def test_new_bgm_never_uses_old_beat_cache(self):
+    def test_new_first_source_never_uses_old_beat_cache(self):
         import unittest.mock as mock
 
         window = self._window()
         window._analysis_path = "old.wav"
         window._beats = (0.0, 0.5, 1.0)
         window._bpm = 120.0
-        window._bgm_edit.setText("new.wav")
+        source = make_dummy_media(self.dir, "new.mp4")
+        window._clips.addItem(window._clips_model_item(
+            ClipConfig(str(source), 5.0)))
         window._sync_check.setChecked(True)
         window._debounce.stop()
         with mock.patch.object(window._worker, "submit_analysis") as submit:
             window._refresh_plan()
-        submit.assert_called_once_with(window._analysis_generation, "new.wav")
+        submit.assert_called_once_with(window._analysis_generation, str(source))
         self.assertEqual(window.timeline.beats_sec, ())
         self.assertIsNone(window.timeline.bpm)
         window._worker.shutdown()

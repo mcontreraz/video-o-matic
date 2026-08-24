@@ -100,6 +100,28 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(plan.cuts[1].start_sec, 5.0)
         self.assertIsNone(plan.bpm)
 
+    def test_resolve_segment_consumes_linked_av_tempo_map(self):
+        from videoomatic.mix_planner import plan_mix
+        from videoomatic.models import AudioAnalysis
+        from videoomatic.tempo import source_time_for_frame
+
+        project = make_project(sync_to_bpm=True)
+
+        def analysis(bpm):
+            beats = tuple(i * 60.0 / bpm for i in range(20))
+            return AudioAnalysis(duration_sec=8.0, sample_rate=22050,
+                                 bpm=bpm, tempo_confidence=0.99,
+                                 beats_sec=beats, backend="fixture")
+
+        plan = plan_mix(project, [analysis(128.0), analysis(124.0)],
+                        phase_lock_available=True, fps=YOUTUBE.fps)
+        director = Director(project, YOUTUBE)
+        state = director.resolve_segment(5.5, plan)
+        tempo = plan.transitions[0].tempo_match
+        self.assertAlmostEqual(state.local_sec,
+                               source_time_for_frame(5.5, tempo), places=6)
+        self.assertNotAlmostEqual(state.local_sec, 5.5 - plan.cuts[1].start_sec)
+
 
 if __name__ == "__main__":
     unittest.main()

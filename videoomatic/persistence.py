@@ -17,6 +17,7 @@ from .geometry import anchor_to_rect, rect_to_anchor
 from .models import (
     LOGO_WIDTH_NORM,
     SCHEMA_VERSION,
+    MigrationError,
     AudioAnalysis,
     BeatInfo,
     ClipAnalysis,
@@ -152,7 +153,6 @@ def project_to_dict(project: Project) -> JSON:
             "fade_in_ms": project.voice_over.fade_in_ms,
             "fade_out_ms": project.voice_over.fade_out_ms,
         },
-        "background_music": project.background_music,
         "output_dir": project.output_dir,
         "sync_to_bpm": project.sync_to_bpm,
         "fade_in_sec": project.fade_in_sec,
@@ -178,6 +178,12 @@ def project_from_dict(data: JSON) -> Project:
     An explicit `selection_mode` always wins over the migration default.
     """
     declared_version = int(data.get("version", 1))  # missing version = legacy v1
+    if data.get("background_music"):
+        # ADR-0008: BGM was removed from the schema. Migrate explicitly.
+        raise MigrationError(
+            "project uses legacy `background_music` (ADR-0008 removed it): "
+            "ingest that media as a normal source track instead — it must "
+            "never be reused as a separate BGM path")
     legacy = declared_version < SCHEMA_VERSION
     sources = tuple(
         ClipConfig(
@@ -236,7 +242,6 @@ def project_from_dict(data: JSON) -> Project:
         transition=transition,
         overlays=overlays,
         voice_over=voice_over,
-        background_music=data.get("background_music"),
         output_dir=str(data.get("output_dir", "output")),
         sync_to_bpm=bool(data.get("sync_to_bpm", False)),
         fade_in_sec=float(data.get("fade_in_sec", 0.0)),
@@ -462,6 +467,71 @@ def audio_analysis_from_dict(data: JSON) -> AudioAnalysis:
     )
 
 
+def _beat_anchor_to_dict(anchor) -> JSON:
+    return {"source_beat_index": anchor.source_beat_index,
+            "target_beat_index": anchor.target_beat_index,
+            "source_sample": anchor.source_sample,
+            "output_sample": anchor.output_sample,
+            "is_downbeat": anchor.is_downbeat}
+
+
+def _beat_anchor_from_dict(data: JSON):
+    from .models import BeatAnchor
+
+    return BeatAnchor(source_beat_index=int(data["source_beat_index"]),
+                      target_beat_index=int(data["target_beat_index"]),
+                      source_sample=int(data["source_sample"]),
+                      output_sample=int(data["output_sample"]),
+                      is_downbeat=bool(data.get("is_downbeat", False)))
+
+
+def _tempo_segment_to_dict(seg) -> JSON:
+    return {"source_start_sample": seg.source_start_sample,
+            "source_end_sample": seg.source_end_sample,
+            "output_start_sample": seg.output_start_sample,
+            "output_end_sample": seg.output_end_sample,
+            "playback_rate": seg.playback_rate}
+
+
+def _tempo_segment_from_dict(data: JSON):
+    from .models import TempoSegment
+
+    return TempoSegment(source_start_sample=int(data["source_start_sample"]),
+                        source_end_sample=int(data["source_end_sample"]),
+                        output_start_sample=int(data["output_start_sample"]),
+                        output_end_sample=int(data["output_end_sample"]),
+                        playback_rate=float(data["playback_rate"]))
+
+
+def tempo_match_to_dict(plan) -> JSON:
+    return {"source_bpm": plan.source_bpm,
+            "target_bpm": plan.target_bpm,
+            "playback_rate": plan.playback_rate,
+            "variable_tempo": plan.variable_tempo,
+            "anchors": [_beat_anchor_to_dict(a) for a in plan.anchors],
+            "segments": [_tempo_segment_to_dict(seg) for seg in plan.segments],
+            "phase_error_ms": list(plan.phase_error_ms),
+            "confidence": plan.confidence,
+            "fallback_reason": plan.fallback_reason}
+
+
+def tempo_match_from_dict(data: JSON):
+    from .models import TempoMatchPlan
+
+    return TempoMatchPlan(
+        source_bpm=float(data["source_bpm"]),
+        target_bpm=float(data["target_bpm"]),
+        playback_rate=float(data["playback_rate"]),
+        variable_tempo=bool(data.get("variable_tempo", False)),
+        anchors=tuple(_beat_anchor_from_dict(a) for a in data.get("anchors", ())),
+        segments=tuple(_tempo_segment_from_dict(seg)
+                       for seg in data.get("segments", ())),
+        phase_error_ms=tuple(float(e) for e in data.get("phase_error_ms", ())),
+        confidence=float(data.get("confidence", 0.0)),
+        fallback_reason=data.get("fallback_reason"),
+    )
+
+
 def transition_plan_to_dict(plan: TransitionPlan) -> JSON:
     return {
         "outgoing_index": plan.outgoing_index,
@@ -475,6 +545,8 @@ def transition_plan_to_dict(plan: TransitionPlan) -> JSON:
         "gain_in_db": plan.gain_in_db,
         "curve": plan.curve,
         "confidence": plan.confidence,
+        "tempo_match": (tempo_match_to_dict(plan.tempo_match)
+                        if plan.tempo_match is not None else None),
         "notes": list(plan.notes),
     }
 
@@ -492,6 +564,8 @@ def transition_plan_from_dict(data: JSON) -> TransitionPlan:
         gain_in_db=float(data.get("gain_in_db", 0.0)),
         curve=str(data.get("curve", "equal-power")),
         confidence=float(data.get("confidence", 0.0)),
+        tempo_match=(tempo_match_from_dict(data["tempo_match"])
+                     if data.get("tempo_match") else None),
         notes=tuple(data.get("notes", ())),
     )
 
@@ -517,7 +591,11 @@ def mix_plan_to_dict(plan) -> JSON:
         "confidence": plan.confidence,
         "bpm": plan.bpm,
         "ranges": [selected_clip_range_to_dict(r) for r in plan.ranges],
+        "transitions": [transition_plan_to_dict(t) for t in plan.transitions],
         "notes": list(plan.notes),
+        "fade_in_sec": plan.fade_in_sec,
+        "fade_out_sec": plan.fade_out_sec,
+        "fps": plan.fps,
     }
 
 
@@ -541,5 +619,10 @@ def mix_plan_from_dict(data: JSON):
         bpm=data.get("bpm"),
         ranges=tuple(selected_clip_range_from_dict(r)
                      for r in data.get("ranges", ())),
+        transitions=tuple(transition_plan_from_dict(t)
+                          for t in data.get("transitions", ())),
         notes=tuple(data.get("notes", ())),
+        fade_in_sec=float(data.get("fade_in_sec", 0.0)),
+        fade_out_sec=float(data.get("fade_out_sec", 0.0)),
+        fps=int(data.get("fps", 30)),
     )

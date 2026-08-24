@@ -81,26 +81,28 @@ son MVP; no existe BGM separada.
 - [x] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
   confianza baja, determinismo/cache, snap dentro de un frame y SelectedClipRange
   persistido (SC-E10/E17/E20..E24)
-- [ ] T024a [MVP] [P] ADR-0008 schema/coordinator: eliminar BGM de Project/CLI/GUI,
+- [x] T024a [MVP] [P] ADR-0008 schema/coordinator: eliminar BGM de Project/CLI/GUI,
   migración explícita de proyectos legacy y `AudioAnalysis` cacheado para cada
   source; validar al menos dos pistas con audio decodificable
-- [ ] T024b [MVP] [P] Planner N-track: `TempoMatchPlan` constante por transición,
+- [x] T024b [MVP] [P] Planner N-track: `TempoMatchPlan` constante por transición,
   ratio exacto target/source, anchors 48 kHz, outgoing/master target, cap 6% y
   fallback honesto; persistencia + tests 124↔128 (nunca recíproco)
 
 ## Phase F — N-track mix + phase lock (spec E4/E8, ADR-0008)
 
-- [x] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
-  mezcla BGM + VO/ducking; sin BGM concatena audio fuente sin transformarlo; gain
-  LUFS, ceiling -1 dBTP, `master.wav` PCM y AAC una vez en mux
-- [ ] T026 [POST-MVP → P004/P006] Adapter `atempo` + `librosa.pitch_shift`, caps y
-  fixtures de clicks que midan fase real; nunca ocultar drift
-- [ ] T027 [POST-MVP → P006] Linked A/V mapping: `TempoMatchPlan` por segmentos,
-  sample clock 48 kHz vs frame clock y redondeo persistido
+- [x] T025 [SUPERSEDED por T025a] Base float32 48 kHz, VO/ducking, LUFS, ceiling
+  -1 dBTP, `master.wav` PCM y AAC una vez; su política single-BGM queda desactivada
+- [x] T025a [MVP] [P] Reemplazar routing BGM por N selected source tracks: decode
+  único, transitions equal-power y todas las pistas presentes en el master
+- [x] T026 [MVP] [P] Adapter constant-tempo + trim/delay del phase anchor; medir
+  TODOS los beats del overlap <=10 ms, fallback limpio y fixtures 124↔128
+- [x] T027 [MVP] [P] Linked A/V: aplicar el mismo `TempoMatchPlan` a audio/video,
+  sample clock 48 kHz vs frame clock y redondeo persistido (<=1 frame)
 - [ ] T028 [POST-MVP → P005] Pedalboard/Rubber Band GPL-gated, convenio de ratio,
   tempo variable, strict/best-effort y failure modes
-- [x] T029 [MVP] Tests `test_audio.py`: true peak/LUFS, ducking, BGM única, audio
-  incidental silenciado, audio fuente sin BGM inalterado y 0 encodes lossy
+- [x] T029 [SUPERSEDED por T029a] Tests del mixer base single-BGM
+- [x] T029a [MVP] Tests N-track: pistas presentes, equal-power, phase <=10 ms,
+  fallback, A/V <=1 frame, true peak/LUFS, ducking y 0 encodes lossy
 
 ## Phase G — Encode (spec E5, FR-E08)
 
@@ -109,7 +111,7 @@ son MVP; no existe BGM separada.
 - [x] T031 [MVP] Fallback hw→software (libx264) y preflight
 - [x] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
-## Phase I-1 — GUI shell de producto (ADR-0002/0007, FR-E28) — arranca ANTES de Phase H
+## Phase I-1 — GUI shell de producto (ADR-0002/0008, FR-E28) — arranca ANTES de Phase H
 
 Replanificación (pedida por el owner): la UI se adelanta. Esta primera mitad usa
 solo lo ya mergeado (models + persistence + `Director.plan` + trimmer + composer +
@@ -170,7 +172,7 @@ T028 y T011 no son dependencias del MVP.
 Un flag diferido debe rechazarse con error claro, nunca degradarse silenciosamente ni
 declararse aplicado.
 
-## Backlog post-MVP (no bloquea T037 ni T041)
+## Backlog post-MVP (no bloquea T037 ni T044)
 
 - [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
 - [ ] P002 Fade-to-black, wipe y slide
@@ -179,7 +181,7 @@ declararse aplicado.
   extraído del viejo T019, asignado a P003
 - [ ] P004 Mejoras de backend/quality sobre el beatmatch constante ya obligatorio
 - [ ] P005 Tempo variable con `TempoMatchPlan` y Pedalboard/Rubber Band license-gated
-- [ ] P006 Retiming A/V vinculado, pitch/harmonía y EQ complementaria DJ
+- [ ] P006 Retiming A/V variable-tempo, pitch/harmonía y EQ complementaria DJ
 
 ## Parallel Opportunities
 

@@ -237,13 +237,23 @@ class Director:
         last_frame_step = 1.0 / fps
 
         def _local(t_: float, cut: Cut) -> float:
-            """Media time inside `cut`, clamped to a decodable frame."""
+            """Media time inside `cut`, including its linked tempo map."""
             media_duration = (cut.media_duration_sec
                               if cut.media_duration_sec is not None
                               else self.project.sources[cut.index].duration_sec)
-            decodable_duration = min(cut.duration_sec, media_duration)
-            return min(max(t_ - cut.start_sec, 0.0),
-                       max(decodable_duration - last_frame_step, 0.0))
+            local = t_ - cut.start_sec
+            transitions = getattr(plan, "transitions", ())
+            if cut.index > 0 and cut.index - 1 < len(transitions):
+                tempo = transitions[cut.index - 1].tempo_match
+                if (tempo is not None and tempo.fallback_reason is None
+                        and tempo.anchors):
+                    from .tempo import source_time_for_frame
+
+                    # The anchor's source clock is relative to the selected
+                    # media range; its output clock is the shared master.
+                    local = source_time_for_frame(t_, tempo)
+            return min(max(local, 0.0),
+                       max(media_duration - last_frame_step, 0.0))
 
         # Active cut: cuts abut sequentially, so the last cut whose start
         # precedes `t` is the active one.

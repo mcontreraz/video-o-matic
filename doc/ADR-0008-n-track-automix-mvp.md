@@ -55,6 +55,18 @@ phrase intelligence and DJ EQ remain post-MVP.
 - Already implemented single-file analysis remains useful: the coordinator invokes
   it once per source and aggregates the results by source identity.
 
+## Timeline coordinates and executor gate
+
+Analysis timestamps are local to each source. `TempoMatchPlan.output_sample`,
+`TransitionPlan` and the Director use the master clock. The planner maps the
+outgoing beat grid to that clock before comparing it with an incoming grid.
+Each transformed segment records its actual output start/end; the master ends
+with transformed media and is never lengthened with hidden silence.
+
+Rubber Band is the only MVP executor qualified for the `<= 10 ms` contract.
+Hosts without it record and render the clean fallback; `atempo` may be used for
+generic retiming but never for a transition labelled phase-locked.
+
 ## MVP acceptance
 
 1. Given three videos whose embedded tracks include a 124→128 BPM transition,
@@ -84,4 +96,3 @@ valid and reusable.
 - pitch shifting and complementary bass EQ;
 - phrase/downbeat inference beyond confidence-backed metadata;
 - manual deck, BPM, pitch or waveform editing controls.
-

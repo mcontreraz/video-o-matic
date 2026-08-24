@@ -1,20 +1,16 @@
-"""Audio mixing (Phase F, T025/T029; FR-E07/E18, ADR-0003/0007).
+"""N-track audio mixing (Phase F, T025a/T029a; ADR-0003/0008).
 
-Master = interleaved PCM float32 at 48 kHz. MVP policy (ADR-0007):
-
-- **With BGM**: source-video audio is MUTED (BGM is the only musical anchor);
-  master = BGM at reduced volume (ducked during VO) + intro/outro voice-over.
-- **Without BGM**: source audio is concatenated in clip order **unchanged**
-  (no tempo/pitch transformation) with an **equal-power audio crossfade**
-  centered on each transition window (FR-E18, ADR-0003 §7) + VO with ducking.
-  `ClipConfig.mute_source` and the persisted ADR-0004 `SelectedClipRange`
+Master = interleaved PCM float32 at 48 kHz. Every source contributes its own
+musical audio. Qualified boundaries are tempo-matched with an equal-power
+crossfade; fallback boundaries use a clean cut. VO and ducking remain optional.
+- `ClipConfig.mute_source` and the persisted ADR-0004 `SelectedClipRange`
   (start_sec/duration) drive which fragment is extracted — video and audio
   always belong to the same moment (FR-E26/SC-E24).
-- **Normalization**: gain from integrated loudness (never per-track peak) to
+- Normalization uses integrated loudness (never per-track peak) to
   `target_lufs` (-14 default) with a `true_peak_dbtp` ceiling (-1 default),
   via ffmpeg `loudnorm` two-pass linear mode (preserves dynamics). A fully
   silent master skips normalization (measured −inf) and keeps its PCM.
-- **Lossless + atomic**: writes float32 PCM WAV; the normalized file lands in a
+- Lossless + atomic publication writes float32 PCM WAV; the file lands in a
   sibling `.tmp`, is validated/fsynced, then replaces the destination —
   a failure never truncates a previous master. AAC is encoded exactly once at
   the final mux (Phase G). Zero lossy encodes in the mix chain (T029).
@@ -36,7 +32,6 @@ from typing import Sequence
 
 from .models import Project, SelectedClipRange
 
-BGM_VOLUME_DB = -6.0     # BGM sits under the voice-over (E4-2: "volumen reducido")
 SAMPLE_RATE = 48000      # canonical master rate (ADR-0003 §7)
 
 _LOUDNORM_JSON = re.compile(r"\{.*\}", re.DOTALL)
@@ -53,7 +48,7 @@ def linear_to_db(linear: float) -> float:
 
 
 def duck_gain_db(duck_source_db: float, active: bool) -> float:
-    """Gain in dB applied to the bed (source or BGM) while VO is active."""
+    """Gain in dB applied to the source bed while VO is active."""
     return duck_source_db if active else 0.0
 
 
@@ -130,8 +125,7 @@ def _duck_volume_expr(windows: list[tuple[float, float]], gain_linear: float) ->
 
 
 def _crossfade_gain_expr(lead_window: tuple[float, float] | None,
-                         tail_window: tuple[float, float] | None,
-                         td: float) -> str:
+                         tail_window: tuple[float, float] | None) -> str:
     """Equal-power gain envelope for one clip's segment (FR-E18, ADR-0003 §7).
 
     Outside the transition windows the gain is 1. Inside a **lead** window the
@@ -144,11 +138,11 @@ def _crossfade_gain_expr(lead_window: tuple[float, float] | None,
     if lead_window is not None:
         ws, we = lead_window
         expr = (f"if(between(t,{ws:.6f},{we:.6f}),"
-                f"sin(PI/2*(t-{ws:.6f})/{td:.6f}),{expr})")
+                f"sin(PI/2*(t-{ws:.6f})/{we - ws:.6f}),{expr})")
     if tail_window is not None:
         ws, we = tail_window
         expr = (f"if(between(t,{ws:.6f},{we:.6f}),"
-                f"cos(PI/2*(t-{ws:.6f})/{td:.6f}),{expr})")
+                f"cos(PI/2*(t-{ws:.6f})/{we - ws:.6f}),{expr})")
     return expr
 
 
@@ -166,8 +160,15 @@ def _bounded_vo_fades(duration_sec: float, fade_in_sec: float,
 
 
 def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
-                   ranges: Sequence[SelectedClipRange]) -> None:
-    """Render the pre-normalization mix to a temp float32 PCM WAV."""
+                   ranges: Sequence[SelectedClipRange], *,
+                   mix_plan=None, tmp_dir: str | Path | None = None) -> None:
+    """Render the pre-normalization mix to a temp float32 PCM WAV.
+
+    ADR-0008/T025a: all N source tracks are present in the master; an incoming
+    track with a QUALIFIED TempoMatchPlan is retimed (rubberband/atempo) and
+    placed so its anchor lands on the outgoing grid (executor latency
+    compensated at placement).
+    """
     inputs: list[str] = []
     filters: list[str] = []
     vo_windows: list[tuple[float, float]] = []
@@ -180,10 +181,6 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
             return chosen.start_sec, chosen.duration_sec
         return clip.start_offset_sec, clip.duration_sec
 
-    with_bgm = bool(project.background_music)
-    bgm_path = Path(project.background_music) if with_bgm else None
-    if bgm_path is not None and not bgm_path.is_file():
-        raise FileNotFoundError(f"background music not found: {bgm_path}")
     intro_path = (Path(project.voice_over.intro_path)
                   if project.voice_over.intro_path else None)
     outro_path = (Path(project.voice_over.outro_path)
@@ -196,77 +193,117 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
         inputs.append(str(path))
         return f"[{len(inputs) - 1}:a]"
 
-    # Bed: BGM (reduced volume) or the source-clip bed (crossfaded segments).
-    if with_bgm:
-        src = add_input(bgm_path)
-        filters.append(
-            f"{src}volume={db_to_linear(BGM_VOLUME_DB):.6f},"
-            f"aresample={SAMPLE_RATE},aformat=channel_layouts=stereo,"
-            f"atrim=0:{total_sec:.6f},asetpts=PTS-STARTPTS,"
-            f"apad=whole_dur={total_sec:.6f}[bed]")
+    # Bed: the N source tracks (ADR-0008) — crossfaded segments. The BGM-only
+    # routing of ADR-0007 was removed (T024a); retiming per TempoMatchPlan
+    # lands in T025a.
+    td = (project.transition.duration_sec
+          if project.transition.kind != "cut" else 0.0)
+    crossfade = td > 0 and len(project.sources) > 1
+    # A persisted automix plan controls the real master timeline. A fallback
+    # boundary has zero audio overlap: visual transitions may remain, but two
+    # unsynchronised kick grids are never mixed (ADR-0008 acceptance #5).
+    if mix_plan is not None:
+        starts = [cut.start_sec for cut in mix_plan.cuts]
     else:
-        td = (project.transition.duration_sec
-              if project.transition.kind != "cut" else 0.0)
-        crossfade = td > 0 and len(project.sources) > 1
-        half = td / 2.0
-        # Sequential boundaries (no BPM snapping here): start of each clip.
-        starts: list[float] = []
+        starts = []
         acc = 0.0
         for i, clip in enumerate(project.sources):
             _, dur = segment_for(i, clip)
             starts.append(acc)
             acc += dur
-        n = len(project.sources)
-        seg_labels: list[str] = []
-        for i, clip in enumerate(project.sources):
-            path = Path(clip.source_path)
-            if not path.is_file():
-                raise FileNotFoundError(f"source clip not found: {path}")
-            src = add_input(path)
-            start, dur = segment_for(i, clip)
-            # Equal-power crossfade (FR-E18): each segment is extended by td/2
-            # on its overlapping side and gains a sin/cos envelope; the segments
-            # overlap by td at each boundary and are summed with amix — the
-            # window [C−td/2, C+td/2] matches the Director's (no level dip).
-            lead = half if (crossfade and i > 0) else 0.0
-            tail = half if (crossfade and i < n - 1) else 0.0
-            span_len = dur + lead + tail
-            if clip.mute_source or _probe_audio(path) is None:
-                # mute_source or silent clip (E4-3): placeholder silence of the
-                # exact (extended) length keeps the timeline (PR #14 review).
-                filters.append(_silence(span_len, f"s{i}"))
-                seg_labels.append(f"[s{i}]")
-                continue
-            span_start = max(0.0, start - lead)
+    boundary_fades: list[float] = []
+    for i in range(max(0, len(project.sources) - 1)):
+        if not crossfade:
+            boundary_fades.append(0.0)
+        elif mix_plan is None:
+            boundary_fades.append(td)
+        else:
+            boundary_fades.append(td if _qualified_tempo(mix_plan, i + 1)
+                                  is not None else 0.0)
+    n = len(project.sources)
+    seg_labels: list[str] = []
+    _retime_meta: dict[int, tuple] = {}
+    for i, clip in enumerate(project.sources):
+        path = Path(clip.source_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"source clip not found: {path}")
+        src = add_input(path)
+        start, dur = segment_for(i, clip)
+        # Equal-power crossfade (FR-E18): each segment is extended by td/2
+        # on its overlapping side and gains a sin/cos envelope; the segments
+        # overlap by td at each boundary and are summed with amix — the
+        # window [C−td/2, C+td/2] matches the Director's (no level dip).
+        lead = boundary_fades[i - 1] / 2.0 if i > 0 else 0.0
+        tail = boundary_fades[i] / 2.0 if i < n - 1 else 0.0
+        span_len = dur + lead + tail
+        if clip.mute_source or _probe_audio(path) is None:
+            # mute_source or silent clip (E4-3): placeholder silence of the
+            # exact (extended) length keeps the timeline (PR #14 review).
+            filters.append(_silence(span_len, f"s{i}"))
+            seg_labels.append(f"[s{i}]")
+            continue
+        span_start = max(0.0, start - lead)
+        tempo = _qualified_tempo(mix_plan, i)
+        if tempo is not None and tmp_dir is not None:
+            # Retimed tracks use the clip CONTENT segment (anchor-relative);
+            # the equal-power envelope still handles the fade on the output
+            # timeline (ADR-0008/T025a).
+            retimed, latency, anchor_in_seg = _retime_segment(
+                path, start, dur, tempo, tmp_dir, i)
+            add_input(retimed)
+            filters.append(
+                f"[{len(inputs) - 1}:a]aresample={SAMPLE_RATE},"
+                f"aformat=channel_layouts=stereo[r{i}]")
+            seg_labels.append(f"[r{i}]")
+            _retime_meta[i] = (tempo, latency, anchor_in_seg)
+        else:
             filters.append(_exact_segment(src, span_start, span_len, f"c{i}"))
             seg_labels.append(f"[c{i}]")
-        if crossfade:
-            voiced: list[str] = []
-            for i, label in enumerate(seg_labels):
-                start = starts[i]
-                lead_win = None
-                tail_win = None
-                if i > 0:
-                    lead_win = (start - half, start + half)
-                if i < n - 1:
-                    end = start + segment_for(i, project.sources[i])[1]
-                    tail_win = (end - half, end + half)
-                gain = _crossfade_gain_expr(lead_win, tail_win, td)
-                delay_ms = int(round((start - (half if i > 0 else 0.0)) * 1000))
-                # place the extended segment at its absolute timeline offset
-                # and apply its equal-power envelope (volume `t` is absolute).
-                filters.append(
-                    f"{label}adelay={delay_ms}|{delay_ms},"
-                    f"volume='{gain}':eval=frame[v{i}]")
-                voiced.append(f"[v{i}]")
-            filters.append(f"{''.join(voiced)}amix=inputs={len(voiced)}:"
-                           f"normalize=0[bed]")
-        elif len(seg_labels) == 1:
-            filters.append(f"{seg_labels[0]}apad=whole_dur={total_sec:.6f}[bed]")
-        else:
-            chain = "".join(seg_labels)
-            filters.append(f"{chain}concat=n={len(seg_labels)}:v=0:a=1,"
-                           f"apad=whole_dur={total_sec:.6f}[bed]")
+    if any(boundary_fades):
+        voiced: list[str] = []
+        for i, label in enumerate(seg_labels):
+            start = starts[i]
+            lead_win = None
+            tail_win = None
+            if i > 0 and boundary_fades[i - 1] > 0:
+                half = boundary_fades[i - 1] / 2.0
+                lead_win = (start - half, start + half)
+            if i < n - 1 and boundary_fades[i] > 0:
+                half = boundary_fades[i] / 2.0
+                end = starts[i + 1]
+                tail_win = (end - half, end + half)
+            gain = _crossfade_gain_expr(lead_win, tail_win)
+            lead_offset = (boundary_fades[i - 1] / 2.0 if i > 0 else 0.0)
+            delay_ms = int(round((start - lead_offset) * 1000))
+            if i in _retime_meta:
+                # ADR-0008/T025a: the retimed track is placed so its anchor
+                # lands on the outgoing grid; the executor's constant latency
+                # is compensated here (T026).
+                tempo, latency, anchor_in_seg = _retime_meta[i]
+                anchor_sec = tempo.anchors[0].output_sample / SAMPLE_RATE
+                placed = anchor_sec - latency - anchor_in_seg / tempo.playback_rate
+                delay_ms = max(0, int(round(placed * 1000)))
+            # place the extended segment at its absolute timeline offset
+            # and apply its equal-power envelope (volume `t` is absolute).
+            filters.append(
+                f"{label}adelay={delay_ms}|{delay_ms},"
+                f"volume='{gain}':eval=frame[v{i}]")
+            voiced.append(f"[v{i}]")
+        filters.append(f"{''.join(voiced)}amix=inputs={len(voiced)}:"
+                       f"normalize=0[bed];"
+                       f"[bed]apad=whole_dur={total_sec:.6f}[bedp]")
+    elif len(seg_labels) == 1:
+        filters.append(f"{seg_labels[0]}apad=whole_dur={total_sec:.6f}[bedp]")
+    else:
+        # Clean-cut placement. This also handles a mixture of qualified and
+        # fallback boundaries where all fades happened to be disabled.
+        placed = []
+        for i, label in enumerate(seg_labels):
+            delay_ms = int(round(starts[i] * 1000))
+            filters.append(f"{label}adelay={delay_ms}|{delay_ms}[p{i}]")
+            placed.append(f"[p{i}]")
+        filters.append(f"{''.join(placed)}amix=inputs={len(placed)}:"
+                       f"normalize=0,apad=whole_dur={total_sec:.6f}[bedp]")
 
     # Voice-overs: intro at 0, outro at total − duration, with the configured
     # fades bounded to the VO duration (PR #14 review).
@@ -298,7 +335,7 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
 
     # Duck the bed during VO windows (deterministic volume expression).
     duck = db_to_linear(duck_gain_db(project.voice_over.duck_source_db, True))
-    filters.append(f"[bed]volume='{_duck_volume_expr(vo_windows, duck)}':eval=frame[music]")
+    filters.append(f"[bedp]volume='{_duck_volume_expr(vo_windows, duck)}':eval=frame[music]")
 
     mix_inputs = "[music]" + "".join(vo_inputs)
     filters.append(f"{mix_inputs}amix=inputs={1 + len(vo_inputs)}:normalize=0[mix]")
@@ -364,15 +401,16 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
                      *, total_sec: float | None = None,
                      target_lufs: float = -14.0,
                      true_peak_dbtp: float = -1.0,
-                     ranges: Sequence[SelectedClipRange] | None = None) -> str:
+                     ranges: Sequence[SelectedClipRange] | None = None,
+                     mix_plan=None) -> str:
     """Build the full audio mix and write `out_wav` (float32 PCM 48 kHz).
 
-    MVP policy (ADR-0007): with BGM the source audio is muted and the master is
-    BGM (reduced, ducked during VO) + VO; without BGM the source audio is
-    concatenated unchanged (with equal-power crossfades on the transition
-    windows) + VO with ducking. `ranges` (persisted ADR-0004 selections) decide
-    which source fragment each clip contributes — video and audio always share
-    the same moment (FR-E26/SC-E24). `mute_source` clips contribute silence.
+    ADR-0008/T025a: the master mixes ALL N source tracks (equal-power
+    crossfades on the transition windows; a qualified TempoMatchPlan retimes
+    the incoming track so its anchor lands on the outgoing grid — executor
+    latency compensated). VO with ducking stays optional. `ranges` (persisted
+    ADR-0004 selections) decide which source fragment each clip contributes
+    (FR-E26/SC-E24); `mute_source` clips contribute silence.
 
     The mix is normalized from integrated loudness to `target_lufs` (-14
     default) with a true-peak ceiling of `true_peak_dbtp` (-1 default); a
@@ -386,7 +424,9 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
     """
     ranges = tuple(ranges or ())
     ranges_by_index = {r.clip_index: r for r in ranges}
-    if total_sec is None:
+    if total_sec is None and mix_plan is not None:
+        total = float(mix_plan.total_duration_sec)
+    elif total_sec is None:
         total = sum(
             (ranges_by_index[i].duration_sec if i in ranges_by_index
              else c.duration_sec)
@@ -401,7 +441,8 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
     try:
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp) / "raw.wav"
-            _build_raw_mix(project, total, raw, ranges)
+            _build_raw_mix(project, total, raw, ranges,
+                           mix_plan=mix_plan, tmp_dir=tmp)
             measured = _loudnorm_measure(raw, target_lufs, true_peak_dbtp)
             if all(math.isfinite(v) for v in measured.values()):
                 _loudnorm_apply(raw, candidate, measured, target_lufs,
@@ -416,3 +457,160 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
         candidate.unlink(missing_ok=True)
         raise
     return out_wav
+
+
+# --------------------------------------------------------------------------- #
+# Constant-tempo retime executor (ADR-0008, T026)
+# --------------------------------------------------------------------------- #
+def _ffmpeg_has_filter(name: str) -> bool:
+    proc = subprocess.run(["ffmpeg", "-hide_banner", "-filters"],
+                          capture_output=True, text=True)
+    return proc.returncode == 0 and name in proc.stdout
+
+
+def phase_lock_backend_available() -> bool:
+    """Whether this host has an executor proven to keep beats within 10 ms."""
+    return _ffmpeg_has_filter("rubberband")
+
+
+def retime_track(in_wav: str | Path, out_wav: str | Path,
+                 playback_rate: float) -> tuple[str, str, float]:
+    """Retime a WAV by `playback_rate` (tempo change, pitch preserved).
+
+    ADR-0005 §3: `playback_rate = target_bpm / source_bpm`, passed verbatim.
+
+    Executor selection (T026): `rubberband` preserves transients (a *constant*
+    processing latency, compensated at placement time by the mixer) and is the
+    preferred backend for phase-qualified beatmatch; `atempo` (WSOLA) jitters
+    transients by ~20 ms and is the fallback — the phase validation decides
+    qualification honestly.
+
+    Returns (out_path, executor, latency_sec) where `latency_sec` is the
+    measured constant offset of the retimed audio (0 for atempo: it does not
+    expose a compensable constant).
+    """
+    if not 0.5 <= playback_rate <= 2.0:
+        raise ValueError(
+            f"tempo executors support 0.5..2.0, got {playback_rate!r} — use "
+            "the clean-cut fallback instead of clamping")
+    out = Path(out_wav)
+    executor = "rubberband" if _ffmpeg_has_filter("rubberband") else "atempo"
+    if executor == "rubberband":
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_wav),
+               "-af", f"rubberband=tempo={playback_rate:.6f}",
+               "-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), str(out)]
+    else:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_wav),
+               "-af", f"atempo={playback_rate:.6f}",
+               "-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"{executor} retime failed: {proc.stderr[-800:]}")
+    latency = (_measure_rubberband_latency(in_wav, out, playback_rate)
+               if executor == "rubberband" else 0.0)
+    return str(out), executor, latency
+
+
+def _click_peaks(path: Path, sr: int = SAMPLE_RATE) -> list[float]:
+    """First local-max onset per transient (sub-frame)."""
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1",
+                           "-ar", str(sr), "-f", "f32le", "-"],
+                          capture_output=True)
+    import numpy as np
+
+    y = np.frombuffer(proc.stdout, dtype=np.float32)
+    env = np.abs(y)
+    threshold = env.max() * 0.5
+    peaks, i, n = [], 0, len(env)
+    while i < n:
+        if env[i] > threshold:
+            j = i
+            while j + 1 < n and env[j + 1] >= env[j]:
+                j += 1
+            peaks.append(j / sr)
+            i = j + int(0.06 * sr)
+        else:
+            i += 1
+    return peaks
+
+
+def _measure_rubberband_latency(in_wav: Path, out_wav: Path, rate: float) -> float:
+    """Constant latency of the rubberband retime, measured on transients.
+
+    rubberband preserves timing (spacing) exactly but delays the whole output;
+    the mixer compensates this constant at placement (adelay), so the residual
+    phase error after compensation is what the 10 ms gate measures.
+    """
+    src = _click_peaks(in_wav)
+    dst = _click_peaks(out_wav)
+    if len(src) < 2 or len(dst) < 2:
+        return 0.0                       # not transient-rich: no measure
+    # Expected dst spacing = src spacing / rate; the delay = dst[0] shifted so
+    # the median mapped delta is zero.
+    deltas = [dst[k] - src[k] / rate for k in range(min(len(src), len(dst)))]
+    return float(sorted(deltas)[len(deltas) // 2])
+
+
+def measure_overlap_phase_ms(outgoing_analysis, incoming_analysis,
+                             boundary_sec: float, td_sec: float,
+                             *, sr: int = SAMPLE_RATE) -> tuple[float, ...]:
+    """Real-beat phase measurement of a planned overlap (T026).
+
+    Re-implements tempo.phase_errors_ms against the persisted plan's anchors so
+    preview and render cannot disagree (ADR-0005 §7). Returns the per-beat
+    absolute phase error in milliseconds.
+    """
+    from .tempo import phase_errors_ms
+
+    window_start = boundary_sec - td_sec / 2.0
+    window_end = boundary_sec + td_sec / 2.0
+    incoming_window = [b for b in incoming_analysis.beats_sec
+                       if window_start <= b <= window_end]
+    outgoing_window = [b for b in outgoing_analysis.beats_sec
+                       if window_start <= b <= window_end]
+    if not incoming_window or not outgoing_window:
+        return ()
+    source_anchor, output_anchor = incoming_window[0], outgoing_window[0]
+    rate = outgoing_analysis.bpm / incoming_analysis.bpm
+    return phase_errors_ms(tuple(incoming_window), tuple(outgoing_window),
+                           source_anchor, output_anchor, rate, sr)
+
+
+def _qualified_tempo(mix_plan, clip_index: int):
+    """TempoMatchPlan for the transition INTO clip `clip_index`, or None.
+
+    None when there is no plan, no tempo plan, or the plan is an honest
+    fallback (clean cut / short fade — no retiming, ADR-0008).
+    """
+    if mix_plan is None or clip_index == 0:
+        return None
+    transitions = mix_plan.transitions
+    if clip_index - 1 >= len(transitions):
+        return None
+    tempo = transitions[clip_index - 1].tempo_match
+    if (tempo is None or tempo.fallback_reason is not None
+            or not phase_lock_backend_available()):
+        return None
+    return tempo
+
+
+def _retime_segment(source: Path, span_start: float, span_len: float,
+                    tempo, tmp_dir: Path, index: int
+                    ) -> tuple[Path, float, float]:
+    """Extract + retime one incoming segment (ADR-0008/T025a, T026).
+
+    Returns (retimed_wav, executor_latency, anchor_in_segment_sec) so the
+    mixer can place the retimed track with the anchor on the outgoing grid.
+    """
+    segment = Path(tmp_dir) / f"seg-{index}.wav"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{span_start:.6f}",
+           "-t", f"{span_len:.6f}", "-i", str(source),
+           "-ac", "2", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le",
+           str(segment)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not segment.is_file():
+        raise RuntimeError(f"segment extraction failed: {proc.stderr[-800:]}")
+    retimed = Path(tmp_dir) / f"retimed-{index}.wav"
+    _, _, latency = retime_track(segment, retimed, tempo.playback_rate)
+    anchor_in_seg = tempo.anchors[0].source_sample / SAMPLE_RATE
+    return retimed, latency, anchor_in_seg

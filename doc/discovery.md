@@ -95,7 +95,7 @@ video-o-matic/
 │   ├── clip_analysis.py      # Sparse clip metrics + usable range selection (ADR-0004)
 │   ├── composer.py           # Frame-by-frame clip sequencing + transitions
 │   ├── overlays.py           # Per-frame text + floating PNG overlays, WYSIWYG (ADR-0006)
-│   ├── audio.py              # Master mix float32 48k: BGM/VO+ducking, -14 LUFS, -1 dBTP (FR-E07)
+│   ├── audio.py              # N-track master float32 48k + VO, -14 LUFS, -1 dBTP
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → BeatInfo (compat)
 │   ├── analysis.py           # Per-track BPM/beats/confidence/waveform/loudness (FR-E13)
 │   ├── mix_planner.py        # SelectedClipRange + ratio/phase-locked transitions (FR-E16/E21)
@@ -293,6 +293,8 @@ class TransitionPlan: ...  # per-transition gains + required MVP TempoMatchPlan
   from `SelectedClipRange`; each incoming track is matched to the outgoing/master
   clock only when confidence, ratio and measured phase satisfy ADR-0005/0008.
   Otherwise it records an honest clean-cut/short-fade fallback.
+  Rubber Band is required for a phase-locked overlap; other hosts persist a
+  clean fallback. Beat grids are converted from source-local to master time.
   `mix_planner.snap_timeline` is the **single** snapping implementation shared
   with `Director.plan` (Phase C) — total always = Σ content durations.
 - `MixPlan` is persisted (preview/render determinism, FR-E19).
@@ -473,8 +475,8 @@ Phase 2 ─── trimmer.py ─────────────────
 Phase 2b ── bpm.py ─────────────────────── BPM/beat detection → BeatInfo (compat view)
 Phase 3 ─── composer.py ────────────────── clip sequencing + transitions
 Phase 4 ─── overlays.py ────────────────── text + floating PNG overlays, WYSIWYG (ADR-0006)
-Phase 4b ── analysis.py + mix_planner.py ─ BGM analysis (FR-E13) + beat-snap planning (FR-E16)
-Phase 5 ─── audio.py ───────────────────── master mix float32 48k: BGM/VO + ducking, -14 LUFS, -1 dBTP
+Phase 4b ── analysis.py + mix_planner.py ─ per-source grids + N-track tempo planning
+Phase 5 ─── audio.py ───────────────────── N-track float32 48k + VO, -14 LUFS, -1 dBTP
 Phase 6 ─── encoder.py + formats.py ────── rawvideo → codec + AAC, publish atómico, fallback software
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point

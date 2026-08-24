@@ -1,10 +1,10 @@
-"""Mix planner (Phase E, T022; FR-E16, SC-E10, ADR-0007).
+"""N-track mix planner (Phase E, T022/T024b; ADR-0008).
 
 Integrates ADR-0004 `SelectedClipRange` (effective per-clip durations),
-adjusts visual cuts to the BGM beat grid when confidence is sufficient, and
+maps every source beat grid onto the shared master clock, and
 falls back to deterministic time-based cuts otherwise — sync is never faked.
-Pure and deterministic; the resulting `MixPlan` is persisted so preview and
-render reproduce the exact same cuts (FR-E19 determinism).
+Deterministic for the declared host capability; the resulting `MixPlan` is
+persisted so preview and render reproduce the exact same cuts.
 
 `snap_timeline` is the single snapping implementation shared with
 `Director.plan` (Phase C): BPM snapping may move a cut off its content
@@ -14,10 +14,15 @@ total always equals the sum of the content durations (FR-E04, hallazgo #1).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Sequence
 
-from .models import AudioAnalysis, Project, SelectedClipRange
+from .models import (
+    AudioAnalysis,
+    Project,
+    SelectedClipRange,
+    TransitionPlan,
+)
 
 BEAT_SNAP_CONFIDENCE = 0.6   # below this → time-based fallback (SC-E10 gate)
 
@@ -41,7 +46,11 @@ class MixPlan:
     confidence: float
     bpm: float | None = None
     ranges: tuple = ()        # tuple[SelectedClipRange, ...] — full selection info
+    transitions: tuple = ()   # tuple[TransitionPlan, ...] — one per boundary
     notes: tuple[str, ...] = field(default_factory=tuple)
+    fade_in_sec: float = 0.0
+    fade_out_sec: float = 0.0
+    fps: int = 30
 
 
 def snap_timeline(durations: Sequence[float],
@@ -129,61 +138,145 @@ def effective_durations(project: Project,
     return durations
 
 
-def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
-             ranges: Sequence[SelectedClipRange] | None = None,
-             *, sync_to_bpm: bool | None = None) -> MixPlan:
-    """Plan the whole-mix visual cuts (T022, FR-E16/SC-E10).
+def plan_mix(project: Project, analyses=None, ranges=None, *,
+             sync_to_bpm: bool | None = None,
+             phase_lock_available: bool | None = None,
+             fps: int = 30) -> MixPlan:
+    """Plan the whole-mix cuts + per-transition tempo (T022/T024b, ADR-0008).
 
-    - `sync_to_bpm` defaults to `project.sync_to_bpm`.
-    - With BGM beats **and** `tempo_confidence >= BEAT_SNAP_CONFIDENCE`, cuts
-      snap to the beat grid (within a frame, SC-E10).
-    - Otherwise the cuts stay deterministic time-based and `sync_source` is
-      `"time-based"` — sync is never declared when confidence is low (SC-E10
-      scenario 2 / ADR-0007: "Use BGM beats; low confidence → deterministic").
-    - The FULL `SelectedClipRange` objects are persisted on the `MixPlan`
-      (PR #13 review): preview/render must know which automatic fragment to
-      trim (`start_sec`, candidate, score, reasons — FR-E26/SC-E24), not just
-      the effective duration.
-    - `Cut.media_duration_sec` carries the **decodable** source duration (the
-      selected fragment or the clip), so a snap that extends the effective
-      duration past it never asks the decoder for beyond-EOF frames — the
-      last decodable frame holds (resolve_segment clamps to
-      `media_duration_sec − 1/fps`).
+    - `analyses` is the per-source `AudioAnalysis` sequence (N-track, ADR-0008).
+    - Visual cuts: time-based with deterministic fallback; the beat snap stays
+      available for the current single-grid flow and is refined in Phase H.
+    - Per boundary, `tempo.build_tempo_match` produces the constant-tempo
+      `TempoMatchPlan` (`playback_rate = target/source`, never inverted) or an
+      honest fallback (clean cut / short fade — never labelled synchronized).
+    - The FULL `SelectedClipRange` objects ride on the `MixPlan` (FR-E26/
+      SC-E24) so preview/render know which fragment to trim.
+    - `Cut.media_duration_sec` carries the decodable source duration so snaps
+      never ask the decoder for beyond-EOF frames.
     """
     from .renderer import Cut  # lazy: avoids a renderer ⇄ mix_planner import cycle
+    from .tempo import build_tempo_match
 
+    analyses = tuple(analyses or ())
     sync = project.sync_to_bpm if sync_to_bpm is None else sync_to_bpm
     range_by_index = {r.clip_index: r for r in (ranges or ())}
     durations = effective_durations(project, ranges)
 
+    # Visual beat grid used by the legacy/incomplete-analysis path.
     beats: tuple[float, ...] = ()
     confidence = 0.0
     bpm = None
     sync_source = "time-based"
     notes: list[str] = []
-    if (sync and analysis is not None
-            and analysis.tempo_confidence >= BEAT_SNAP_CONFIDENCE
-            and len(analysis.beats_sec) >= 2):
-        beats = analysis.beats_sec
-        confidence = analysis.tempo_confidence
-        bpm = analysis.bpm
-        sync_source = "bgm-beats"
-    elif sync and analysis is not None:
-        notes.append(
-            f"BGM confidence {analysis.tempo_confidence:.2f} < "
-            f"{BEAT_SNAP_CONFIDENCE} — time-based cuts, no fake sync")
+    for analysis in analyses:
+        if (sync and analysis.bpm
+                and analysis.tempo_confidence >= BEAT_SNAP_CONFIDENCE
+                and len(analysis.beats_sec) >= 2):
+            beats = analysis.beats_sec
+            confidence = analysis.tempo_confidence
+            bpm = analysis.bpm
+            sync_source = "track-beats"
+            break
 
-    minimum = (project.transition.duration_sec
-               if project.transition.kind != "cut" else 0.0)
-    starts, flags, effective, snap_notes = snap_timeline(
-        durations, beats, min_duration_sec=minimum)
-    notes.extend(snap_notes)
+    td = (project.transition.duration_sec
+          if project.transition.kind != "cut" else 0.0)
+    plan_td = max(td, 2.0)          # nominal phase-validation window
+    transitions: list[TransitionPlan] = []
+    complete_grid = len(analyses) == len(project.sources) and bool(analyses)
+    if phase_lock_available is None:
+        from .audio import phase_lock_backend_available
+
+        phase_lock_available = phase_lock_backend_available()
+
+    if complete_grid:
+        # N-track master coordinates. Track 0 establishes the master. Each
+        # qualified incoming track inherits that master tempo; after an honest
+        # fallback it becomes the new master for the next boundary.
+        starts = [0.0]
+        flags = [False]
+        effective = [durations[0]]
+        media_starts = [
+            (range_by_index[i].start_sec if i in range_by_index
+             else project.sources[i].start_offset_sec)
+            for i in range(len(project.sources))
+        ]
+        output_grids: list[tuple[float, ...]] = [tuple(
+            b - media_starts[0] for b in analyses[0].beats_sec
+            if b >= media_starts[0]
+        )]
+        master_bpm = analyses[0].bpm
+
+        for i in range(len(project.sources) - 1):
+            boundary = round(starts[i] + effective[i], 6)
+            incoming = analyses[i + 1]
+            outgoing = replace(analyses[i], bpm=master_bpm)
+            tempo_match = build_tempo_match(
+                incoming, outgoing, media_starts[i + 1], boundary, plan_td,
+                target_beats_sec=output_grids[i],
+                source_duration_sec=durations[i + 1])
+            if tempo_match.fallback_reason is None and not phase_lock_available:
+                tempo_match = replace(
+                    tempo_match, playback_rate=1.0, anchors=(), segments=(),
+                    phase_error_ms=(), confidence=0.0,
+                    fallback_reason=("phase-lock backend unavailable "
+                                     "(Rubber Band required)"))
+            if (tempo_match.fallback_reason is None
+                    and tempo_match.segments[0].output_end_sample
+                    <= int(round(boundary * 48000))):
+                tempo_match = replace(
+                    tempo_match, playback_rate=1.0, anchors=(), segments=(),
+                    phase_error_ms=(), confidence=0.0,
+                    fallback_reason="insufficient linked media after phase anchor")
+
+            starts.append(boundary)
+            flags.append(False)
+            if tempo_match.fallback_reason is None:
+                segment = tempo_match.segments[0]
+                output_end = segment.output_end_sample / 48000.0
+                effective.append(round(max(output_end - boundary, 1.0 / fps), 6))
+                anchor = tempo_match.anchors[0]
+                source_anchor = (media_starts[i + 1]
+                                 + anchor.source_sample / 48000.0)
+                output_anchor = anchor.output_sample / 48000.0
+                output_grids.append(tuple(
+                    output_anchor + (beat - source_anchor)
+                    / tempo_match.playback_rate
+                    for beat in incoming.beats_sec
+                ))
+                master_bpm = tempo_match.target_bpm
+            else:
+                effective.append(durations[i + 1])
+                output_grids.append(tuple(
+                    boundary + (beat - media_starts[i + 1])
+                    for beat in incoming.beats_sec
+                ))
+                master_bpm = incoming.bpm
+                notes.append(f"transition {i + 1}: {tempo_match.fallback_reason}")
+
+            transition_notes = ((f"tempo: {tempo_match.fallback_reason}",)
+                                if tempo_match.fallback_reason else ())
+            transitions.append(TransitionPlan(
+                outgoing_index=i, incoming_index=i + 1,
+                outgoing_start_sec=starts[i], incoming_start_sec=boundary,
+                duration_sec=td, confidence=tempo_match.confidence,
+                tempo_match=tempo_match, notes=transition_notes))
+    else:
+        minimum = td
+        starts, flags, effective, snap_notes = snap_timeline(
+            durations, beats, min_duration_sec=minimum)
+        notes.extend(snap_notes)
+        for i in range(len(starts) - 1):
+            transitions.append(TransitionPlan(
+                outgoing_index=i, incoming_index=i + 1,
+                outgoing_start_sec=starts[i], incoming_start_sec=starts[i + 1],
+                duration_sec=td, confidence=0.0, tempo_match=None,
+                notes=("tempo: analysis unavailable",)))
+
     cuts = tuple(
-        Cut(index=i, start_sec=starts[i], duration_sec=effective[i],
-            snapped=flags[i],
-            media_duration_sec=(range_by_index[i].duration_sec
-                                if i in range_by_index
-                                else project.sources[i].duration_sec))
+        Cut(index=i, start_sec=round(starts[i], 6),
+            duration_sec=round(effective[i], 6), snapped=flags[i],
+            media_duration_sec=durations[i])
         for i in range(len(starts))
     )
 
@@ -192,10 +285,14 @@ def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
         cuts=cuts,
         transition_kind=project.transition.kind,
         transition_duration_sec=project.transition.duration_sec,
-        total_duration_sec=round(sum(effective), 4),
+        total_duration_sec=round(cuts[-1].start_sec + cuts[-1].duration_sec, 6),
         sync_source=sync_source,
         ranges=tuple(ranges or ()),
+        transitions=tuple(transitions),
         confidence=round(confidence, 4),
         bpm=bpm,
         notes=tuple(notes),
+        fade_in_sec=project.fade_in_sec,
+        fade_out_sec=project.fade_out_sec,
+        fps=fps,
     )

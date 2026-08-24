@@ -62,7 +62,7 @@ class TestProjectPersistence(unittest.TestCase):
             self.assertTrue(loaded.sync_to_bpm)
             self.assertEqual(loaded.fade_in_sec, 0.0)   # default when absent
             self.assertEqual(loaded.fade_out_sec, 0.0)
-            self.assertEqual(loaded.version, 2)  # SCHEMA_VERSION after PR #1
+            self.assertEqual(loaded.version, 3)  # SCHEMA_VERSION v3 (ADR-0008)
 
     def test_global_fades_roundtrip(self):
         project = Project(
@@ -111,7 +111,8 @@ class TestProjectPersistence(unittest.TestCase):
         self.assertEqual(project.name, "lean")
         self.assertEqual(project.transition.kind, "crossfade")  # default
         self.assertFalse(project.sync_to_bpm)                  # default
-        self.assertIsNone(project.background_music)
+        # ADR-0008: background_music was removed from the schema (T024a).
+        self.assertFalse(hasattr(project, "background_music"))
 
     def test_missing_file_raises(self):
         with self.assertRaises(FileNotFoundError):
@@ -164,11 +165,11 @@ class TestSelectionModePersistence(unittest.TestCase):
 
     def test_current_schema_without_selection_mode_defaults_auto(self):
         # PR #1: a current-schema project missing the field is NOT legacy
-        data = {"version": 2, "name": "cur",
+        data = {"version": 3, "name": "cur",
                 "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}]}
         project = project_from_dict(data)
         self.assertEqual(project.sources[0].selection_mode, "auto")
-        self.assertEqual(project.version, 2)
+        self.assertEqual(project.version, 3)
 
     def test_explicit_selection_mode_wins_over_migration(self):
         legacy = {"version": 1, "name": "l",
@@ -357,3 +358,33 @@ class TestImageOverlayPersistence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBgmMigration(unittest.TestCase):
+    """ADR-0008/T024a: legacy `background_music` gets an EXPLICIT migration error."""
+
+    def test_legacy_bgm_raises_migration_error(self):
+        from videoomatic.models import MigrationError
+
+        data = {
+            "name": "legacy",
+            "sources": [{"source_path": "s.mp4", "duration_sec": 3.0}],
+            "background_music": "old/bgm.wav",
+        }
+        with self.assertRaises(MigrationError) as ctx:
+            project_from_dict(data)
+        message = str(ctx.exception)
+        self.assertIn("background_music", message)
+        self.assertIn("ingest", message)          # explicit migration path
+
+    def test_schema_roundtrip_has_no_bgm_field(self):
+        project = Project(
+            name="ntrack",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=3.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig(),
+        )
+        data = project_to_dict(project)
+        self.assertNotIn("background_music", data)
+        loaded = project_from_dict(data)
+        self.assertFalse(hasattr(loaded, "background_music"))

@@ -43,7 +43,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("project_json")
     p_val.add_argument("--no-probe", action="store_true", help="skip ffprobe of sources")
 
-    p_an = sub.add_parser("analyze", help="analyze a background-music track (BPM, beats, loudness)")
+    p_an = sub.add_parser("analyze", help="analyze one source track (BPM, beats, loudness)")
     p_an.add_argument("audio")
     p_an.add_argument("--json", action="store_true", help="print machine-readable output")
     p_an.add_argument("--cache-dir", help="directory for the deterministic analysis cache")
@@ -52,7 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser("plan", help="show the generated cut timeline")
     p_plan.add_argument("project_json")
-    p_plan.add_argument("--audio", help="audio file to detect BPM from (for sync_to_bpm)")
+    p_plan.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
     p_render = sub.add_parser("render", help="render a project (pending Phase 7)")
     p_render.add_argument("project_json")
@@ -91,7 +91,6 @@ def _cmd_validate(args) -> int:
 
     # Optional assets: file existence belongs to CLI validation (AGENTS.md).
     optional_assets = [
-        ("background music", project.background_music),
         ("intro voice-over", project.voice_over.intro_path),
         ("outro voice-over", project.voice_over.outro_path),
     ]
@@ -192,19 +191,16 @@ def _cmd_plan(args) -> int:
         print(f"invalid project: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
 
-    beat_info = None
-    if project.sync_to_bpm:
-        if not args.audio:
-            print("project has sync_to_bpm; pass --audio <file> to detect BPM", file=sys.stderr)
-            return EXIT_VALIDATION
-        try:
-            beat_info = detect_beat_info(args.audio)
-        except (FileNotFoundError, RuntimeError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return EXIT_VALIDATION
+    from .analysis import analyze_sources
+    from .mix_planner import plan_mix
 
     profile = profile_by_name("youtube")
-    plan = Director(project, profile).plan(beat_info)
+    try:
+        analyses = analyze_sources(project, cache_dir=args.cache_dir)
+        plan = plan_mix(project, analyses, fps=profile.fps)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"error: cannot build N-track automix plan: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
     print(f"plan '{plan.project_name}': {plan.total_duration_sec:.2f}s "
           f"({plan.transition_kind} {plan.transition_duration_sec}s)"
           + (f", BPM {plan.bpm}" if plan.bpm else ""))
@@ -214,6 +210,16 @@ def _cmd_plan(args) -> int:
               f"{cut.start_sec + cut.duration_sec:7.2f}s{snap}")
     for note in plan.notes:
         print(f"  note: {note}")
+    for index, transition in enumerate(plan.transitions, start=1):
+        tempo = transition.tempo_match
+        if tempo is None:
+            print(f"  transition {index}: clean cut (analysis unavailable)")
+        elif tempo.fallback_reason:
+            print(f"  transition {index}: clean cut ({tempo.fallback_reason})")
+        else:
+            print(f"  transition {index}: phase locked "
+                  f"{tempo.source_bpm:.2f}→{tempo.target_bpm:.2f} BPM "
+                  f"(rate {tempo.playback_rate:.8f})")
     return EXIT_OK
 
 

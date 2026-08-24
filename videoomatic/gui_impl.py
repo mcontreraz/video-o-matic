@@ -1,12 +1,12 @@
-"""PySide6 GUI implementation (Phase I-1, ADR-0002/0007, FR-E28).
+"""PySide6 GUI implementation (Phase I-1, ADR-0002/0008, FR-E28).
 
 Qt classes live here, imported only when PySide6 is available — `gui.run()`
 (import-safe) loads this module lazily, so the package never requires Qt at
 import time. Tests import `gui_impl` directly with `QT_QPA_PLATFORM=offscreen`.
 
 Product shell ahead of Phase H: project editing (clips add/reorder/remove,
-BGM, transition, text overlay, fades) with atomic save/load, and a
-**sequence plan** painted from the real `Director.plan()` (+ BGM beat grid
+transition, text overlay, fades) with atomic save/load, and a
+**sequence plan** painted from the real `Director.plan()` (+ source beat grid
 from `analysis.analyze_audio`) — not sample data. Frame preview and the
 render worker arrive in Phase I-2 (they need T033 / `Director.render`).
 
@@ -23,7 +23,7 @@ Review-driven guarantees (PR #16):
   message boxes, never as escaping exceptions.
 - The timeline canvas sizes to the plan total inside a horizontal QScrollArea
   — the whole sequence is navigable.
-- BGM analysis and clip probing run on a background QThread with a persistent
+- Source analysis and clip probing run on a background QThread with a persistent
   cache (analysis) and a debounced refresh — the Qt thread never blocks on
   media work.
 """
@@ -151,7 +151,7 @@ class TimelineWidget(QWidget):
             painter.drawLine(x, 0, x, self.height())
             x += 20
 
-        # ---- ruler: seconds + BGM beat grid --------------------------- #
+        # ---- ruler: seconds + source beat grid ------------------------ #
         painter.fillRect(0, 0, self.width(), _RULER_H, QColor("#272a31"))
         beat_pen = QPen(QColor("#ebb2ff"))
         down_pen = QPen(QColor("#ffb786"))
@@ -198,23 +198,25 @@ class TimelineWidget(QWidget):
                              + ("  [snapped]" if cut.snapped else ""))
         y += _LANE_H
 
-        # ---- audio lane: BGM + VO ------------------------------------- #
+        # ---- audio lane: the musical audio embedded in every source ---- #
         painter.fillRect(0, y, self.width(), _LANE_H, QColor("#14171c"))
         project = self.project
-        if project and project.background_music:
-            w = max(4, self._x(plan.total_duration_sec))
-            painter.setPen(QPen(QColor("#adc6ff")))
-            painter.setBrush(QColor("#2a3f6e"))
-            painter.drawRect(2, y + 4, w - 4, _LANE_H - 8)
-            painter.setPen(QColor("#c9d6ff"))
-            painter.drawText(10, y + 26, Path(project.background_music).name)
-            painter.drawText(
-                10, y + 44,
-                f"{self.bpm:.1f} BPM · beat grid above"
-                if self.bpm else "BGM (no beat grid)")
+        if project and project.sources:
+            for cut in plan.cuts:
+                x0 = self._x(cut.start_sec)
+                w = max(4, self._x(cut.duration_sec))
+                painter.setPen(QPen(QColor("#adc6ff")))
+                painter.setBrush(QColor("#2a3f6e"))
+                painter.drawRect(x0 + 2, y + 4, w - 4, _LANE_H - 8)
+                painter.setPen(QColor("#c9d6ff"))
+                name = Path(project.sources[cut.index].source_path).name
+                painter.drawText(x0 + 8, y + 26, name)
+                if cut.index == 0 and self.bpm:
+                    painter.drawText(x0 + 8, y + 44,
+                                     f"{self.bpm:.1f} BPM · source grid")
         else:
             painter.setPen(QColor("#8c909f"))
-            painter.drawText(12, y + 34, "no background music")
+            painter.drawText(12, y + 34, "add videos to create musical tracks")
         y += _LANE_H
 
         # ---- playhead (navigable, T040) ------------------------------- #
@@ -257,7 +259,7 @@ class MasterPreview(QLabel):
 
 
 class MediaWorker(QThread):
-    """Background media jobs (BGM analysis + clip probing) — PR #16 review.
+    """Background media jobs (source analysis + clip probing) — PR #16 review.
 
     The Qt thread never blocks: the worker owns librosa/ffprobe calls and
     posts results via signals. Analysis uses the persistent atomic cache
@@ -446,7 +448,6 @@ class MainWindow(QMainWindow):
             overlays=replace(base.overlays,
                              text=self._text_edit.text() or None,
                              text_position=self._text_pos.currentText()),
-            background_music=(self._bgm_edit.text() or None),
             sync_to_bpm=self._sync_check.isChecked(),
             fade_in_sec=self._fade_in.value(),
             fade_out_sec=self._fade_out.value(),
@@ -478,7 +479,9 @@ class MainWindow(QMainWindow):
         # The empty editor has a useful zero-length plan. Once it contains
         # media, never paint a stale or semantically invalid plan.
         self._maybe_run_analysis(project)
-        analysis_current = self._analysis_path == project.background_music
+        wanted = (project.sources[0].source_path
+                  if project.sync_to_bpm and project.sources else None)
+        analysis_current = self._analysis_path == wanted
         beats = self._beats if analysis_current else ()
         bpm = self._bpm if analysis_current else None
         profile = profile_by_name(DEFAULT_PROFILE)
@@ -496,10 +499,10 @@ class MainWindow(QMainWindow):
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
         # The plan changed → the master frame preview at the playhead is stale.
         self._frame_debounce.start()
-        sync = ("BGM beats" if plan.bpm else
-                ("analyzing BGM…" if (project.sync_to_bpm
-                                      and self._analysis_running_path
-                                      == project.background_music) else
+        sync = ("source beats" if plan.bpm else
+                ("analyzing source…" if (project.sync_to_bpm
+                                         and self._analysis_running_path
+                                         == wanted) else
                  ("sync requested (no beats)" if project.sync_to_bpm
                   else "time-based")))
         self.statusBar().showMessage(
@@ -509,7 +512,7 @@ class MainWindow(QMainWindow):
             + (f" · saved {self._path}" if self._path else ""))
 
     # ------------------------------------------------------------------ #
-    # BGM analysis off the Qt thread (PR #16 review)
+    # Musical source analysis off the Qt thread (PR #16 review)
     # ------------------------------------------------------------------ #
     def _invalidate_analysis(self):
         """Invalidate beat data and make every in-flight result stale."""
@@ -521,7 +524,8 @@ class MainWindow(QMainWindow):
         self._beats, self._bpm = (), None
 
     def _maybe_run_analysis(self, project: Project):
-        wanted = (project.background_music if project.sync_to_bpm else None)
+        wanted = (project.sources[0].source_path
+                  if project.sync_to_bpm and project.sources else None)
         if wanted is None:
             if (self._analysis_path is not None
                     or self._analysis_running_path is not None
@@ -555,7 +559,7 @@ class MainWindow(QMainWindow):
             self._analysis_failed_path = None
         self._refresh_plan()
         if error:
-            self.statusBar().showMessage(f"BGM analysis failed: {error}", 8000)
+            self.statusBar().showMessage(f"source analysis failed: {error}", 8000)
 
     # ------------------------------------------------------------------ #
     # Clip list — probing off the Qt thread (PR #16 review)
@@ -715,7 +719,6 @@ class MainWindow(QMainWindow):
         self._clips.clear()
         for clip in self.project.sources:
             self._clips.addItem(self._clips_model_item(clip))
-        self._bgm_edit.setText(self.project.background_music or "")
         self._sync_check.setChecked(self.project.sync_to_bpm)
         kind = self.project.transition.kind
         self._transition_edited = False
@@ -815,7 +818,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(row)
         layout.addWidget(left, 2)
 
-        # ---- BGM + transition + overlay -------------------------------- #
+        # ---- transition + overlay --------------------------------------- #
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(8, 4, 8, 4)
@@ -827,20 +830,7 @@ class MainWindow(QMainWindow):
         self._preview = MasterPreview()
         right_layout.addWidget(self._preview, 1)
 
-        bgm_row = QHBoxLayout()
-        self._bgm_edit = QLineEdit()
-        self._bgm_edit.setReadOnly(True)
-        self._bgm_edit.setPlaceholderText("no background music")
-        bgm_row.addWidget(self._bgm_edit, 1)
-        browse = QPushButton("Browse…")
-        browse.clicked.connect(self._pick_bgm)
-        bgm_row.addWidget(browse)
-        clear = QPushButton("Clear")
-        clear.clicked.connect(self._clear_bgm)
-        bgm_row.addWidget(clear)
-        right_layout.addLayout(self._field_row("BGM", bgm_row))
-
-        self._sync_check = QCheckBox("sync visual cuts to BGM beats")
+        self._sync_check = QCheckBox("automix using source beats")
         self._sync_check.toggled.connect(self._on_change)
         right_layout.addWidget(self._sync_check)
 
@@ -926,7 +916,7 @@ class MainWindow(QMainWindow):
         labels_layout.setContentsMargins(8, _RULER_H, 8, 0)
         labels_layout.setSpacing(0)
         for text, color in (("V · Clips", "#4d8eff"),
-                            ("A · BGM/VO", "#adc6ff")):
+                            ("A · Tracks/VO", "#adc6ff")):
             row = QLabel(text)
             row.setObjectName("trackHeader")
             row.setStyleSheet(
@@ -979,17 +969,3 @@ class MainWindow(QMainWindow):
         if not path:
             return False
         return self._save_to(path)
-
-    def _pick_bgm(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose background music",
-            "", "Audio files (*.wav *.mp3 *.m4a *.ogg)")
-        if path:
-            self._bgm_edit.setText(path)
-            self._invalidate_analysis()
-            self._on_change()
-
-    def _clear_bgm(self):
-        self._bgm_edit.clear()
-        self._invalidate_analysis()
-        self._on_change()
