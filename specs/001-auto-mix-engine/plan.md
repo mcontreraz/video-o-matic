@@ -11,15 +11,15 @@ mix → encode → publicar, y **comparte la composición** entre `preview_frame
 render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
 (ADR-0001 multi-plataforma); ningún codec macOS-only hardcodeado.
 
-**ADR-0007 congela el release gate**: el primer producto usable admite una sola BGM,
-usa sus beats para cortes visuales, silencia audio incidental de los videos, mezcla
-VO y renderiza ambos formatos. No estira media ni intenta mezclar canciones fuente.
-Solo tareas `[MVP]` en `tasks.md` bloquean el release.
+**ADR-0008 reemplaza el audio de ADR-0007**: el primer producto usable mezcla las
+N pistas musicales embebidas en los videos. No existe una BGM separada. El MVP
+incluye beatmatch constante, phase lock medido y retiming A/V vinculado, además de
+VO y ambos formatos. Solo tareas `[MVP]` en `tasks.md` bloquean el release.
 
-**El audio escala según ADR-0003 y ADR-0005**, manteniendo analysis / mix_planner /
-audio separados y contratos compatibles. Para el MVP solo se implementan análisis
-básico de una BGM y loudness EBU R128. `TempoMatchPlan`, phase lock, key, pitch,
-retiming A/V, `atempo` y Pedalboard/Rubber Band permanecen post-MVP.
+**El audio se rige por ADR-0003/0005/0008**, manteniendo analysis / mix_planner /
+audio separados. El MVP analiza cada pista, persiste `TempoMatchPlan`, ejecuta ratio
+constante + phase lock y mantiene A/V ligado. Key, pitch, EQ y tempo variable
+permanecen post-MVP.
 
 **La ingesta se rige por ADR-0004**: análisis sparse + selección determinista de un
 rango útil por clip, persistido como `SelectedClipRange`; fixed offset sigue siendo
@@ -64,9 +64,9 @@ videoomatic/
 ├── trimmer.py      # extract_segment → generador de frames BGR (hwaccel)
 ├── composer.py     # blends numpy + resolver clip activo por t
 ├── overlays.py     # texto PIL + N imágenes WYSIWYG (rect normalizado, ADR-0006)
-├── analysis.py     # una BGM en MVP; campos avanzados quedan default-safe
-├── mix_planner.py  # SelectedClipRange + snap visual; TempoMatchPlan post-MVP
-├── audio.py        # mix float32 BGM/VO o fuente intacta; stretch post-MVP
+├── analysis.py     # análisis cacheado por cada pista fuente
+├── mix_planner.py  # SelectedClipRange + TempoMatchPlan/phase lock persistidos
+├── audio.py        # N-track mix float32 + VO; ratio constante en MVP
 ├── encoder.py      # pipe FFmpeg + FrameWriter + publicación
 ├── renderer.py     # Director.render + preview_frame + multi-format post-pass
 ├── gui.py          # shell mínima PySide6 sobre Director; sin timeline/controles DJ
@@ -86,5 +86,5 @@ tests/
 
 El Director es la única pieza con acoplamiento real; el resto
 son funciones puras con contractos simples (FrameWriter, generadores). El riesgo
-mayor del MVP es cerrar el camino vertical selección→render. Se cubre con media
-sintética, clicks de una BGM y `ffprobe`; la investigación DSP no retrasa ese gate.
+mayor del MVP es cerrar el camino vertical selección→render sin falsa sincronía.
+Se cubre con pistas sintéticas 124↔128, clicks medibles y `ffprobe`.

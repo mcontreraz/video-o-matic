@@ -12,8 +12,9 @@
   lock and beat-to-beat drift correction (2026-08-21)
 - **Overlay decision**: ADR-0006 — WYSIWYG floating PNG overlays with normalized
   rects, preview == render (2026-08-21)
-- **MVP audio scope**: ADR-0008 — N embedded source tracks, constant-tempo
-  phase lock, linked A/V retime and honest clean-cut fallback (2026-08-23)
+- **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
+  phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
+  single-BGM audio scope is superseded.
 
 ### Documents
 
@@ -30,9 +31,9 @@
   (ImageOverlay list, normalized rects, opacity/timing/z-order, structural
   preview == render)
 - [ADR-0007 — MVP scope freeze](ADR-0007-mvp-scope-freeze.md)
-  (one-click vertical slice and explicit post-MVP backlog)
-- [ADR-0008 — N-track musical automix](ADR-0008-n-track-automix-mvp.md)
-  (supersedes ADR-0007's single-BGM audio scope)
+  (historical single-BGM scope; superseded for audio/product contract)
+- [ADR-0008 — N-track musical automix MVP](ADR-0008-n-track-automix-mvp.md)
+  (source tracks are the music; constant-tempo phase lock and linked A/V are MVP)
 
 ---
 
@@ -96,14 +97,15 @@ video-o-matic/
 │   ├── overlays.py           # Per-frame text + floating PNG overlays, WYSIWYG (ADR-0006)
 │   ├── audio.py              # N-track master float32 48k + VO, -14 LUFS, -1 dBTP
 │   ├── bpm.py                # BPM/beat detection (librosa/aubio) → BeatInfo (compat)
-│   ├── analysis.py           # Per-source BPM/beats/confidence/waveform/loudness
-│   ├── mix_planner.py        # N-track master grid + ratio/phase/fallback plans
+│   ├── analysis.py           # Per-track BPM/beats/confidence/waveform/loudness (FR-E13)
+│   ├── mix_planner.py        # SelectedClipRange + ratio/phase-locked transitions (FR-E16/E21)
 │   ├── hardware.py           # Multi-platform hw discovery (ADR-0001)
 │   ├── encoder.py            # rawvideo pipe → host codec + AAC, atomic publish, hw fallback (FR-E08)
 │   ├── formats.py            # Export profile definitions (YouTube, TikTok)
 │   ├── renderer.py           # Director: orchestrates full pipeline
 │   ├── cli.py                # argparse CLI entry point
-│   ├── gui.py                # (Phase 2) PySide6 GUI (ADR-0002)
+│   ├── gui.py                # import-safe GUI launcher (Phase I-1, ADR-0002)
+│   ├── gui_impl.py           # Qt shell: project editor + plan/beat timeline
 │   └── gui_theme.py          # QSS theme from the prototype's Material 3 tokens
 ├── config/
 │   ├── app_settings.json     # Editor preferences
@@ -168,6 +170,7 @@ class Project:
     transition: TransitionConfig       # transition type + duration
     overlays: OverlayConfig            # text + logo config
     voice_over: VoiceOverConfig        # intro/outro audio
+    # background_music is legacy and removed by the ADR-0008 schema migration
     output_dir: str                    # where to write results
     sync_to_bpm: bool = False          # snap generated cuts to the detected BPM grid
     version: int = 1                   # schema version
@@ -257,7 +260,7 @@ class BeatInfo:
         """Round t (seconds) to the nearest detected beat."""
 ```
 
-`BeatInfo` is the **compatibility view** of the BPM layer; full per-source
+`BeatInfo` is the **compatibility view** of the BPM layer; full per-track
 analysis lives in `AudioAnalysis` (analysis.py, Phase E).
 
 ### AudioAnalysis / TransitionPlan (Phase E, FR-E13/E16)
@@ -280,15 +283,18 @@ class AudioAnalysis:
     source_fingerprint / analysis_version: str      # FR-E19 cache identity
 
 @dataclass(frozen=True)
-class TransitionPlan: ...  # per-transition plan (gains, pitch, tempo_match post-MVP)
+class TransitionPlan: ...  # per-transition gains + required MVP TempoMatchPlan
 ```
 
 - `analysis.analyze_audio(path, cache_dir=...)` — deterministic, cached by
   fingerprint + schema/backend version (FR-E19); low confidence is real, never
   fabricated. Default BPM prior 90–160 avoids half/double-tempo lock.
-- `mix_planner.plan_mix(project, analyses, ranges)` — maps every selected
-  source's beats onto the master clock and persists one `TempoMatchPlan` per
-  boundary. Missing Rubber Band, low confidence or >6% ratio means clean cut.
+- `mix_planner.plan_mix(project, analyses_by_source, ranges)` — effective durations
+  from `SelectedClipRange`; each incoming track is matched to the outgoing/master
+  clock only when confidence, ratio and measured phase satisfy ADR-0005/0008.
+  Otherwise it records an honest clean-cut/short-fade fallback.
+  Rubber Band is required for a phase-locked overlap; other hosts persist a
+  clean fallback. Beat grids are converted from source-local to master time.
   `mix_planner.snap_timeline` is the **single** snapping implementation shared
   with `Director.plan` (Phase C) — total always = Σ content durations.
 - `MixPlan` is persisted (preview/render determinism, FR-E19).
@@ -304,7 +310,8 @@ INPUT: N videos + project config JSON
   │  • Detect beat timestamps, local BPM and confidence (librosa, fallback aubio)
   │  • Detect honest downbeats; beats[::4] is compatibility-only, confidence 0
   │  • Build TempoMatchPlan: playback_rate = target_bpm/source_bpm
-  │  • Anchor incoming/outgoing beats at 48 kHz; variable tempo uses beat-to-beat map
+  │  • Analyze every musical source; never substitute one global BGM
+  │  • Anchor incoming/outgoing beats at 48 kHz; constant-tempo phase lock is MVP
   │  • When sync_to_bpm: snap cuts and validate phase error <= 10 ms
   │  • Timeline origin stays at 0; snapped holds keep source/media duration separate
   │  • Reject beats that would collapse later cuts or their transition windows
@@ -327,7 +334,7 @@ INPUT: N videos + project config JSON
   │  • For each frame position t, determine which clip(s) are active
   │  • During transition window: blend frames from outgoing + incoming clip
   │  • Supported transitions: cut, crossfade, fade-to-black, wipe, slide
-  │  • Build master audio track: source audio from each clip, concatenated
+  │  • Retiming uses the same persisted mapping for linked audio and video
   │
   ├─ STEP 4: Overlay
   │  • For each composed frame, render text overlay (PIL → numpy RGBA)
@@ -335,10 +342,12 @@ INPUT: N videos + project config JSON
   │  • Overlay timing: text may appear only during first/last N seconds
   │
   ├─ STEP 5: Audio mix
-  │  • Load intro VO, outro VO, and source audio
+  │  • Decode each selected source track once to float32/48 kHz
+  │  • Apply persisted tempo ratio + phase anchor to the incoming linked segment
+  │  • Equal-power crossfade only for phase-qualified musical overlaps
   │  • Apply ducking: reduce source audio by duck_source_db during VO segments
-  │  • Mix all selected source tracks; never replace them with separate BGM
-  │  • Normalize final mix to -1 dBFS peak
+  │  • Apply honest clean fallback when ratio/confidence/backend is unsafe
+  │  • Normalize to -14 LUFS integrated and limit to -1 dBTP
   │  • Write mixed audio to temp WAV
   │
   ├─ STEP 6: Encode
@@ -391,7 +400,7 @@ sec 0.0 ────────────────────────
 | Encoding/decoding | FFmpeg (subprocess pipe) | VideoToolbox HW decode+encode on Apple Silicon (ADR-0001) |
 | Hardware discovery | stdlib + ffmpeg probes (`hardware.py`) | Per-platform codec/hwaccel selection (videotoolbox/nvenc/amf/qsv/vaapi), software fallback (ADR-0001) |
 | CLI | `argparse` | Stdlib, no extra deps |
-| GUI (Phase 2) | PySide6 (Qt), QSS theme, QGraphicsView timeline | In-process preview + real AV sync; ADR-0002 |
+| GUI (I-1) | PySide6 (Qt), QSS theme, project editor + plan/beat timeline | Frame preview + render worker en I-2 (Phase H); ADR-0002 |
 | Testing | `pytest` | Standard |
 | Config | JSON | Versioned, atomic writes (mirrors chroma-tv persistence) |
 
@@ -513,7 +522,7 @@ python -m videoomatic validate project.json
 | **Domain** | Corner-pin videos into a photo | Sequence clips into a mix |
 | **Input** | 1 background photo + 1-12 video sources | N video files |
 | **Core operation** | Perspective projection + chroma masking | Clip sequencing + transitions |
-| **Audio** | Source audio pass-through | N-track automix + optional VO |
+| **Audio** | Source audio pass-through | N-track musical automix + optional VO |
 | **Output** | 1 MP4 per source video | 2 MP4s (full + short) per project |
 | **UI** | Tkinter GUI | CLI first; PySide6 desktop GUI in Phase 2 (ADR-0002) |
 | **Calibration** | Green-screen detection + manual quads | N/A |
