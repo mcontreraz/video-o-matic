@@ -6,8 +6,8 @@
   path), ADR-0004 (automatic usable clip regions)
 - **Product constraint**: all synchronization is automatic; no decks, sync
   buttons or mandatory beat-grid editing
-- **MVP applicability**: ADR-0007 uses BGM beats only for visual cuts; tempo
-  matching, phase lock and linked-media retiming are post-MVP
+- **MVP applicability**: ADR-0008 requires constant-tempo matching, phase lock
+  and linked-media retiming; variable-tempo warping remains post-MVP
 
 ## Context
 

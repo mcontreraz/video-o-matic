@@ -6,7 +6,7 @@
 **Input**: discovery doc (phases 2–7), ADR-0001 (patrones + hardware multi-plataforma),
 ADR-0002 (preview compartida), ADR-0003 (audio de alta fidelidad), ADR-0004
 (selección automática de regiones), ADR-0005 (BPM/ratio/phase lock), ADR-0006
-(overlays WYSIWYG), ADR-0007 (alcance MVP congelado), stubs existentes en
+(overlays WYSIWYG), ADR-0007 (alcance histórico), ADR-0008 (automix N pistas), stubs existentes en
 `videoomatic/`
 
 ## Alcance
@@ -14,7 +14,7 @@ ADR-0002 (preview compartida), ADR-0003 (audio de alta fidelidad), ADR-0004
 El **motor** es la cadena que convierte un `Project` validado + fuentes de video/audio
 en los dos MP4 de salida (16:9 YouTube + 9:16 TikTok), con preview compartida con el
 render. Incluye: `trimmer` (extracción), `composer` (secuencia + transiciones + snap a
-BPM), `overlays` (texto/logo), `audio` (mix VO + ducking + BGM + normalización),
+BPM), `overlays` (texto/logo), `audio` (automix N pistas + VO/ducking + normalización),
 `encoder` (pipe FFmpeg + publicación atómica) y `renderer.Director` (orquestación).
 
 **Fuera de alcance**: timeline/controles DJ y polish avanzado de GUI, smart
@@ -23,11 +23,10 @@ forma parte del gate de producto. El subset MVP del análisis de audio expande
 `bpm.py` a `analysis.py`; key/picos/frases quedan post-MVP.
 
 **El release se rige por
-[ADR-0007](../../doc/ADR-0007-mvp-scope-freeze.md)**. El MVP es un compilador de
-music-video con **una BGM**: detecta sus beats para cortes visuales, silencia audio
-incidental de los videos y no estira media fuente. ADR-0003/ADR-0005 conservan la
-arquitectura escalable de audio DJ, pero tempo/phase lock, key, pitch y retiming A/V
-son backlog post-MVP y no bloquean el primer render usable.
+[ADR-0008](../../doc/ADR-0008-n-track-automix-mvp.md)**, que supersede el audio de
+ADR-0007. El MVP mezcla las pistas musicales de N videos: análisis por pista,
+ratio constante, phase lock y retiming A/V vinculado. No existe una BGM separada.
+Key, pitch, EQ y tempo variable permanecen post-MVP.
 
 **La ingesta se rige por
 [ADR-0004](../../doc/ADR-0004-automatic-usable-clip-regions.md)**: cada video se
@@ -35,15 +34,15 @@ analiza de forma sparse y el motor elige automáticamente un rango útil complet
 decisión se persiste como `SelectedClipRange`; un offset manual siempre prevalece.
 Esto no agrega controles obligatorios: ingesta → automix → preview → render.
 
-## Release gate MVP (ADR-0007)
+## Release gate MVP (ADR-0008)
 
 Bloquean el release: un rango útil por fuente, trim, cut/crossfade, overlays
-WYSIWYG, cortes visuales sobre beats de una BGM, mix BGM/VO o audio fuente secuencial
-sin transformar, loudness, Director compartido, export dual transaccional y una GUI
-mínima PySide6 sin parámetros musicales.
+WYSIWYG, análisis de cada pista, beatmatch constante y phase lock medido, retiming
+A/V vinculado, mix N-track/VO, loudness, Director compartido, export dual
+transaccional y una GUI mínima PySide6 sin parámetros musicales.
 
-No bloquean el release: beatmatch entre pistas, `TempoMatchPlan`, tempo variable,
-retiming A/V, key/libKeyFinder, pitch, frases/downbeats, EQ DJ, múltiples highlights,
+No bloquean el release: tempo variable, key/libKeyFinder, pitch, frases/downbeats,
+EQ DJ, múltiples highlights,
 “otro momento”, wipe/slide y GUI avanzada. Los flags diferidos se rechazan como no
 soportados; nunca se simula que fueron aplicados.
 
@@ -144,10 +143,10 @@ master** (WYSIWYG, ADR-0006).
 6. **Given** un proyecto legacy con `logo_*`, **When** se carga, **Then** migra a
    `images[0]` y la salida visual no cambia (SC-E26).
 
-### User Story E4 - Mix de audio (VO + ducking + BGM) (Priority: P1)
+### User Story E4 - Master de N pistas + VO (Priority: P1)
 
-Como usuario, quiero audio maestro = audio de clips + intro/outro VO (con ducking) +
-BGM opcional, nivelado a -14 LUFS y limitado a -1 dBTP.
+Como usuario, quiero que las pistas musicales de mis videos se mezclen entre sí,
+con intro/outro VO opcional, niveladas a -14 LUFS y limitadas a -1 dBTP.
 
 **Why**: el audio ES el timing (mix musical); VO de CTA.
 
@@ -158,8 +157,10 @@ objetivo, true peak ≤ -1 dBTP) y duración total.
 
 1. **Given** VO de outro, **When** suena, **Then** el audio fuente baja
    `duck_source_db` durante el VO y vuelve después.
-2. **Given** BGM, **When** se mezcla, **Then** va a volumen reducido bajo el resto.
-3. **Given** clips mudos, **When** se mezcla, **Then** el maestro conserva VO/BGM.
+2. **Given** una transición calificada, **When** se mezcla, **Then** usa crossfade
+   equal-power y los beats permanecen phase-locked.
+3. **Given** menos de dos pistas con audio decodificable, **When** se valida,
+   **Then** el automix falla con un mensaje accionable.
 4. **Given** el mix final, **When** se normaliza, **Then** la loudness queda dentro de
    0.5 LU del objetivo y el true peak no excede -1 dBTP.
 
@@ -203,32 +204,29 @@ frame para el mismo t, y que el render sea cancelable con progreso.
 3. **Given** progreso, **When** se renderiza, **Then** el callback reporta 0→100 sin
    saltos hacia atrás.
 
-### User Story E7 - BGM única y cortes visuales en beats (Priority: P1, MVP)
+### User Story E7 - Análisis por pista y cortes musicales (Priority: P1, MVP)
 
-Como usuario, quiero agregar una canción y obtener automáticamente cortes visuales
-que respiren con sus beats, sin configurar BPM ni controles DJ.
+Como usuario, quiero agregar N videos musicales y obtener automáticamente
+transiciones de audio/video que respiren con sus beats, sin controles DJ.
 
-**Independent Test**: BGM sintética con clicks conocidos + tres videos con audio
-incidental; verificar cortes a un frame del beat y ausencia del audio incidental.
+**Independent Test**: tres videos con clicks 124/128 BPM conocidos; verificar ratio,
+anchors, fase del overlap, retiming A/V y cortes visuales compartidos.
 
 **Acceptance Scenarios**:
 
-1. **Given** una BGM con confianza suficiente, **When** se planifica, **Then** cada
-   corte visual cae en un beat dentro de un frame.
-2. **Given** confianza baja o ausencia de BGM, **When** se planifica, **Then** usa
-   cortes temporales deterministas y no declara sincronización falsa.
-3. **Given** una BGM, **When** se mezcla, **Then** es el único ancla musical y el
-   audio incidental de los videos está silenciado.
-4. **Given** ausencia de BGM, **When** se mezcla, **Then** conserva el audio de cada
-   video en orden, sin transformar tempo ni pitch.
+1. **Given** pistas con confianza suficiente, **When** se planifica, **Then** la
+   entrante se adapta al clock saliente/master y el corte visual comparte anchors.
+2. **Given** confianza baja, ratio >6% o backend no calificado, **When** se planifica,
+   **Then** usa corte/fade corto y no declara sincronización falsa.
+3. **Given** un overlap musical calificado, **When** se mezcla, **Then** todos sus
+   beats tienen error absoluto <=10 ms.
+4. **Given** retiming, **When** se renderiza, **Then** audio y video permanecen
+   vinculados dentro de un frame.
 
-### User Story E8 - Beatmatch, key y tempo variable (Post-MVP)
+### User Story E8 - Beatmatch constante y phase lock (Priority: P1, MVP)
 
-Como usuario musical, quiero que el motor analice la música con **confianza y
-mediciones reales** (BPM variable, beats, picos, phrases, waveform, tonalidad,
-loudness) y que el audio de los clips se **sincronice al BPM** de la música
-(beat-matching) y/o se **armonice a su key**, de forma conservadora (caps) y sin
-romper A/V (ADR-0003).
+Como usuario musical, quiero que el motor analice cada pista con confianza real y
+sincronice conservadoramente BPM y fase, sin romper A/V (ADR-0003/0005/0008).
 
 **Why**: un mix musical suena "pegado" cuando los clips calzan con el tempo y la
 tonalidad de la música — sin forzar beatmatches falsos.
@@ -239,16 +237,15 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
 
 **Acceptance Scenarios**:
 
-1. **Given** una pista de música, **When** se ejecuta `analyze_audio()`, **Then** se
+1. **Given** cada pista de música, **When** se ejecuta `analyze_audio()`, **Then** se
    obtienen bpm+confianza, beat map desde timestamps, downbeats, onsets, phrases,
    waveform downsampled, `KeyEstimate` (tonic/mode/confidence) y loudness
    (LUFS + true peak).
 2. **Given** `sync_clip_audio_to_bpm`, **When** se planifica, **Then** el `TransitionPlan`
    aplica el tempo al **segmento media vinculado** (audio+video) con cap del 6% y A/V
    en sync dentro de un frame; con confianza baja elige corte limpio o fade corto.
-3. **Given** `harmonize_to_key`, **When** se planifica, **Then** el pitch-shift aplica
-   con cap de 2 semitonos y se desactiva si la confianza de key es baja; el tempo se
-   preserva.
+3. **Given** una transición calificada, **When** se ejecuta, **Then** el adapter
+   respeta el ratio canónico y demuestra <=10 ms por beat en el overlap.
 4. **Given** beats y picos detectados, **When** se planifican cortes, **Then** los
    cortes caen en beats (tie-break con onsets, nunca fuera del grid — FR-E16).
 5. **Given** una pista entrante de 124 BPM y una referencia de 128 BPM, **When** se
@@ -256,16 +253,16 @@ verificar `AudioAnalysis` (bpm+confianza, onsets, phrase, key, loudness) y el
    a nivel de muestras y cada beat validado mantiene error de fase <= 10 ms.
 6. **Given** tempo variable, **When** un ratio constante produciría deriva, **Then**
    el plan contiene segmentos beat-a-beat; si el backend no puede ejecutarlos, usa
-   corte/fade limpio en vez de aproximar con BPM promedio.
+   corte/fade limpio en vez de aproximar con BPM promedio (post-MVP para ejecución).
 
 ### User Story E9 - Flujo simple de escritorio (Priority: P1, MVP)
 
-Como usuario no técnico, quiero agregar videos y una canción, previsualizar y pulsar
+Como usuario no técnico, quiero agregar videos musicales, previsualizar y pulsar
 “Automix & Render”, sin configurar BPM, key, codec ni timeline.
 
 **Acceptance Scenarios**:
 
-1. **Given** 2+ videos, **When** agrego una BGM y ejecuto automix, **Then** veo el plan
+1. **Given** 2+ videos con audio, **When** ejecuto automix, **Then** veo el plan
    en preview y puedo renderizar ambos formatos.
 2. **Given** un render activo, **When** observo progreso o cancelo, **Then** la UI no
    se bloquea y refleja el resultado del worker.
@@ -306,10 +303,9 @@ Como usuario no técnico, quiero agregar videos y una canción, previsualizar y 
   imágenes PNG alfa (`OverlayConfig.images`) por frame, cada una con rect normalizado
   (x, y, width; altura por aspect del PNG), opacidad, ventana de tiempo y z-order
   (ADR-0006).
-- **FR-E07**: El mix de audio MUST integrar audio de clips (ya transformado por sync/
-  armonización si aplica), VO intro/outro con ducking (`duck_source_db`), BGM a
-  volumen reducido, nivelado a -14 LUFS y limitado a -1 dBTP (ADR-0003; FR-E18).
-  En el MVP, con BGM el audio de clips se silencia; sin BGM se conserva sin transformar.
+- **FR-E07**: El mix MUST integrar las N pistas fuente ya transformadas por el
+  `TempoMatchPlan`, con crossfade equal-power solo si la fase está calificada, VO
+  intro/outro con ducking, -14 LUFS y -1 dBTP (ADR-0003/0008). No existe BGM.
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente
   (tmp → fsync → rename).
@@ -328,8 +324,8 @@ Como usuario no técnico, quiero agregar videos y una canción, previsualizar y 
   `librosa.estimate_key`**), loudness integrated (EBU R128), true peak, audible
   start/end. Backend por defecto: librosa; aubio solo fallback de BPM; lo no
   disponible se representa como baja confianza, nunca fabricado.
-  **Gate MVP**: BPM promedio, timestamps reales de beats, confianza, waveform y
-  loudness de una sola BGM; key/downbeats/onsets/frases/tempo variable son post-MVP.
+  **Gate MVP**: esos campos mínimos se calculan para cada pista fuente. Key,
+  downbeats/onsets/frases y ejecución de tempo variable son post-MVP.
 - **FR-E14**: Con `sync_clip_audio_to_bpm`, la corrección de tempo se planifica en
   `mix_planner.py` (puro/determinista) con **cap del 6% por defecto** y aplica al
   **segmento media vinculado** (audio Y video — reloj de muestras ADR-0003): A/V
@@ -368,17 +364,19 @@ Como usuario no técnico, quiero agregar videos y una canción, previsualizar y 
 - **FR-E27**: La posición de cada imagen overlay MUST persistirse como rect normalizado
   en el project y renderizarse **idéntica** en preview y master (WYSIWYG, ADR-0006);
   los campos legacy `logo_*` MUST migrar a `images[0]` preservando la salida visual.
-- **FR-E28**: La GUI PySide6 mínima MUST permitir agregar/reordenar/eliminar videos,
-  elegir una BGM opcional, preview, automix/render, progreso, cancelación y apertura
-  del output; MUST ejecutar render en worker y no exponer controles DJ.
+- **FR-E28**: La GUI PySide6 mínima MUST permitir agregar/reordenar/eliminar videos
+  musicales, mostrar análisis/estado de transición, preview, automix/render,
+  progreso, cancelación y apertura del output; MUST ejecutar trabajo en workers,
+  no exponer controles DJ y no mostrar un selector BGM.
 
 ### Clasificación del release gate
 
-- **MVP completo**: FR-E01..E04, FR-E06..E12, FR-E17..E19, FR-E23, FR-E25,
+- **MVP completo**: FR-E01..E04, FR-E06..E14, FR-E17..E19, FR-E21..E23, FR-E25,
   FR-E27 y FR-E28.
-- **MVP parcial**: FR-E05 (cut/crossfade), FR-E13 (subset BGM descrito), FR-E16
+- **MVP parcial**: FR-E05 (cut/crossfade), FR-E13 (subset por pista descrito), FR-E16
   (snap visual), FR-E24 (métricas visuales básicas) y FR-E26 (un rango persistido).
-- **Post-MVP**: FR-E14, FR-E15, FR-E20, FR-E21 y FR-E22.
+- **Post-MVP**: FR-E15 (key/pitch), FR-E20 (backends avanzados) y la ejecución
+  variable-tempo de FR-E22.
 
 ### Key Entities
 
@@ -427,8 +425,8 @@ Como usuario no técnico, quiero agregar videos y una canción, previsualizar y 
 - **SC-E18**: 124→128 BPM produce ratio `1.032258...`; 128→124 produce `0.96875`;
   ningún adaptador invierte el convenio canónico.
 - **SC-E19**: Con confianza alta, cada beat validado del solape tiene error absoluto
-  <= 10 ms; fixtures de tempo variable usan múltiples `TempoSegment` y mantienen
-  sus anchors sin deriva.
+  <= 10 ms. Los fixtures constantes bloquean el MVP; tempo variable con múltiples
+  `TempoSegment` permanece como aceptación post-MVP.
 - **SC-E20**: Una fuente con lead-in negro/frozen elige un rango útil posterior cuando
   existe uno que cabe completo.
 - **SC-E21**: Fixed override conserva exactamente el offset configurado en proyectos
@@ -447,21 +445,21 @@ Como usuario no técnico, quiero agregar videos y una canción, previsualizar y 
 
 ### Gate de aceptación
 
-Bloquean el MVP SC-E01..E10, SC-E14, SC-E16, SC-E17 y SC-E20..E27, aplicados al
-subset MVP anterior. SC-E11..E13, SC-E15, SC-E18 y SC-E19 validan el roadmap
-post-MVP y no impiden publicar la primera versión.
+Bloquean el MVP SC-E01..E11, SC-E14..E18, la parte constant-tempo de SC-E19 y
+SC-E20..E27. SC-E12 (pitch), SC-E13 (onsets) y la parte variable-tempo de SC-E19
+permanecen post-MVP.
 
 ## Assumptions
 
 - Fuentes locales accesibles; espacio suficiente en disco.
 - FFmpeg/ffprobe disponibles (doctor verifica; si no, el render falla con mensaje claro).
-- Se admite como máximo una BGM; es el único ancla musical y silencia audio
-  incidental de los clips. Sin BGM se conserva audio fuente sin estirarlo.
+- Se requieren al menos dos videos con audio musical decodificable. Cada pista se
+  analiza y mezcla; no existe una BGM separada (ADR-0008).
 - **librosa ≥ 0.10** para `chroma_cqt`; key vía key-profile correlation
   (Krumhansl-Schmuckler) — librosa **no expone `estimate_key`**; aubio solo fallback
   de BPM.
-- ADR-0003/ADR-0005 definen el roadmap post-MVP. El release inicial no ejecuta
-  `atempo`, pitch shift, Pedalboard/Rubber Band ni retiming A/V.
+- ADR-0003/ADR-0005/ADR-0008 exigen ratio constante, phase lock y retiming A/V en
+  el MVP. Pitch, key, EQ y warping variable permanecen diferidos.
 - La selección automática cambia solo el rango fuente; nunca acorta la duración
   solicitada ni convierte video-o-matic en un editor manual.
 - Los overlays de imagen se posicionan en **espacio normalizado del frame de salida**

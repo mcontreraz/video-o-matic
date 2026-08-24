@@ -1,8 +1,11 @@
 # Data Model — Motor de render
 
-**Aplicabilidad MVP (ADR-0007)**: los contratos avanzados permanecen para evolución
-compatible, pero el release inicial usa un rango por fuente, una BGM y no ejecuta
-tempo/pitch/retiming. Todo campo post-MVP debe ser opcional o tener default seguro.
+**Aplicabilidad MVP (ADR-0008)**: el release usa un rango y análisis musical por
+fuente; `TempoMatchPlan` constante y retiming A/V son obligatorios. Key, pitch y
+tempo variable permanecen opcionales/default-safe.
+
+`Project.background_music` es un campo legacy a eliminar mediante migración. No es
+una fuente musical activa ni puede silenciar las pistas de `Project.sources`.
 
 ## ClipConfig + selección automática (ADR-0004)
 
@@ -119,11 +122,11 @@ class AudioAnalysis:
 `AudioAnalysis`. Cache de análisis: fingerprint del contenido + schema version +
 backend version (FR-E19); un cache de otro backend/versión no se reutiliza.
 
-En el MVP son obligatorios `duration_sec`, BPM/confianza, `beats_sec`, waveform,
-loudness y audible bounds de la BGM. Key/downbeats/onsets/frases pueden quedar
-vacíos o con confianza cero.
+En el MVP son obligatorios por cada pista `duration_sec`, BPM/confianza,
+`beats_sec`, waveform, loudness y audible bounds. Key/downbeats/onsets/frases
+pueden quedar vacíos o con confianza cero.
 
-## TempoMatchPlan (ADR-0005 — post-MVP)
+## TempoMatchPlan (ADR-0005/0008 — constant-tempo MVP)
 
 ```python
 @dataclass(frozen=True)
@@ -155,11 +158,11 @@ class TempoMatchPlan:
     fallback_reason: str | None = None
 ```
 
-Este contrato no es requerido ni ejecutado por el MVP. Cuando se implemente, el
-target será siempre la pista saliente/master. El mapping canónico es
+Este contrato se persiste y ejecuta en el MVP para tempo constante. El target es
+siempre la pista saliente ya ligada al master clock. El mapping canónico es
 `output = output_anchor + (source - source_anchor) / playback_rate`. Si la variación
-normalizada de intervalos supera 1%, el plan usa segmentos beat-a-beat; nunca usa el
-BPM promedio como sustituto de un mapa variable.
+normalizada de intervalos supera 1%, el MVP usa fallback limpio; el mapa variable
+beat-a-beat se implementa post-MVP y nunca se finge con BPM promedio.
 
 ## TransitionPlan (mix_planner.py — puro, determinista, persistido)
 
@@ -177,7 +180,7 @@ class TransitionPlan:
     gain_in_db: float
     curve: str                # "equal-power" por defecto
     confidence: float
-    tempo_match: TempoMatchPlan | None = None  # post-MVP
+    tempo_match: TempoMatchPlan | None = None  # None solo en fallback honesto
     notes: tuple[str, ...] = ()
 ```
 
@@ -196,9 +199,9 @@ Producido por `Director.plan()` (ya implementado):
 - `total_duration_sec`.
 - `bpm`, `beat_count` (opcional, cuando hay `BeatInfo`).
 
-**Scoring MVP de cortes (E7/FR-E16)**: con BGM y confianza suficiente, los cortes
-visuales caen en su beat grid (SC-E10); sin confianza usan tiempos deterministas.
-El tie-break por onsets/frases es post-MVP.
+**Scoring MVP de cortes (E7/FR-E16)**: con dos pistas calificadas, el corte visual y
+el overlap de audio comparten los anchors persistidos; sin confianza se registra un
+fallback limpio. El tie-break por onsets/frases es post-MVP.
 
 ## FrameWriter (protocolo)
 
@@ -257,16 +260,17 @@ decodificación por fuente, PCM lossless solo como intermedio inevitable, AAC
 exactamente una vez en el mux final):
 
 1. `mix_planner.py` produce el `TransitionPlan` visual (puro y persistido).
-2. Con BGM, `audio.py` silencia audio fuente y mezcla BGM + VO/ducking. Sin BGM,
-   concatena audio fuente sin transformación.
-3. Crossfade **equal-power** donde haya solape; EQ DJ queda post-MVP.
+2. `audio.py` retima la pista entrante según el `TempoMatchPlan` constante y el mismo
+   mapping retima los frames del segmento vinculado.
+3. Crossfade **equal-power** solo donde el solape esté phase-locked; fallback limpio
+   cuando no lo esté. EQ DJ queda post-MVP.
 4. Ganancia desde **loudness integrated** (EBU R128), ceiling final **-1 dBTP**,
    objetivo **-14 LUFS** integrados (configurable por perfil).
 5. `master.wav` (PCM lossless) en el TempWorkspace → `encoder.encode_frames(
    ..., audio_wav=...)` → AAC una vez.
 
-Tempo/pitch, mezcla entre canciones, `TempoMatchPlan` y retiming A/V se añaden detrás
-de estos contratos en P004–P006, sin alterar el camino MVP.
+Pitch/key, EQ y tempo variable se añaden detrás de estos contratos. La mezcla entre
+canciones, ratio constante, phase lock y retiming A/V pertenecen al camino MVP.
 
 ## Overlay por frame (ADR-0006 — WYSIWYG)
 

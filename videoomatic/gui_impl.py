@@ -1,0 +1,995 @@
+"""PySide6 GUI implementation (Phase I-1, ADR-0002/0007, FR-E28).
+
+Qt classes live here, imported only when PySide6 is available — `gui.run()`
+(import-safe) loads this module lazily, so the package never requires Qt at
+import time. Tests import `gui_impl` directly with `QT_QPA_PLATFORM=offscreen`.
+
+Product shell ahead of Phase H: project editing (clips add/reorder/remove,
+BGM, transition, text overlay, fades) with atomic save/load, and a
+**sequence plan** painted from the real `Director.plan()` (+ BGM beat grid
+from `analysis.analyze_audio`) — not sample data. Frame preview and the
+render worker arrive in Phase I-2 (they need T033 / `Director.render`).
+
+Review-driven guarantees (PR #16):
+- `_build_project` starts from the loaded project and `dataclasses.replace`s
+  only the visible fields — images/logo, VO paths, output_dir etc. survive a
+  save round-trip untouched.
+- Shot duration follows ADR-0007: `min(5.0, media)` — never the whole file.
+- Dirty state protects unsaved work (New/Open/close confirm; Save/Discard/
+  Cancel).
+- Only MVP transitions (`cut`/`crossfade`) are editable; a loaded post-MVP
+  kind is preserved and flagged, never offered as working.
+- Semantic `Project.validate()` runs before preview/save; errors surface in
+  message boxes, never as escaping exceptions.
+- The timeline canvas sizes to the plan total inside a horizontal QScrollArea
+  — the whole sequence is navigable.
+- BGM analysis and clip probing run on a background QThread with a persistent
+  cache (analysis) and a debounced refresh — the Qt thread never blocks on
+  media work.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenuBar,
+    QMessageBox, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
+)
+
+from . import __version__
+from .analysis import analyze_audio
+from .formats import profile_by_name
+from .gui_theme import QSS
+from .models import (
+    BeatInfo, ClipConfig, OverlayConfig, Project, TransitionConfig,
+    ValidationError, VoiceOverConfig,
+)
+from .persistence import load_project, save_project
+from .renderer import Director
+from .trimmer import probe
+
+DEFAULT_PROFILE = "youtube"
+PX_PER_SEC = 60.0          # timeline horizontal scale
+_RULER_H = 26
+_LANE_H = 64
+
+MVP_TRANSITIONS = ("cut", "crossfade")   # ADR-0007: wipe/slide/fade-to-black post-MVP
+TEXT_POSITIONS = (
+    "top-left", "top-center", "top-right",
+    "bottom-left", "bottom-center", "bottom-right", "center",
+)
+DEFAULT_SHOT_SEC = 5.0    # ADR-0007 default shot duration (never the whole file)
+CACHE_DIR = Path.home() / ".video-o-matic" / "analysis-cache"
+DEBOUNCE_MS = 350         # form-change → plan refresh debounce
+
+
+def new_project() -> Project:
+    return Project(
+        name="untitled",
+        sources=(),
+        transition=TransitionConfig(kind="crossfade", duration_sec=0.5),
+        overlays=OverlayConfig(),
+        voice_over=VoiceOverConfig(),
+    )
+
+
+def shot_duration(media_duration: float | None) -> float:
+    """ADR-0007: a shot is at most the 5 s default (media caps it when shorter)."""
+    if media_duration is None or media_duration <= 0:
+        return DEFAULT_SHOT_SEC
+    return min(DEFAULT_SHOT_SEC, media_duration)
+
+
+class TimelineWidget(QWidget):
+    """Sequence preview painted from the real `Plan` (T039).
+
+    The playhead is navigable (click to scrub, T040): `playhead_changed` fires
+    so the master frame preview can decode the frame at that position.
+    """
+
+    playhead_changed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.plan = None
+        self.project = None
+        self.beats_sec: tuple[float, ...] = ()
+        self.downbeats_sec: tuple[float, ...] = ()
+        self.bpm: float | None = None
+        self.error_message: str | None = None
+        self.playhead_sec = 0.0
+        self.setMinimumHeight(180)
+
+    def mousePressEvent(self, event):  # noqa: N802 (Qt naming)
+        sec = max(0.0, event.position().x() / PX_PER_SEC)
+        if self.plan is not None:
+            sec = min(sec, self.plan.total_duration_sec)
+        self.playhead_sec = sec
+        self.playhead_changed.emit(sec)
+        self.update()
+
+    def set_plan(self, plan, beats=(), downbeats=(), bpm=None):
+        self.plan = plan
+        self.beats_sec = tuple(beats)
+        self.downbeats_sec = tuple(downbeats)
+        self.bpm = bpm
+        self.error_message = None
+        # Canvas sizes to the whole plan (PR #16 review): the horizontal
+        # QScrollArea exposes every cut, not just the viewport width.
+        total = plan.total_duration_sec if plan is not None else 0.0
+        self.setMinimumWidth(int(total * PX_PER_SEC) + 40)
+        self.update()
+
+    def set_error(self, message: str):
+        """Show an explicit invalid-plan state instead of a stale preview."""
+        self.plan = None
+        self.project = None
+        self.beats_sec = ()
+        self.downbeats_sec = ()
+        self.bpm = None
+        self.error_message = message
+        self.setMinimumWidth(40)
+        self.update()
+
+    def _x(self, sec: float) -> int:
+        return int(sec * PX_PER_SEC)
+
+    def paintEvent(self, event):  # noqa: N802 (Qt naming)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#1d2027"))
+        pen = QPen(QColor("#272a31"))
+        painter.setPen(pen)
+        x = 0
+        while x < self.width():
+            painter.drawLine(x, 0, x, self.height())
+            x += 20
+
+        # ---- ruler: seconds + BGM beat grid --------------------------- #
+        painter.fillRect(0, 0, self.width(), _RULER_H, QColor("#272a31"))
+        beat_pen = QPen(QColor("#ebb2ff"))
+        down_pen = QPen(QColor("#ffb786"))
+        down_pen.setWidth(2)
+        for beat in self.beats_sec:
+            bx = self._x(beat)
+            if bx > self.width():
+                break
+            if beat in self.downbeats_sec:
+                painter.setPen(down_pen)
+                painter.drawLine(bx, _RULER_H - 8, bx, _RULER_H)
+            else:
+                painter.setPen(beat_pen)
+                painter.drawLine(bx, _RULER_H - 4, bx, _RULER_H)
+        painter.setPen(QPen(QColor("#8c909f")))
+        for sec in range(0, int(self.width() / PX_PER_SEC) + 1, 5):
+            painter.drawText(self._x(sec) + 4, 14, f"{sec:02d}s")
+
+        plan = self.plan
+        if plan is None:
+            painter.setPen(QColor("#8c909f"))
+            painter.drawText(12, _RULER_H + 40,
+                             self.error_message
+                             or "no plan — add clips to the project")
+            return
+
+        # ---- video lane: one block per cut ---------------------------- #
+        y = _RULER_H
+        painter.fillRect(0, y, self.width(), _LANE_H, QColor("#14171c"))
+        for i, cut in enumerate(plan.cuts):
+            x0 = self._x(cut.start_sec)
+            w = max(4, self._x(cut.duration_sec))
+            if cut.snapped:
+                painter.setPen(QPen(QColor("#ffb786")))
+                painter.setBrush(QColor("#8a4a0d"))
+            else:
+                painter.setPen(QPen(QColor("#4d8eff")))
+                painter.setBrush(QColor("#1e4e8f"))
+            painter.drawRect(x0 + 2, y + 4, w - 4, _LANE_H - 8)
+            painter.setPen(QColor("#dfe4f2"))
+            painter.drawText(x0 + 8, y + 22, f"clip {cut.index + 1}")
+            painter.drawText(x0 + 8, y + 40,
+                             f"{cut.duration_sec:.1f}s"
+                             + ("  [snapped]" if cut.snapped else ""))
+        y += _LANE_H
+
+        # ---- audio lane: BGM + VO ------------------------------------- #
+        painter.fillRect(0, y, self.width(), _LANE_H, QColor("#14171c"))
+        project = self.project
+        if project and project.background_music:
+            w = max(4, self._x(plan.total_duration_sec))
+            painter.setPen(QPen(QColor("#adc6ff")))
+            painter.setBrush(QColor("#2a3f6e"))
+            painter.drawRect(2, y + 4, w - 4, _LANE_H - 8)
+            painter.setPen(QColor("#c9d6ff"))
+            painter.drawText(10, y + 26, Path(project.background_music).name)
+            painter.drawText(
+                10, y + 44,
+                f"{self.bpm:.1f} BPM · beat grid above"
+                if self.bpm else "BGM (no beat grid)")
+        else:
+            painter.setPen(QColor("#8c909f"))
+            painter.drawText(12, y + 34, "no background music")
+        y += _LANE_H
+
+        # ---- playhead (navigable, T040) ------------------------------- #
+        painter.setPen(QPen(QColor("#adc6ff"), 1))
+        px = self._x(self.playhead_sec)
+        painter.drawLine(px, 0, px, y)
+        painter.setBrush(QColor("#adc6ff"))
+        painter.drawPolygon(
+            [QPointF(px - 4, 0), QPointF(px + 4, 0), QPointF(px, 8)])
+
+
+class MasterPreview(QLabel):
+    """16:9 WYSIWYG master frame preview (T040)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("previewFrame")
+        self.setMinimumHeight(180)
+        self.setAlignment(Qt.AlignCenter)
+        self.set_placeholder("master preview — click the timeline to scrub")
+
+    def set_placeholder(self, text: str):
+        self.clear()
+        self.setText(text)
+        self.setStyleSheet("color: #8c909f; font-size: 12px;")
+
+    def set_frame(self, bgr):
+        import numpy as np
+        from PySide6.QtGui import QImage, QPixmap
+
+        height, width = bgr.shape[:2]
+        rgb = np.ascontiguousarray(bgr[..., ::-1])
+        image = QImage(rgb.data, width, height, rgb.strides[0],
+                       QImage.Format_RGB888)
+        pixmap = QPixmap.fromImage(image.copy())
+        self.setPixmap(pixmap.scaled(self.width(), max(1, self.height()),
+                                     Qt.KeepAspectRatio,
+                                     Qt.SmoothTransformation))
+        self.setStyleSheet("")
+
+
+class MediaWorker(QThread):
+    """Background media jobs (BGM analysis + clip probing) — PR #16 review.
+
+    The Qt thread never blocks: the worker owns librosa/ffprobe calls and
+    posts results via signals. Analysis uses the persistent atomic cache
+    (analysis.analyze_audio(cache_dir=...)), so repeats are cheap.
+    """
+
+    analysis_done = Signal(object)   # (generation, beats, bpm, error)
+    probe_done = Signal(object)      # (generation, path, media_duration | None)
+    frame_done = Signal(object)      # (generation, bgr_frame | None, error)
+
+    def __init__(self):
+        super().__init__()
+        self._jobs: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+
+    def submit_analysis(self, generation: int, path: str):
+        self._jobs.put({"kind": "analyze", "generation": generation, "path": path})
+
+    def submit_probe(self, generation: int, path: str):
+        self._jobs.put({"kind": "probe", "generation": generation,
+                        "path": path})
+
+    def submit_frame(self, generation: int, project_dict: dict,
+                     playhead: float, beats: tuple, bpm: float | None):
+        self._jobs.put({"kind": "frame", "generation": generation,
+                        "project_dict": project_dict, "playhead": playhead,
+                        "beats": beats, "bpm": bpm})
+
+    def request_shutdown(self):
+        self._stop.set()
+        self._jobs.put({"kind": "stop"})
+
+    def shutdown(self):
+        """Synchronous teardown for tests; product close is asynchronous."""
+        self.request_shutdown()
+        self.wait()       # never return while QThread is still alive
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                job = self._jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if job["kind"] == "stop":
+                break
+            if job["kind"] == "analyze":
+                generation = job["generation"]
+                try:
+                    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    analysis = analyze_audio(job["path"], cache_dir=CACHE_DIR)
+                    if analysis.bpm and len(analysis.beats_sec) >= 2:
+                        self.analysis_done.emit(
+                            (generation, analysis.beats_sec, analysis.bpm, None))
+                    else:
+                        self.analysis_done.emit((generation, (), None, None))
+                except Exception as exc:  # worker boundary: always report to Qt
+                    self.analysis_done.emit((generation, (), None, str(exc)))
+            elif job["kind"] == "probe":
+                try:
+                    info = probe(job["path"])
+                    media = info.duration_sec if info is not None else None
+                except Exception:  # worker boundary: unprobeable → fallback shot
+                    media = None
+                self.probe_done.emit(
+                    (job["generation"], job["path"], media))
+            elif job["kind"] == "frame":
+                # Master frame preview (T040): the SAME composition path the
+                # render will use — resolve_segment → trimmer decode →
+                # composer.compose (blend + fade gain) → overlays.
+                generation = job["generation"]
+                try:
+                    from .composer import compose
+                    from .formats import profile_by_name
+                    from .overlays import render_overlay_frame
+                    from .persistence import project_from_dict
+                    from .renderer import Director
+                    from .trimmer import extract_segment
+
+                    project = project_from_dict(job["project_dict"])
+                    profile = profile_by_name(DEFAULT_PROFILE)
+                    director = Director(project, profile)
+                    beats, bpm = job["beats"], job["bpm"]
+                    beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
+                                          downbeats_sec=())
+                                 if beats else None)
+                    plan = director.plan(beat_info)
+                    segment = director.resolve_segment(job["playhead"], plan)
+                    fps = profile.fps
+
+                    def decode(clip_index: int, local_sec: float):
+                        source = project.sources[clip_index].source_path
+                        return next(extract_segment(source, local_sec,
+                                                    1.0 / fps, fps=fps))
+
+                    if (segment.blend_kind is not None
+                            and segment.outgoing_index is not None
+                            and segment.outgoing_local_sec is not None):
+                        outgoing = decode(segment.outgoing_index,
+                                          segment.outgoing_local_sec)
+                        incoming = decode(segment.clip_index, segment.local_sec)
+                        frame = compose(segment, outgoing, incoming)
+                    else:
+                        frame = decode(segment.clip_index, segment.local_sec)
+                    frame = render_overlay_frame(
+                        frame, project, job["playhead"],
+                        total_sec=plan.total_duration_sec)
+                    self.frame_done.emit((generation, frame, None))
+                except Exception as exc:  # worker boundary: always report to Qt
+                    self.frame_done.emit((generation, None, str(exc)))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, project: Project | None = None):
+        super().__init__()
+        self.project = project or new_project()
+        self._path: str | None = None
+        self._dirty = False
+        self._beats: tuple[float, ...] = ()
+        self._bpm: float | None = None
+        self._analysis_generation = 0
+        self._analysis_running = False
+        self._analysis_running_path: str | None = None
+        self._analysis_path: str | None = None
+        self._analysis_failed_path: str | None = None
+        self._project_generation = 0
+        self._closing = False
+        self._transition_edited = False
+        self._preserved_kind: str | None = None
+        self._syncing = False
+        self._frame_generation = 0          # master frame preview (T040)
+        self._playhead = 0.0
+        self.setWindowTitle(f"video-o-matic {__version__} — project editor")
+        self.resize(1280, 800)
+        self._build_ui()
+        self._worker = MediaWorker()
+        self._worker.analysis_done.connect(self._on_analysis_result)
+        self._worker.probe_done.connect(self._on_probe_result)
+        self._worker.frame_done.connect(self._on_frame_result)
+        self._worker.finished.connect(self._finish_close)
+        self._worker.start()
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(DEBOUNCE_MS)
+        self._debounce.timeout.connect(self._refresh_plan)
+        self._frame_debounce = QTimer(self)
+        self._frame_debounce.setSingleShot(True)
+        self._frame_debounce.setInterval(120)
+        self._frame_debounce.timeout.connect(self._refresh_frame)
+        self.timeline.playhead_changed.connect(self._on_playhead)
+        self._sync_ui_from_project()
+        self._refresh_plan()
+
+    # ------------------------------------------------------------------ #
+    # Change tracking: dirty + debounced refresh (PR #16 review)
+    # ------------------------------------------------------------------ #
+    def _on_change(self, *_):
+        if self._syncing:
+            return                     # programmatic sync, not user edits
+        self._mark_dirty()
+        self._frame_generation += 1    # pending frame results are now stale
+        self._debounce.start()
+
+    def _mark_dirty(self):
+        self._dirty = True
+        self.setWindowTitle(f"video-o-matic {__version__} — project editor *")
+
+    def _clear_dirty(self):
+        self._dirty = False
+        self.setWindowTitle(f"video-o-matic {__version__} — project editor")
+
+    # ------------------------------------------------------------------ #
+    # Project helpers — preserves unedited fields via dataclasses.replace
+    # ------------------------------------------------------------------ #
+    def _build_project(self) -> Project:
+        clip_configs = [self._clips.item(i).data(Qt.UserRole)
+                        for i in range(self._clips.count())]
+        base = self.project
+        kind = (self._transition_kind.currentText() if self._transition_edited
+                else self._preserved_kind or base.transition.kind)
+        return replace(
+            base,
+            name=self._name_edit.text().strip() or "untitled",
+            sources=tuple(clip_configs),
+            transition=replace(base.transition, kind=kind,
+                               duration_sec=self._transition_dur.value()),
+            overlays=replace(base.overlays,
+                             text=self._text_edit.text() or None,
+                             text_position=self._text_pos.currentText()),
+            background_music=(self._bgm_edit.text() or None),
+            sync_to_bpm=self._sync_check.isChecked(),
+            fade_in_sec=self._fade_in.value(),
+            fade_out_sec=self._fade_out.value(),
+        )
+
+    def _validate_or_warn(self, project: Project, *, modal: bool = False) -> bool:
+        try:
+            project.validate()
+            return True
+        except ValidationError as exc:
+            message = f"invalid project: {exc}"
+            if modal:
+                QMessageBox.warning(self, "Invalid project", str(exc))
+            self.statusBar().showMessage(message, 8000)
+            return False
+
+    def _refresh_plan(self):
+        project = self._build_project()
+        # Limit the transition duration control to what the project allows
+        # (PR #16 review): never longer than the shortest clip.
+        if project.sources:
+            shortest = min(c.duration_sec for c in project.sources)
+            self._transition_dur.setMaximum(max(0.0, min(30.0, shortest - 1e-6)))
+            # setMaximum may clamp the value and therefore change the project.
+            project = self._build_project()
+            if not self._validate_or_warn(project):
+                self.timeline.set_error(self.statusBar().currentMessage())
+                return
+        # The empty editor has a useful zero-length plan. Once it contains
+        # media, never paint a stale or semantically invalid plan.
+        self._maybe_run_analysis(project)
+        analysis_current = self._analysis_path == project.background_music
+        beats = self._beats if analysis_current else ()
+        bpm = self._bpm if analysis_current else None
+        profile = profile_by_name(DEFAULT_PROFILE)
+        try:
+            plan = Director(project, profile).plan(
+                BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
+                         downbeats_sec=())
+                if (project.sync_to_bpm and beats) else None)
+        except (ValidationError, ValueError) as exc:
+            message = f"cannot build sequence plan: {exc}"
+            self.statusBar().showMessage(message, 8000)
+            self.timeline.set_error(message)
+            return
+        self.timeline.project = project
+        self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        # The plan changed → the master frame preview at the playhead is stale.
+        self._frame_debounce.start()
+        sync = ("BGM beats" if plan.bpm else
+                ("analyzing BGM…" if (project.sync_to_bpm
+                                      and self._analysis_running_path
+                                      == project.background_music) else
+                 ("sync requested (no beats)" if project.sync_to_bpm
+                  else "time-based")))
+        self.statusBar().showMessage(
+            f"plan '{project.name}': {plan.total_duration_sec:.1f}s · "
+            f"{len(project.sources)} clip(s) · {plan.transition_kind} · "
+            f"cuts sync: {sync}"
+            + (f" · saved {self._path}" if self._path else ""))
+
+    # ------------------------------------------------------------------ #
+    # BGM analysis off the Qt thread (PR #16 review)
+    # ------------------------------------------------------------------ #
+    def _invalidate_analysis(self):
+        """Invalidate beat data and make every in-flight result stale."""
+        self._analysis_generation += 1
+        self._analysis_running = False
+        self._analysis_running_path = None
+        self._analysis_path = None
+        self._analysis_failed_path = None
+        self._beats, self._bpm = (), None
+
+    def _maybe_run_analysis(self, project: Project):
+        wanted = (project.background_music if project.sync_to_bpm else None)
+        if wanted is None:
+            if (self._analysis_path is not None
+                    or self._analysis_running_path is not None
+                    or self._analysis_failed_path is not None):
+                self._invalidate_analysis()
+            return
+        if wanted in (self._analysis_path, self._analysis_running_path,
+                      self._analysis_failed_path):
+            return  # cached, already queued, or failed until the input changes
+        self._analysis_generation += 1
+        self._analysis_running = True
+        self._analysis_running_path = wanted
+        self._analysis_failed_path = None
+        self._worker.submit_analysis(self._analysis_generation, wanted)
+
+    def _on_analysis_result(self, payload):
+        generation, beats, bpm, error = payload
+        if generation != self._analysis_generation:
+            return                       # stale result — a newer request wins
+        analyzed_path = self._analysis_running_path
+        self._analysis_running = False
+        self._analysis_running_path = None
+        self._beats, self._bpm = tuple(beats), bpm
+        if error:
+            self._analysis_path = None
+            self._analysis_failed_path = analyzed_path
+        else:
+            # Cache even a legitimate no-beats result; refreshing the form must
+            # not enqueue the same expensive analysis forever.
+            self._analysis_path = analyzed_path
+            self._analysis_failed_path = None
+        self._refresh_plan()
+        if error:
+            self.statusBar().showMessage(f"BGM analysis failed: {error}", 8000)
+
+    # ------------------------------------------------------------------ #
+    # Clip list — probing off the Qt thread (PR #16 review)
+    # ------------------------------------------------------------------ #
+    def _add_clip_path(self, path: str):
+        # Shot duration per ADR-0007 (`min(5, media)`); the media length comes
+        # from the worker so the UI never blocks on ffprobe.
+        self._worker.submit_probe(self._project_generation, path)
+        self._mark_dirty()
+
+    def _on_probe_result(self, payload):
+        generation, path, media = payload
+        if generation != self._project_generation or self._closing:
+            return
+        clip = ClipConfig(source_path=path, duration_sec=shot_duration(media))
+        self._clips.addItem(self._clips_model_item(clip))
+        if media is None:
+            self.statusBar().showMessage(
+                f"could not probe {Path(path).name}; shot set to "
+                f"{shot_duration(None):.1f}s", 5000)
+        self._refresh_plan()
+
+    # ------------------------------------------------------------------ #
+    # Master frame preview (T040) — decode off the Qt thread
+    # ------------------------------------------------------------------ #
+    def _on_playhead(self, sec: float):
+        self._playhead = sec
+        self._frame_debounce.start()
+
+    def _refresh_frame(self):
+        project = self._build_project()
+        if not project.sources:
+            self._preview.set_placeholder("no clips — add videos to preview")
+            return
+        self._frame_generation += 1
+        from .persistence import project_to_dict
+
+        self._worker.submit_frame(
+            self._frame_generation, project_to_dict(project),
+            self._playhead, self._beats, self._bpm)
+
+    def _on_frame_result(self, payload):
+        generation, frame, error = payload
+        if generation != self._frame_generation or self._closing:
+            return                       # stale result — a newer request wins
+        if error:
+            self._preview.set_placeholder(f"preview unavailable: {error}")
+            return
+        self._preview.set_frame(frame)
+
+    def _pick_clips(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add videos", "", "Video files (*.mp4 *.mov *.mkv *.avi)")
+        for path in paths:
+            self._add_clip_path(path)
+
+    def _remove_selected(self):
+        for item in self._clips.selectedItems():
+            self._clips.takeItem(self._clips.row(item))
+        self._on_change()
+
+    def _move_selected(self, delta: int):
+        row = self._clips.currentRow()
+        target = row + delta
+        if row < 0 or not (0 <= target < self._clips.count()):
+            return
+        item = self._clips.takeItem(row)
+        self._clips.insertItem(target, item)
+        self._clips.setCurrentRow(target)
+        self._on_change()
+
+    # ------------------------------------------------------------------ #
+    # File ops — dirty confirmation + validation + surfaced errors
+    # ------------------------------------------------------------------ #
+    def _save_to(self, path: str) -> bool:
+        project = self._build_project()
+        if not self._validate_or_warn(project, modal=True):
+            return False
+        try:
+            save_project(project, path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save failed", str(exc))
+            return False
+        self.project = project
+        self._path = path
+        self._clear_dirty()
+        self.statusBar().showMessage(f"saved {path}")
+        return True
+
+    def _load_from(self, path: str) -> bool:
+        try:
+            project = load_project(path)
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.warning(self, "Open failed", str(exc))
+            return False
+        self.project = project
+        self._path = path
+        self._project_generation += 1
+        self._frame_generation += 1          # pending previews are stale
+        self._invalidate_analysis()
+        self._sync_ui_from_project()
+        self._clear_dirty()
+        self._refresh_plan()
+        return True
+
+    def _confirm_discard(self) -> bool:
+        """Save/Discard/Cancel before an operation that would lose changes."""
+        if not self._dirty:
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            "The project has unsaved changes. Save them?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save)
+        if answer == QMessageBox.Cancel:
+            return False
+        if answer == QMessageBox.Save:
+            return self._save_project()
+        return True                              # Discard
+
+    def closeEvent(self, event):  # noqa: N802 (Qt naming)
+        if not self._closing:
+            if not self._confirm_discard():
+                event.ignore()
+                return
+            self._closing = True
+            self._project_generation += 1
+            self._invalidate_analysis()
+            self._debounce.stop()
+            self.setEnabled(False)
+            self.statusBar().showMessage("closing after media worker finishes…")
+            self._worker.request_shutdown()
+        if self._worker.isRunning():
+            event.ignore()
+        else:
+            event.accept()
+
+    def _finish_close(self):
+        """Finish an asynchronously deferred close once QThread has exited."""
+        if self._closing:
+            self.close()
+
+    # ------------------------------------------------------------------ #
+    # UI sync from the loaded project
+    # ------------------------------------------------------------------ #
+    def _sync_ui_from_project(self):
+        # Programmatic setText must not mark the project dirty (PR #16 review:
+        # a fresh window used to be dirty on startup, blocking close).
+        self._syncing = True
+        try:
+            self._sync_ui_from_project_impl()
+        finally:
+            self._syncing = False
+
+    def _sync_ui_from_project_impl(self):
+        self._name_edit.setText(self.project.name)
+        self._clips.clear()
+        for clip in self.project.sources:
+            self._clips.addItem(self._clips_model_item(clip))
+        self._bgm_edit.setText(self.project.background_music or "")
+        self._sync_check.setChecked(self.project.sync_to_bpm)
+        kind = self.project.transition.kind
+        self._transition_edited = False
+        if kind in MVP_TRANSITIONS:
+            self._transition_kind.setCurrentIndex(list(MVP_TRANSITIONS).index(kind))
+            self._preserved_kind = None
+            self._post_mvp_note.setText("")
+        else:
+            # Post-MVP kind (ADR-0007): preserved, not offered as working.
+            self._transition_kind.setCurrentIndex(0)
+            self._preserved_kind = kind
+            self._post_mvp_note.setText(
+                f"⚠ transition '{kind}' is post-MVP — preserved, not editable "
+                f"here (only {', '.join(MVP_TRANSITIONS)} available)")
+        self._transition_dur.setValue(self.project.transition.duration_sec)
+        self._text_edit.setText(self.project.overlays.text or "")
+        self._text_pos.setCurrentText(self.project.overlays.text_position)
+        self._fade_in.setValue(self.project.fade_in_sec)
+        self._fade_out.setValue(self.project.fade_out_sec)
+
+    # ------------------------------------------------------------------ #
+    # UI construction
+    # ------------------------------------------------------------------ #
+    def _clips_model_item(self, clip: ClipConfig) -> QListWidgetItem:
+        item = QListWidgetItem(f"{Path(clip.source_path).name} — "
+                               f"{clip.duration_sec:.1f}s")
+        item.setData(Qt.UserRole, clip)
+        return item
+
+    def _field_row(self, label: str, widget) -> QHBoxLayout:
+        from PySide6.QtWidgets import QLayout
+
+        row = QHBoxLayout()
+        row.addWidget(self._label(label))
+        if isinstance(widget, QLayout):
+            row.addLayout(widget)
+        else:
+            row.addWidget(widget, 1)
+        return row
+
+    def _label(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("trackHeader")
+        return label
+
+    def _build_ui(self):
+        bar = QMenuBar(self)
+        file_menu = bar.addMenu("File")
+        file_menu.addAction("New", self._new_project)
+        file_menu.addAction("Open…", self._open_project)
+        file_menu.addSeparator()
+        file_menu.addAction("Save", self._save_project)
+        file_menu.addAction("Save As…", self._save_project_as)
+        self.setMenuBar(bar)
+
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(2)
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self._build_editor_panel())
+        split.addWidget(self._build_timeline_panel())
+        split.setSizes([300, 500])
+        root.addWidget(split)
+        self.setCentralWidget(central)
+
+    def _build_editor_panel(self) -> QWidget:
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+        # ---- project info + clips -------------------------------------- #
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self._name_edit = QLineEdit("untitled")
+        self._name_edit.textChanged.connect(self._on_change)
+        left_layout.addLayout(self._field_row("Project name", self._name_edit))
+
+        self._clips = QListWidget()
+        self._clips.setSelectionMode(QListWidget.SingleSelection)
+        left_layout.addWidget(self._clips, 1)
+        row = QHBoxLayout()
+        add_btn = QPushButton("+ Add videos…")
+        add_btn.clicked.connect(self._pick_clips)
+        row.addWidget(add_btn)
+        remove_btn = QPushButton("−")
+        remove_btn.clicked.connect(self._remove_selected)
+        row.addWidget(remove_btn)
+        up_btn = QPushButton("↑")
+        up_btn.clicked.connect(lambda: self._move_selected(-1))
+        row.addWidget(up_btn)
+        down_btn = QPushButton("↓")
+        down_btn.clicked.connect(lambda: self._move_selected(1))
+        row.addWidget(down_btn)
+        left_layout.addLayout(row)
+        layout.addWidget(left, 2)
+
+        # ---- BGM + transition + overlay -------------------------------- #
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(8, 4, 8, 4)
+
+        # ---- master frame preview (T040) ------------------------------ #
+        preview_header = QLabel("Master preview (16:9, WYSIWYG)")
+        preview_header.setObjectName("trackHeader")
+        right_layout.addWidget(preview_header)
+        self._preview = MasterPreview()
+        right_layout.addWidget(self._preview, 1)
+
+        bgm_row = QHBoxLayout()
+        self._bgm_edit = QLineEdit()
+        self._bgm_edit.setReadOnly(True)
+        self._bgm_edit.setPlaceholderText("no background music")
+        bgm_row.addWidget(self._bgm_edit, 1)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._pick_bgm)
+        bgm_row.addWidget(browse)
+        clear = QPushButton("Clear")
+        clear.clicked.connect(self._clear_bgm)
+        bgm_row.addWidget(clear)
+        right_layout.addLayout(self._field_row("BGM", bgm_row))
+
+        self._sync_check = QCheckBox("sync visual cuts to BGM beats")
+        self._sync_check.toggled.connect(self._on_change)
+        right_layout.addWidget(self._sync_check)
+
+        self._transition_kind = QComboBox()
+        self._transition_kind.addItems(MVP_TRANSITIONS)
+        self._transition_kind.currentIndexChanged.connect(
+            self._on_transition_changed)
+        right_layout.addLayout(
+            self._field_row("Transition", self._transition_kind))
+        self._post_mvp_note = QLabel("")
+        self._post_mvp_note.setWordWrap(True)
+        self._post_mvp_note.setStyleSheet("color: #ffb786;")
+        right_layout.addWidget(self._post_mvp_note)
+        self._transition_dur = QDoubleSpinBox()
+        self._transition_dur.setRange(0.0, 30.0)
+        self._transition_dur.setSingleStep(0.1)
+        self._transition_dur.setValue(0.5)
+        self._transition_dur.valueChanged.connect(self._on_change)
+        right_layout.addLayout(
+            self._field_row("Transition duration (s)", self._transition_dur))
+
+        self._text_edit = QLineEdit()
+        self._text_edit.setPlaceholderText("title / text overlay (optional)")
+        self._text_edit.textChanged.connect(self._on_change)
+        right_layout.addLayout(self._field_row("Text overlay", self._text_edit))
+        self._text_pos = QComboBox()
+        self._text_pos.addItems(TEXT_POSITIONS)
+        self._text_pos.currentIndexChanged.connect(self._on_change)
+        right_layout.addLayout(self._field_row("Text position", self._text_pos))
+
+        fades = QHBoxLayout()
+        self._fade_in = QDoubleSpinBox()
+        self._fade_in.setRange(0.0, 60.0)
+        self._fade_in.setSingleStep(0.1)
+        self._fade_in.valueChanged.connect(self._on_change)
+        fades.addWidget(self._label("fade-in"))
+        fades.addWidget(self._fade_in)
+        self._fade_out = QDoubleSpinBox()
+        self._fade_out.setRange(0.0, 60.0)
+        self._fade_out.setSingleStep(0.1)
+        self._fade_out.valueChanged.connect(self._on_change)
+        fades.addWidget(self._label("fade-out"))
+        fades.addWidget(self._fade_out)
+        right_layout.addLayout(fades)
+
+        self._render_btn = QPushButton("Automix & Render")
+        self._render_btn.setEnabled(False)
+        self._render_btn.setToolTip(
+            "Available in Phase I-2 (needs the frame pipeline, Phase H)")
+        right_layout.addWidget(self._render_btn)
+        right_layout.addStretch(1)
+        layout.addWidget(right, 3)
+        return container
+
+    def _on_transition_changed(self, *_):
+        self._transition_edited = True
+        self._post_mvp_note.setText("")
+        self._on_change()
+
+    def _build_timeline_panel(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("panelHeader")
+        header.setFixedHeight(28)
+        h = QHBoxLayout(header)
+        h.setContentsMargins(8, 0, 8, 0)
+        title = QLabel("Sequence plan · master WYSIWYG pending Director frames")
+        title.setObjectName("trackHeader")
+        h.addWidget(title)
+        h.addStretch(1)
+        layout.addWidget(header)
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        labels = QFrame()
+        labels.setFixedWidth(140)
+        labels_layout = QVBoxLayout(labels)
+        labels_layout.setContentsMargins(8, _RULER_H, 8, 0)
+        labels_layout.setSpacing(0)
+        for text, color in (("V · Clips", "#4d8eff"),
+                            ("A · BGM/VO", "#adc6ff")):
+            row = QLabel(text)
+            row.setObjectName("trackHeader")
+            row.setStyleSheet(
+                f"color: {color}; padding: {_LANE_H // 2 - 14}px 0; "
+                "border-bottom: 1px solid #424754;")
+            labels_layout.addWidget(row)
+        labels_layout.addStretch(1)
+        body_layout.addWidget(labels)
+        # PR #16 review: the canvas sizes to the plan total and scrolls
+        # horizontally, so the whole sequence is reachable.
+        self.timeline = TimelineWidget()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(False)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(self.timeline)
+        body_layout.addWidget(scroll, 1)
+        layout.addWidget(body, 1)
+        return panel
+
+    # ---- menu actions ---------------------------------------------------- #
+    def _new_project(self):
+        if not self._confirm_discard():
+            return
+        self.project = new_project()
+        self._path = None
+        self._project_generation += 1
+        self._frame_generation += 1          # pending previews are stale
+        self._invalidate_analysis()
+        self._sync_ui_from_project()
+        self._clear_dirty()
+        self._refresh_plan()
+
+    def _open_project(self):
+        if not self._confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open project", "", "Project files (*.json)")
+        if path:
+            self._load_from(path)
+
+    def _save_project(self) -> bool:
+        if self._path:
+            return self._save_to(self._path)
+        return self._save_project_as()
+
+    def _save_project_as(self) -> bool:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save project", "project.json", "Project files (*.json)")
+        if not path:
+            return False
+        return self._save_to(path)
+
+    def _pick_bgm(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose background music",
+            "", "Audio files (*.wav *.mp3 *.m4a *.ogg)")
+        if path:
+            self._bgm_edit.setText(path)
+            self._invalidate_analysis()
+            self._on_change()
+
+    def _clear_bgm(self):
+        self._bgm_edit.clear()
+        self._invalidate_analysis()
+        self._on_change()

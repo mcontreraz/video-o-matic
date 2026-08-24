@@ -70,6 +70,8 @@ def snap_timeline(durations: Sequence[float],
     notes: list[str] = []
     starts: list[float] = []
     flags: list[bool] = []
+    if not durations:
+        return [], [], [], []   # empty project → empty plan (GUI empty state)
     total = sum(durations)
     count = len(durations)
     quantum = 1e-4             # starts/effective durations are persisted at 4 dp

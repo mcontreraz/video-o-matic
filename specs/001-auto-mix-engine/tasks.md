@@ -1,15 +1,16 @@
 # Tasks: Motor de render automático
 
 **Input**: `spec.md`, `data-model.md`, `research.md`, `plan.md`, ADR-0003,
-ADR-0004, ADR-0005, ADR-0006, ADR-0007
+ADR-0004, ADR-0005, ADR-0006, ADR-0007 (superseded audio scope), ADR-0008
 
 **Regla de ejecución**: una tarea por turno (SDD incremental). Cada tarea deja la
 suite verde. Las tareas marcadas `[P]` son prerequisito de las siguientes de su fase.
 Solo las tareas `[MVP]` bloquean el primer release; `[POST-MVP]` es roadmap y no se
-intercala antes de T041. T037 cierra el engine gate; T041 cierra el product gate.
+intercala antes de T044. T037 cierra el engine gate; T044 cierra el product gate.
 Las tareas se renumeraron antes de iniciar implementación para insertar ADR-0004
 (Phase A) y ADR-0006 (Phase D). ADR-0003/ADR-0005 preservan el diseño escalable;
-ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
+ADR-0008 reemplaza ese límite: N pistas, ratio/phase lock constante y retiming A/V
+son MVP; no existe BGM separada.
 
 ## Phase A — Ingesta + selección automática (ADR-0004, FR-E23..E26)
 
@@ -66,22 +67,28 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
   preview==render del overlay (SC-E25/E26). Cobertura pura lista; la paridad real
   queda pendiente del wiring de `Director` en T033/T035.
 
-## Phase E — BGM + planning visual (spec E7, ADR-0007; FR-E13/E16/E19)
+## Phase E — análisis N-track + planning musical (spec E7/E8, ADR-0008)
 
 - [x] T018 [MVP] [P] Contratos frozen mínimos `AudioAnalysis` y `TransitionPlan`,
   con campos avanzados opcionales/default-safe; persistence tolerante + tests
-- [x] T019 [MVP] [P] `analysis.py`: una BGM, BPM promedio, timestamps reales de beat,
-  confianza, waveform y audible bounds; imports pesados lazy
+- [x] T019 [MVP] [P] `analysis.py`: análisis reutilizable de una fuente (BPM promedio,
+  beats reales, confianza, waveform y audible bounds); imports pesados lazy
 - [x] T020 [MVP] Probe EBU R128 → `integrated_lufs`/`true_peak_dbtp`
 - [x] T021 [MVP] Cache de análisis por fingerprint + schema/backend version (FR-E19)
-- [x] T022 [MVP] [P] `mix_planner.py`: integra `SelectedClipRange`, ajusta cortes
-  visuales a beats de la BGM y usa fallback temporal determinista; persiste el plan
+- [x] T022 [MVP] [P] `mix_planner.py`: base de `SelectedClipRange` + beat snap y
+  fallback temporal determinista; persiste el plan
 - [x] T023 [MVP] CLI `analyze --json`; `doctor` reporta backend disponible
 - [x] T024 [MVP] Tests `test_analysis.py`/`test_planner.py`: clicks conocidos,
   confianza baja, determinismo/cache, snap dentro de un frame y SelectedClipRange
   persistido (SC-E10/E17/E20..E24)
+- [ ] T024a [MVP] [P] ADR-0008 schema/coordinator: eliminar BGM de Project/CLI/GUI,
+  migración explícita de proyectos legacy y `AudioAnalysis` cacheado para cada
+  source; validar al menos dos pistas con audio decodificable
+- [ ] T024b [MVP] [P] Planner N-track: `TempoMatchPlan` constante por transición,
+  ratio exacto target/source, anchors 48 kHz, outgoing/master target, cap 6% y
+  fallback honesto; persistencia + tests 124↔128 (nunca recíproco)
 
-## Phase F — Mix MVP y DSP diferido (spec E4, ADR-0007; FR-E07/E18)
+## Phase F — N-track mix + phase lock (spec E4/E8, ADR-0008)
 
 - [x] T025 [MVP] [P] `audio.py` float32 48 kHz: con BGM silencia audio fuente y
   mezcla BGM + VO/ducking; sin BGM concatena audio fuente sin transformarlo; gain
@@ -102,6 +109,30 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [x] T031 [MVP] Fallback hw→software (libx264) y preflight
 - [x] T032 [MVP] Tests `test_encoder.py`: render corto + ffprobe, audio AAC, 0 `.tmp`
 
+## Phase I-1 — GUI shell de producto (ADR-0002/0007, FR-E28) — arranca ANTES de Phase H
+
+Replanificación (pedida por el owner): la UI se adelanta. Esta primera mitad usa
+solo lo ya mergeado (models + persistence + `Director.plan` + trimmer + composer +
+overlays): shell de edición + preview del PLAN (secuencia/cortes/beats) +
+**master preview de frames** (fotograma en el playhead, WYSIWYG 16:9, por la misma
+ruta Director que usará el render).
+
+- [x] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
+  videos, transición + texto overlay y carga/guardado
+  atómico del project (models+persistence ya en main)
+- [ ] T038a [MVP] ADR-0008 GUI: retirar selector/estado BGM, presentar cada video
+  como pista musical con estado de análisis y migrar/rechazar proyectos BGM legacy
+- [x] T039 [MVP] Timeline del plan real: consume `Director.plan()` (cortes,
+  duraciones, snaps, beat grid con `BeatInfo`) y pinta beat-ruler + lanes sobre
+  datos reales — preview de SECUENCIA (reemplaza los `_SAMPLE_*` del scaffold)
+- [x] T040 [MVP] **Master frame preview**: fotograma en el playhead decodificado
+  por `trimmer` desde el clip activo (`Director.resolve_segment` + `composer.compose`
+  + `render_overlay_frame` — la misma ruta WYSIWYG del render) en el MediaWorker
+  (QThread) → QImage 16:9; playhead navegable (click en el timeline), estado
+  inválido sin clips y descarte de resultados obsoletos por generación
+- [ ] T041 [MVP] Smoke launch `python -m videoomatic gui` (offscreen) + tests de
+  wiring de la shell (import-safe, carga/guardado, reorden/delete, master preview)
+
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
 - [ ] T033 [MVP] [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
@@ -111,29 +142,31 @@ ADR-0007 limita el MVP a una BGM, cortes visuales, mix sin stretch y loudness.
 - [ ] T035 [MVP] Wiring CLI `render` (reemplaza exit 2); batch queda post-MVP
 - [ ] T036 [MVP] Tests end-to-end: selección automática evita black/freeze; fixed override;
   overlays WYSIWYG idénticos en preview y master (SC-E25/E26); 2–3 clips + tonos,
-  BGM con cortes visuales en beats, ambos MP4, ffprobe, mismo SelectedClipRange y
-  TransitionPlan en preview/render, cancel/rollback. Caso obligatorio: BGM musical
-  es el único target y el audio incidental de clips está silenciado
+  tracks 124↔128 phase-locked, ambos MP4, ffprobe, mismo SelectedClipRange y
+  TransitionPlan en preview/render, cancel/rollback. Todas las pistas fuente deben
+  oírse; no existe ruta BGM que las silencie
 - [ ] T037 [MVP] Engine acceptance según quickstart + actualizar README/discovery
 
-## Phase I — GUI mínima de producto (ADR-0002/0007, FR-E28)
+## Phase I-2 — Preview full + render desde la GUI (post-Phase H)
 
-- [ ] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
-  videos, selector de BGM opcional y carga/guardado atómico del project
-- [ ] T039 [MVP] Preview que consume el mismo Director/plan + acción primaria
-  “Automix & Render”, sin BPM/key/codec/timeline; overlays colocados por rect
-  normalizado del project (el drag en preview es polish post-MVP, P006/GUI)
-- [ ] T040 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
-  acción abrir carpeta de salida; cola acotada según ADR-0001/0002
-- [ ] T041 [MVP] Tests de wiring + smoke launch `python -m videoomatic gui` y product
-  acceptance ingesta→preview→render dual (SC-E27)
+- [ ] T042 [MVP] Preview full vía `preview_frame` (mismo Director, SC-E25): scrub
+  del playhead con blending/overlays completos + acción primaria “Automix &
+  Render” (necesita T033); overlays por rect normalizado (drag post-MVP,
+  P006/GUI) — el master preview de T040 queda como base WYSIWYG
+- [ ] T043 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
+  acción abrir carpeta de salida; cola acotada según ADR-0001/0002 (necesita T033)
+- [ ] T044 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
+  ingesta→preview→render dual (SC-E27)
 
 ## Dependencies & Execution Order
 
 A y B pueden comenzar tras sus `[P]`; C/D son independientes (D no depende de A/B/C).
 **E** consume los contratos/resultados de A y precede a F. G depende del contrato
-FrameWriter. H integra el engine; I monta la GUI sobre sus APIs. T026–T028 y T011 no
-son dependencias del MVP.
+FrameWriter. **I-1 (T038–T041) puede ejecutarse antes de H** — el master preview
+(T040) decodifica por `trimmer` + `resolve_segment` + `composer` + overlays (todo
+mergeado), por la misma ruta WYSIWYG que usará el render; **I-2 (T042–T044, preview
+full + render worker) requiere T033 (Phase H)**. T024a–T027 sí bloquean el MVP;
+T028 y T011 no son dependencias del MVP.
 Un flag diferido debe rechazarse con error claro, nunca degradarse silenciosamente ni
 declararse aplicado.
 
@@ -144,7 +177,7 @@ declararse aplicado.
 - [ ] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
 - [ ] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —
   extraído del viejo T019, asignado a P003
-- [ ] P004 Beatmatch constante + calificación de fase del adapter `atempo`
+- [ ] P004 Mejoras de backend/quality sobre el beatmatch constante ya obligatorio
 - [ ] P005 Tempo variable con `TempoMatchPlan` y Pedalboard/Rubber Band license-gated
 - [ ] P006 Retiming A/V vinculado, pitch/harmonía y EQ complementaria DJ
 
