@@ -137,16 +137,16 @@ class TestPlanMix(unittest.TestCase):
         self.assertFalse(any(c.snapped for c in plan.cuts))
 
     def test_low_confidence_never_fakes_sync(self):
-        analysis = make_analysis(confidence=BEAT_SNAP_CONFIDENCE - 0.1)
-        plan = plan_mix(make_project(5.0, 3.0), analysis)
+        low = make_analysis(confidence=0.4)   # below MIN_TEMPO_CONFIDENCE
+        plan = plan_mix(make_project(5.0, 3.0), [low, low])
         self.assertEqual(plan.sync_source, "time-based")
         self.assertFalse(any(c.snapped for c in plan.cuts))
         self.assertTrue(any("confidence" in n for n in plan.notes))
 
     def test_bgm_beats_snap_within_frame(self):
         analysis = make_analysis(bpm=120.0)
-        plan = plan_mix(make_project(5.0, 3.0), analysis)
-        self.assertEqual(plan.sync_source, "bgm-beats")
+        plan = plan_mix(make_project(5.0, 3.0), [analysis])
+        self.assertEqual(plan.sync_source, "track-beats")
         self.assertEqual(plan.bpm, 120.0)
         self.assertAlmostEqual(plan.confidence, analysis.tempo_confidence)
         # Every non-first cut lands on a beat within one frame (SC-E10).
@@ -157,7 +157,7 @@ class TestPlanMix(unittest.TestCase):
 
     def test_sync_to_bpm_false_ignores_analysis(self):
         analysis = make_analysis()
-        plan = plan_mix(make_project(5.0, 3.0, sync=False), analysis)
+        plan = plan_mix(make_project(5.0, 3.0, sync=False), [analysis])
         self.assertEqual(plan.sync_source, "time-based")
         self.assertFalse(any(c.snapped for c in plan.cuts))
 
@@ -195,7 +195,7 @@ class TestPlanMix(unittest.TestCase):
         analysis = make_analysis(beats=(0.0, 4.5, 6.0))   # cut 2 snaps 5.0 → 4.5
         rng = SelectedClipRange(clip_index=1, start_sec=12.0, duration_sec=3.0,
                                 automatic=True)
-        plan = plan_mix(make_project(5.0, 3.0), analysis, [rng])
+        plan = plan_mix(make_project(5.0, 3.0), [analysis], [rng])
         self.assertEqual(plan.cuts[0].media_duration_sec, 5.0)   # clip content
         self.assertEqual(plan.cuts[1].media_duration_sec, 3.0)   # fragment
         self.assertAlmostEqual(plan.cuts[1].duration_sec, 3.5)   # effective > media
@@ -209,8 +209,8 @@ class TestPlanMix(unittest.TestCase):
         self.assertEqual(effective_durations(project, [rng]), [5.0, 1.5])
 
     def test_deterministic(self):
-        a = plan_mix(make_project(5.0, 3.0), make_analysis())
-        b = plan_mix(make_project(5.0, 3.0), make_analysis())
+        a = plan_mix(make_project(5.0, 3.0), [make_analysis()])
+        b = plan_mix(make_project(5.0, 3.0), [make_analysis()])
         self.assertEqual(a, b)
 
     def test_snap_timeline_matches_director(self):
@@ -222,8 +222,8 @@ class TestPlanMix(unittest.TestCase):
         beats = BeatInfo(bpm=120.0, beats_sec=(0.0, 0.5, 4.5, 5.0),
                          downbeats_sec=(0.0,))
         director = Director(project, YOUTUBE).plan(beats)
-        planner = plan_mix(project, make_analysis(beats=beats.beats_sec,
-                                                  confidence=0.95))
+        planner = plan_mix(project, [make_analysis(beats=beats.beats_sec,
+                                                          confidence=0.95)])
         self.assertEqual(
             [(c.start_sec, c.duration_sec, c.snapped) for c in director.cuts],
             [(c.start_sec, c.duration_sec, c.snapped) for c in planner.cuts],
@@ -260,12 +260,98 @@ class TestPhaseEContractPersistence(unittest.TestCase):
         loaded.validate()
 
     def test_mix_plan_roundtrip(self):
-        plan = plan_mix(make_project(5.0, 3.0), make_analysis())
+        plan = plan_mix(make_project(5.0, 3.0), [make_analysis()])
         loaded = mix_plan_from_dict(mix_plan_to_dict(plan))
         self.assertEqual(loaded, plan)
-        self.assertEqual(loaded.sync_source, "bgm-beats")
+        self.assertEqual(loaded.sync_source, "track-beats")
         self.assertEqual(len(loaded.cuts), 2)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTempoMatchPlan(unittest.TestCase):
+    """ADR-0008/T024b: constant-tempo plan per transition, ratio policy."""
+
+    def _beats(self, bpm, duration=8.0):
+        return tuple(round(i * 60.0 / bpm, 4) for i in range(int(duration * bpm / 60)))
+
+    def _analysis(self, bpm, confidence=0.95):
+        return AudioAnalysis(duration_sec=8.0, sample_rate=22050, bpm=bpm,
+                             tempo_confidence=confidence,
+                             beats_sec=self._beats(bpm), backend="librosa",
+                             backend_version="1.0.0")
+
+    def test_ratio_124_to_128_never_reciprocal(self):
+        from videoomatic.tempo import build_tempo_match, playback_rate
+
+        self.assertAlmostEqual(playback_rate(128.0, 124.0), 128.0 / 124.0)
+        self.assertGreater(playback_rate(128.0, 124.0), 1.0)   # speeds up
+        source = self._analysis(124.0)
+        target = self._analysis(128.0)
+        plan = build_tempo_match(source, target, in_start=0.0,
+                                 boundary_sec=5.0, td_sec=2.0)
+        self.assertIsNone(plan.fallback_reason)
+        self.assertAlmostEqual(plan.playback_rate, 128.0 / 124.0)
+        self.assertEqual(plan.source_bpm, 124.0)
+        self.assertEqual(plan.target_bpm, 128.0)
+        self.assertTrue(all(abs(e) <= 10.0 for e in plan.phase_error_ms))
+        self.assertEqual(plan.anchors[0].output_sample,
+                         int(round(plan.anchors[0].output_sample)))
+
+    def test_ratio_outside_policy_falls_back(self):
+        from videoomatic.tempo import build_tempo_match
+
+        source = self._analysis(100.0)      # 128/100 = 1.28 > 1.06
+        target = self._analysis(128.0)
+        plan = build_tempo_match(source, target, 0.0, 5.0, 2.0)
+        self.assertIsNotNone(plan.fallback_reason)
+        self.assertIn("6% policy", plan.fallback_reason)
+        self.assertEqual(plan.playback_rate, 1.0)      # honest no-retime
+        self.assertEqual(plan.anchors, ())
+
+    def test_low_confidence_falls_back(self):
+        from videoomatic.tempo import build_tempo_match
+
+        plan = build_tempo_match(self._analysis(124.0, confidence=0.2),
+                                 self._analysis(128.0, confidence=0.95),
+                                 0.0, 5.0, 2.0)
+        self.assertIsNotNone(plan.fallback_reason)
+        self.assertIn("confidence", plan.fallback_reason)
+
+    def test_variable_tempo_falls_back(self):
+        from videoomatic.tempo import build_tempo_match
+
+        jittered = AudioAnalysis(
+            duration_sec=8.0, sample_rate=22050, bpm=124.0,
+            tempo_confidence=0.9,
+            beats_sec=(0.0, 0.5, 1.05, 1.5, 2.05, 2.5, 3.05),   # irregular
+            backend="librosa", backend_version="1.0.0")
+        plan = build_tempo_match(jittered, self._analysis(128.0), 0.0, 5.0, 2.0)
+        self.assertIsNotNone(plan.fallback_reason)
+        self.assertIn("not constant", plan.fallback_reason)
+
+    def test_plan_mix_embeds_tempo_plans(self):
+        # outgoing (clip 0) owns the target tempo: incoming 124 → target 128.
+        plan = plan_mix(make_project(5.0, 3.0),
+                        [self._analysis(128.0), self._analysis(124.0)])
+        self.assertEqual(len(plan.transitions), 1)
+        t = plan.transitions[0]
+        self.assertIsNotNone(t.tempo_match)
+        self.assertAlmostEqual(t.tempo_match.playback_rate, 128.0 / 124.0)
+        self.assertEqual(t.tempo_match.source_bpm, 124.0)
+        self.assertEqual(t.tempo_match.target_bpm, 128.0)
+
+    def test_tempo_match_roundtrip(self):
+        from videoomatic.persistence import (
+            tempo_match_from_dict, tempo_match_to_dict,
+        )
+
+        plan = plan_mix(make_project(5.0, 3.0),
+                        [self._analysis(128.0), self._analysis(124.0)])
+        tm = plan.transitions[0].tempo_match
+        loaded = tempo_match_from_dict(tempo_match_to_dict(tm))
+        self.assertEqual(loaded, tm)
+        self.assertEqual(loaded.anchors[0].output_sample,
+                         tm.anchors[0].output_sample)

@@ -10,7 +10,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-SCHEMA_VERSION = 2   # v2: selection_mode migration by declared version (PR #1)
+SCHEMA_VERSION = 3   # v3 (ADR-0008): background_music removed — N-track automix
+                    # v2: selection_mode migration by declared version (PR #1)
 
 TRANSITION_KINDS = ("cut", "crossfade", "fade-to-black", "wipe", "slide")
 TEXT_POSITIONS = (
@@ -25,6 +26,15 @@ SELECTION_MODES = ("auto", "fixed")   # ADR-0004
 
 class ValidationError(ValueError):
     """Raised when a project/model fails semantic validation."""
+
+
+class MigrationError(ValueError):
+    """Raised when a project cannot be loaded under the current schema.
+
+    ADR-0008: legacy projects carrying `background_music` must be migrated
+    explicitly (ingest that media as a normal track) — never silently reused
+    or muted (T024a).
+    """
 
 
 @dataclass(frozen=True)
@@ -190,7 +200,6 @@ class Project:
     transition: TransitionConfig
     overlays: OverlayConfig
     voice_over: VoiceOverConfig
-    background_music: str | None = None     # optional BGM path
     output_dir: str = "output"              # where to write results
     sync_to_bpm: bool = False               # snap generated cuts to the beat grid
     fade_in_sec: float = 0.0                # global fade-in at timeline start
@@ -525,11 +534,55 @@ class AudioAnalysis:
 
 
 @dataclass(frozen=True)
+class BeatAnchor:
+    """Sample-accurate anchor of one beat (ADR-0005 §4)."""
+
+    source_beat_index: int
+    target_beat_index: int
+    source_sample: int          # canonical 48 kHz clock
+    output_sample: int          # canonical 48 kHz clock
+    is_downbeat: bool = False
+
+
+@dataclass(frozen=True)
+class TempoSegment:
+    """A constant-tempo retime interval (ADR-0005 §4)."""
+
+    source_start_sample: int
+    source_end_sample: int
+    output_start_sample: int
+    output_end_sample: int
+    playback_rate: float
+
+
+@dataclass(frozen=True)
+class TempoMatchPlan:
+    """The retiming plan for one transition (ADR-0005 §4, ADR-0008/T024b).
+
+    `playback_rate = target_bpm / source_bpm` (never inverted). A qualified
+    plan has anchors + segments and `phase_error_ms` with every |error| <= 10;
+    an unqualified transition uses `fallback_reason` (clean cut / short fade)
+    and is never labelled synchronized.
+    """
+
+    source_bpm: float
+    target_bpm: float
+    playback_rate: float
+    variable_tempo: bool = False
+    anchors: tuple[BeatAnchor, ...] = ()
+    segments: tuple[TempoSegment, ...] = ()
+    phase_error_ms: tuple[float, ...] = ()
+    confidence: float = 0.0
+    fallback_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class TransitionPlan:
     """One transition between two cuts (T018; FR-E14/E15/E21).
 
-    MVP default-safe: `tempo_match` (post-MVP TempoMatchPlan) and pitch/gain
-    fields stay at neutral values; `notes` records planner decisions.
+    MVP (ADR-0008): `tempo_match` is the constant-tempo retiming plan (or the
+    honest fallback); pitch/gain fields stay at neutral values; `notes`
+    records planner decisions.
     """
 
     outgoing_index: int
@@ -543,7 +596,7 @@ class TransitionPlan:
     gain_in_db: float = 0.0
     curve: str = "equal-power"
     confidence: float = 0.0
-    tempo_match: object | None = None         # post-MVP: TempoMatchPlan
+    tempo_match: TempoMatchPlan | None = None
     notes: tuple[str, ...] = ()
 
     def validate(self) -> None:

@@ -111,7 +111,7 @@ def loudness_of(path: str | Path) -> tuple[float, float]:
     return integ[-1], peak[-1]
 
 
-def make_project(*sources, vo=None, bgm=None, transition=None, **clip_kw):
+def make_project(*sources, vo=None, transition=None, **clip_kw):
     return Project(
         name="audio-test",
         sources=[ClipConfig(source_path=str(p), duration_sec=d,
@@ -120,7 +120,6 @@ def make_project(*sources, vo=None, bgm=None, transition=None, **clip_kw):
         transition=transition or TransitionConfig(kind="cut", duration_sec=0.0),
         overlays=OverlayConfig(),
         voice_over=vo or VoiceOverConfig(),
-        background_music=bgm,
     )
 
 
@@ -196,19 +195,6 @@ class TestAudioMix(unittest.TestCase):
         lufs, tpk = loudness_of(out)
         self.assertAlmostEqual(lufs, -14.0, delta=0.5)
         self.assertLessEqual(tpk, -1.0)
-
-    def test_with_bgm_source_muted(self):
-        # Con BGM: el audio incidental de los videos se SILENCIA (ADR-0007);
-        # el único ancla musical es la BGM (550 Hz).
-        project = make_project((self.dir / "clip440.mp4", 3.0, {}),
-                               (self.dir / "clip660.mp4", 1.0, {}),
-                               bgm=str(self.dir / "bgm.wav"))
-        out = self.dir / "master_bgm.wav"
-        mix_master_audio(project, str(out))
-        y = load_mono(out)
-        self.assertAlmostEqual(dominant_freq(y), 550.0, delta=4)
-        self.assertLess(band_peak(y, 440.0), band_peak(y, 550.0) * 0.05)
-        self.assertLess(band_peak(y, 660.0), band_peak(y, 550.0) * 0.05)
 
     def test_ducking_during_vo_and_return(self):
         # E4-1: durante el VO el audio fuente baja duck_source_db y VUELVE
@@ -399,22 +385,6 @@ class TestAudioMix(unittest.TestCase):
                                330.0, delta=4)         # intro sobre clip mudo
         self.assertAlmostEqual(dominant_freq(y[int(2.3 * SR):int(3.8 * SR)]),
                                440.0, delta=4)         # clip vivo intacto
-
-    def test_loud_bgm_true_peak_ceiling(self):
-        # BGM casi full-scale: el ceiling true-peak debe quedar <= -1 dBTP.
-        project = make_project((self.dir / "silent.mp4", 3.0, {}),
-                               bgm=str(self.dir / "loud_bgm.wav"))
-        out = self.dir / "master_loud.wav"
-        mix_master_audio(project, str(out))
-        lufs, tpk = loudness_of(out)
-        self.assertAlmostEqual(lufs, -14.0, delta=0.5)
-        self.assertLessEqual(tpk, -1.0)
-
-    def test_missing_bgm_raises(self):
-        project = make_project((self.dir / "clip440.mp4", 2.0, {}),
-                               bgm=str(self.dir / "nope.wav"))
-        with self.assertRaises(FileNotFoundError):
-            mix_master_audio(project, str(self.dir / "x.wav"))
 
     def test_deterministic(self):
         project = make_project((self.dir / "clip440.mp4", 3.0, {}))

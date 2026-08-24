@@ -277,3 +277,63 @@ class TestAnalyzeAudio(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnalyzeSources(unittest.TestCase):
+    """ADR-0008/T024a: N-track coordinator — per-source cached analysis."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            raise unittest.SkipTest("ffmpeg/ffprobe required")
+        if backend_signature()[0] == "none":
+            raise unittest.SkipTest("no BPM backend installed (librosa/aubio)")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        make_click_track(cls.dir / "a.wav", bpm=124.0, duration_sec=4.0)
+        make_click_track(cls.dir / "b.wav", bpm=128.0, duration_sec=4.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _project(self, *paths):
+        from videoomatic.models import (ClipConfig, OverlayConfig, Project,
+                                        TransitionConfig, VoiceOverConfig)
+
+        return Project(
+            name="nt", sources=[ClipConfig(source_path=str(p), duration_sec=4.0)
+                                for p in paths],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+
+    def test_two_decodable_tracks(self):
+        from videoomatic.analysis import analyze_sources
+
+        analyses = analyze_sources(self._project(self.dir / "a.wav",
+                                                 self.dir / "b.wav"))
+        self.assertEqual(len(analyses), 2)
+        self.assertGreaterEqual(analyses[0].tempo_confidence, 0.5)
+
+    def test_cached_per_source(self):
+        from videoomatic.analysis import analyze_sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            first = analyze_sources(self._project(self.dir / "a.wav",
+                                                  self.dir / "b.wav"),
+                                    cache_dir=tmp)
+            self.assertEqual(len(os.listdir(tmp)), 2)   # one entry per source
+            second = analyze_sources(self._project(self.dir / "a.wav",
+                                                   self.dir / "b.wav"),
+                                     cache_dir=tmp)
+            self.assertEqual(first, second)
+
+    def test_requires_two_decodable_tracks(self):
+        from videoomatic.analysis import analyze_sources
+
+        silent = self.dir / "silent.wav"
+        make_sine(silent, duration_sec=2.0)
+        with self.assertRaises(ValueError):
+            analyze_sources(self._project(silent))

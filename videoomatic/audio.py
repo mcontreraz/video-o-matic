@@ -180,10 +180,6 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
             return chosen.start_sec, chosen.duration_sec
         return clip.start_offset_sec, clip.duration_sec
 
-    with_bgm = bool(project.background_music)
-    bgm_path = Path(project.background_music) if with_bgm else None
-    if bgm_path is not None and not bgm_path.is_file():
-        raise FileNotFoundError(f"background music not found: {bgm_path}")
     intro_path = (Path(project.voice_over.intro_path)
                   if project.voice_over.intro_path else None)
     outro_path = (Path(project.voice_over.outro_path)
@@ -196,77 +192,71 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
         inputs.append(str(path))
         return f"[{len(inputs) - 1}:a]"
 
-    # Bed: BGM (reduced volume) or the source-clip bed (crossfaded segments).
-    if with_bgm:
-        src = add_input(bgm_path)
-        filters.append(
-            f"{src}volume={db_to_linear(BGM_VOLUME_DB):.6f},"
-            f"aresample={SAMPLE_RATE},aformat=channel_layouts=stereo,"
-            f"atrim=0:{total_sec:.6f},asetpts=PTS-STARTPTS,"
-            f"apad=whole_dur={total_sec:.6f}[bed]")
+    # Bed: the N source tracks (ADR-0008) — crossfaded segments. The BGM-only
+    # routing of ADR-0007 was removed (T024a); retiming per TempoMatchPlan
+    # lands in T025a.
+    td = (project.transition.duration_sec
+          if project.transition.kind != "cut" else 0.0)
+    crossfade = td > 0 and len(project.sources) > 1
+    half = td / 2.0
+    # Sequential boundaries (no BPM snapping here): start of each clip.
+    starts: list[float] = []
+    acc = 0.0
+    for i, clip in enumerate(project.sources):
+        _, dur = segment_for(i, clip)
+        starts.append(acc)
+        acc += dur
+    n = len(project.sources)
+    seg_labels: list[str] = []
+    for i, clip in enumerate(project.sources):
+        path = Path(clip.source_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"source clip not found: {path}")
+        src = add_input(path)
+        start, dur = segment_for(i, clip)
+        # Equal-power crossfade (FR-E18): each segment is extended by td/2
+        # on its overlapping side and gains a sin/cos envelope; the segments
+        # overlap by td at each boundary and are summed with amix — the
+        # window [C−td/2, C+td/2] matches the Director's (no level dip).
+        lead = half if (crossfade and i > 0) else 0.0
+        tail = half if (crossfade and i < n - 1) else 0.0
+        span_len = dur + lead + tail
+        if clip.mute_source or _probe_audio(path) is None:
+            # mute_source or silent clip (E4-3): placeholder silence of the
+            # exact (extended) length keeps the timeline (PR #14 review).
+            filters.append(_silence(span_len, f"s{i}"))
+            seg_labels.append(f"[s{i}]")
+            continue
+        span_start = max(0.0, start - lead)
+        filters.append(_exact_segment(src, span_start, span_len, f"c{i}"))
+        seg_labels.append(f"[c{i}]")
+    if crossfade:
+        voiced: list[str] = []
+        for i, label in enumerate(seg_labels):
+            start = starts[i]
+            lead_win = None
+            tail_win = None
+            if i > 0:
+                lead_win = (start - half, start + half)
+            if i < n - 1:
+                end = start + segment_for(i, project.sources[i])[1]
+                tail_win = (end - half, end + half)
+            gain = _crossfade_gain_expr(lead_win, tail_win, td)
+            delay_ms = int(round((start - (half if i > 0 else 0.0)) * 1000))
+            # place the extended segment at its absolute timeline offset
+            # and apply its equal-power envelope (volume `t` is absolute).
+            filters.append(
+                f"{label}adelay={delay_ms}|{delay_ms},"
+                f"volume='{gain}':eval=frame[v{i}]")
+            voiced.append(f"[v{i}]")
+        filters.append(f"{''.join(voiced)}amix=inputs={len(voiced)}:"
+                       f"normalize=0[bed]")
+    elif len(seg_labels) == 1:
+        filters.append(f"{seg_labels[0]}apad=whole_dur={total_sec:.6f}[bed]")
     else:
-        td = (project.transition.duration_sec
-              if project.transition.kind != "cut" else 0.0)
-        crossfade = td > 0 and len(project.sources) > 1
-        half = td / 2.0
-        # Sequential boundaries (no BPM snapping here): start of each clip.
-        starts: list[float] = []
-        acc = 0.0
-        for i, clip in enumerate(project.sources):
-            _, dur = segment_for(i, clip)
-            starts.append(acc)
-            acc += dur
-        n = len(project.sources)
-        seg_labels: list[str] = []
-        for i, clip in enumerate(project.sources):
-            path = Path(clip.source_path)
-            if not path.is_file():
-                raise FileNotFoundError(f"source clip not found: {path}")
-            src = add_input(path)
-            start, dur = segment_for(i, clip)
-            # Equal-power crossfade (FR-E18): each segment is extended by td/2
-            # on its overlapping side and gains a sin/cos envelope; the segments
-            # overlap by td at each boundary and are summed with amix — the
-            # window [C−td/2, C+td/2] matches the Director's (no level dip).
-            lead = half if (crossfade and i > 0) else 0.0
-            tail = half if (crossfade and i < n - 1) else 0.0
-            span_len = dur + lead + tail
-            if clip.mute_source or _probe_audio(path) is None:
-                # mute_source or silent clip (E4-3): placeholder silence of the
-                # exact (extended) length keeps the timeline (PR #14 review).
-                filters.append(_silence(span_len, f"s{i}"))
-                seg_labels.append(f"[s{i}]")
-                continue
-            span_start = max(0.0, start - lead)
-            filters.append(_exact_segment(src, span_start, span_len, f"c{i}"))
-            seg_labels.append(f"[c{i}]")
-        if crossfade:
-            voiced: list[str] = []
-            for i, label in enumerate(seg_labels):
-                start = starts[i]
-                lead_win = None
-                tail_win = None
-                if i > 0:
-                    lead_win = (start - half, start + half)
-                if i < n - 1:
-                    end = start + segment_for(i, project.sources[i])[1]
-                    tail_win = (end - half, end + half)
-                gain = _crossfade_gain_expr(lead_win, tail_win, td)
-                delay_ms = int(round((start - (half if i > 0 else 0.0)) * 1000))
-                # place the extended segment at its absolute timeline offset
-                # and apply its equal-power envelope (volume `t` is absolute).
-                filters.append(
-                    f"{label}adelay={delay_ms}|{delay_ms},"
-                    f"volume='{gain}':eval=frame[v{i}]")
-                voiced.append(f"[v{i}]")
-            filters.append(f"{''.join(voiced)}amix=inputs={len(voiced)}:"
-                           f"normalize=0[bed]")
-        elif len(seg_labels) == 1:
-            filters.append(f"{seg_labels[0]}apad=whole_dur={total_sec:.6f}[bed]")
-        else:
-            chain = "".join(seg_labels)
-            filters.append(f"{chain}concat=n={len(seg_labels)}:v=0:a=1,"
-                           f"apad=whole_dur={total_sec:.6f}[bed]")
+        chain = "".join(seg_labels)
+        filters.append(f"{chain}concat=n={len(seg_labels)}:v=0:a=1,"
+                       f"apad=whole_dur={total_sec:.6f}[bed]")
 
     # Voice-overs: intro at 0, outro at total − duration, with the configured
     # fades bounded to the VO duration (PR #14 review).

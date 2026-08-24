@@ -17,7 +17,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Sequence
 
-from .models import AudioAnalysis, Project, SelectedClipRange
+from .models import (
+    AudioAnalysis,
+    Project,
+    SelectedClipRange,
+    TransitionPlan,
+)
 
 BEAT_SNAP_CONFIDENCE = 0.6   # below this → time-based fallback (SC-E10 gate)
 
@@ -41,6 +46,7 @@ class MixPlan:
     confidence: float
     bpm: float | None = None
     ranges: tuple = ()        # tuple[SelectedClipRange, ...] — full selection info
+    transitions: tuple = ()   # tuple[TransitionPlan, ...] — one per boundary
     notes: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -127,49 +133,44 @@ def effective_durations(project: Project,
     return durations
 
 
-def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
-             ranges: Sequence[SelectedClipRange] | None = None,
-             *, sync_to_bpm: bool | None = None) -> MixPlan:
-    """Plan the whole-mix visual cuts (T022, FR-E16/SC-E10).
+def plan_mix(project: Project, analyses=None, ranges=None, *,
+             sync_to_bpm: bool | None = None) -> MixPlan:
+    """Plan the whole-mix cuts + per-transition tempo (T022/T024b, ADR-0008).
 
-    - `sync_to_bpm` defaults to `project.sync_to_bpm`.
-    - With BGM beats **and** `tempo_confidence >= BEAT_SNAP_CONFIDENCE`, cuts
-      snap to the beat grid (within a frame, SC-E10).
-    - Otherwise the cuts stay deterministic time-based and `sync_source` is
-      `"time-based"` — sync is never declared when confidence is low (SC-E10
-      scenario 2 / ADR-0007: "Use BGM beats; low confidence → deterministic").
-    - The FULL `SelectedClipRange` objects are persisted on the `MixPlan`
-      (PR #13 review): preview/render must know which automatic fragment to
-      trim (`start_sec`, candidate, score, reasons — FR-E26/SC-E24), not just
-      the effective duration.
-    - `Cut.media_duration_sec` carries the **decodable** source duration (the
-      selected fragment or the clip), so a snap that extends the effective
-      duration past it never asks the decoder for beyond-EOF frames — the
-      last decodable frame holds (resolve_segment clamps to
-      `media_duration_sec − 1/fps`).
+    - `analyses` is the per-source `AudioAnalysis` sequence (N-track, ADR-0008).
+    - Visual cuts: time-based with deterministic fallback; the beat snap stays
+      available for the current single-grid flow and is refined in Phase H.
+    - Per boundary, `tempo.build_tempo_match` produces the constant-tempo
+      `TempoMatchPlan` (`playback_rate = target/source`, never inverted) or an
+      honest fallback (clean cut / short fade — never labelled synchronized).
+    - The FULL `SelectedClipRange` objects ride on the `MixPlan` (FR-E26/
+      SC-E24) so preview/render know which fragment to trim.
+    - `Cut.media_duration_sec` carries the decodable source duration so snaps
+      never ask the decoder for beyond-EOF frames.
     """
     from .renderer import Cut  # lazy: avoids a renderer ⇄ mix_planner import cycle
+    from .tempo import build_tempo_match
 
+    analyses = tuple(analyses or ())
     sync = project.sync_to_bpm if sync_to_bpm is None else sync_to_bpm
     range_by_index = {r.clip_index: r for r in (ranges or ())}
     durations = effective_durations(project, ranges)
 
+    # Visual beat grid (single-grid flow, refined per track in Phase H).
     beats: tuple[float, ...] = ()
     confidence = 0.0
     bpm = None
     sync_source = "time-based"
     notes: list[str] = []
-    if (sync and analysis is not None
-            and analysis.tempo_confidence >= BEAT_SNAP_CONFIDENCE
-            and len(analysis.beats_sec) >= 2):
-        beats = analysis.beats_sec
-        confidence = analysis.tempo_confidence
-        bpm = analysis.bpm
-        sync_source = "bgm-beats"
-    elif sync and analysis is not None:
-        notes.append(
-            f"BGM confidence {analysis.tempo_confidence:.2f} < "
-            f"{BEAT_SNAP_CONFIDENCE} — time-based cuts, no fake sync")
+    for analysis in analyses:
+        if (sync and analysis.bpm
+                and analysis.tempo_confidence >= BEAT_SNAP_CONFIDENCE
+                and len(analysis.beats_sec) >= 2):
+            beats = analysis.beats_sec
+            confidence = analysis.tempo_confidence
+            bpm = analysis.bpm
+            sync_source = "track-beats"
+            break
 
     minimum = (project.transition.duration_sec
                if project.transition.kind != "cut" else 0.0)
@@ -185,6 +186,35 @@ def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
         for i in range(len(starts))
     )
 
+    # Per-boundary tempo plans (T024b): the outgoing track owns the target
+    # tempo; the incoming linked segment is retimed (or honestly falls back).
+    td = (project.transition.duration_sec
+          if project.transition.kind != "cut" else 0.0)
+    plan_td = max(td, 2.0)          # nominal phase-validation window
+    transitions: list[TransitionPlan] = []
+    for i in range(len(cuts) - 1):
+        incoming = analyses[i + 1] if i + 1 < len(analyses) else None
+        outgoing = analyses[i] if i < len(analyses) else None
+        in_start = (range_by_index[i + 1].start_sec
+                    if i + 1 in range_by_index
+                    else project.sources[i + 1].start_offset_sec)
+        tempo_match = None
+        if incoming is not None and outgoing is not None:
+            tempo_match = build_tempo_match(
+                incoming, outgoing, in_start, cuts[i + 1].start_sec, plan_td)
+        transition_notes = ()
+        if tempo_match is not None and tempo_match.fallback_reason:
+            transition_notes = (f"tempo: {tempo_match.fallback_reason}",)
+            notes.append(f"transition {i + 1}: {tempo_match.fallback_reason}")
+        transitions.append(TransitionPlan(
+            outgoing_index=i, incoming_index=i + 1,
+            outgoing_start_sec=cuts[i].start_sec,
+            incoming_start_sec=cuts[i + 1].start_sec,
+            duration_sec=td,
+            confidence=tempo_match.confidence if tempo_match else 0.0,
+            tempo_match=tempo_match,
+            notes=transition_notes))
+
     return MixPlan(
         project_name=project.name,
         cuts=cuts,
@@ -193,6 +223,7 @@ def plan_mix(project: Project, analysis: AudioAnalysis | None = None,
         total_duration_sec=round(sum(effective), 4),
         sync_source=sync_source,
         ranges=tuple(ranges or ()),
+        transitions=tuple(transitions),
         confidence=round(confidence, 4),
         bpm=bpm,
         notes=tuple(notes),

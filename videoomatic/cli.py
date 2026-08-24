@@ -91,7 +91,6 @@ def _cmd_validate(args) -> int:
 
     # Optional assets: file existence belongs to CLI validation (AGENTS.md).
     optional_assets = [
-        ("background music", project.background_music),
         ("intro voice-over", project.voice_over.intro_path),
         ("outro voice-over", project.voice_over.outro_path),
     ]
@@ -192,19 +191,8 @@ def _cmd_plan(args) -> int:
         print(f"invalid project: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
 
-    beat_info = None
-    if project.sync_to_bpm:
-        if not args.audio:
-            print("project has sync_to_bpm; pass --audio <file> to detect BPM", file=sys.stderr)
-            return EXIT_VALIDATION
-        try:
-            beat_info = detect_beat_info(args.audio)
-        except (FileNotFoundError, RuntimeError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return EXIT_VALIDATION
-
     profile = profile_by_name("youtube")
-    plan = Director(project, profile).plan(beat_info)
+    plan = Director(project, profile).plan(None)
     print(f"plan '{plan.project_name}': {plan.total_duration_sec:.2f}s "
           f"({plan.transition_kind} {plan.transition_duration_sec}s)"
           + (f", BPM {plan.bpm}" if plan.bpm else ""))

@@ -336,3 +336,39 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     if cache_dir is not None:
         atomic_write(cache_path, audio_analysis_to_dict(analysis))
     return analysis
+
+
+# --------------------------------------------------------------------------- #
+# N-track coordinator (ADR-0008, T024a)
+# --------------------------------------------------------------------------- #
+def analyze_sources(project: "Project", *,
+                    cache_dir: str | Path | None = None
+                    ) -> tuple[AudioAnalysis, ...]:
+    """Analyze every source track once, cached by content fingerprint.
+
+    ADR-0008/T024a: the MVP mixes the musical audio of N sources — there is no
+    separate BGM. Each source is analyzed independently (reusing the cached
+    single-file analysis) and the results are aggregated by source identity.
+
+    Raises ValueError when fewer than two sources contain decodable audio.
+    """
+    from .models import Project as _Project  # local: avoid a heavy import chain
+
+    analyses = []
+    for clip in project.sources:
+        try:
+            analyses.append(analyze_audio(clip.source_path, cache_dir=cache_dir))
+        except FileNotFoundError:
+            raise
+        except (RuntimeError, ValueError):
+            # Not decodable as a musical track (no backend, no audio): record a
+            # low-confidence placeholder so the ≥2-track check stays honest.
+            analyses.append(AudioAnalysis(
+                duration_sec=0.0, sample_rate=0, backend="none"))
+    decodable = [a for a in analyses
+                 if a.duration_sec > 0 and a.sample_rate > 0]
+    if len(decodable) < 2:
+        raise ValueError(
+            "ADR-0008: the automix needs at least two sources with decodable "
+            f"musical audio, got {len(decodable)}")
+    return tuple(analyses)
