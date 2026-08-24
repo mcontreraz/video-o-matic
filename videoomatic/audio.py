@@ -406,3 +406,115 @@ def mix_master_audio(project: Project, out_wav: str = "master.wav",
         candidate.unlink(missing_ok=True)
         raise
     return out_wav
+
+
+# --------------------------------------------------------------------------- #
+# Constant-tempo retime executor (ADR-0008, T026)
+# --------------------------------------------------------------------------- #
+def _ffmpeg_has_filter(name: str) -> bool:
+    proc = subprocess.run(["ffmpeg", "-hide_banner", "-filters"],
+                          capture_output=True, text=True)
+    return proc.returncode == 0 and name in proc.stdout
+
+
+def retime_track(in_wav: str | Path, out_wav: str | Path,
+                 playback_rate: float) -> tuple[str, str, float]:
+    """Retime a WAV by `playback_rate` (tempo change, pitch preserved).
+
+    ADR-0005 §3: `playback_rate = target_bpm / source_bpm`, passed verbatim.
+
+    Executor selection (T026): `rubberband` preserves transients (a *constant*
+    processing latency, compensated at placement time by the mixer) and is the
+    preferred backend for phase-qualified beatmatch; `atempo` (WSOLA) jitters
+    transients by ~20 ms and is the fallback — the phase validation decides
+    qualification honestly.
+
+    Returns (out_path, executor, latency_sec) where `latency_sec` is the
+    measured constant offset of the retimed audio (0 for atempo: it does not
+    expose a compensable constant).
+    """
+    if not 0.5 <= playback_rate <= 2.0:
+        raise ValueError(
+            f"tempo executors support 0.5..2.0, got {playback_rate!r} — use "
+            "the clean-cut fallback instead of clamping")
+    out = Path(out_wav)
+    executor = "rubberband" if _ffmpeg_has_filter("rubberband") else "atempo"
+    if executor == "rubberband":
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_wav),
+               "-af", f"rubberband=tempo={playback_rate:.6f}",
+               "-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), str(out)]
+    else:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_wav),
+               "-af", f"atempo={playback_rate:.6f}",
+               "-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"{executor} retime failed: {proc.stderr[-800:]}")
+    latency = (_measure_rubberband_latency(in_wav, out, playback_rate)
+               if executor == "rubberband" else 0.0)
+    return str(out), executor, latency
+
+
+def _click_peaks(path: Path, sr: int = SAMPLE_RATE) -> list[float]:
+    """First local-max onset per transient (sub-frame)."""
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1",
+                           "-ar", str(sr), "-f", "f32le", "-"],
+                          capture_output=True)
+    import numpy as np
+
+    y = np.frombuffer(proc.stdout, dtype=np.float32)
+    env = np.abs(y)
+    threshold = env.max() * 0.5
+    peaks, i, n = [], 0, len(env)
+    while i < n:
+        if env[i] > threshold:
+            j = i
+            while j + 1 < n and env[j + 1] >= env[j]:
+                j += 1
+            peaks.append(j / sr)
+            i = j + int(0.06 * sr)
+        else:
+            i += 1
+    return peaks
+
+
+def _measure_rubberband_latency(in_wav: Path, out_wav: Path, rate: float) -> float:
+    """Constant latency of the rubberband retime, measured on transients.
+
+    rubberband preserves timing (spacing) exactly but delays the whole output;
+    the mixer compensates this constant at placement (adelay), so the residual
+    phase error after compensation is what the 10 ms gate measures.
+    """
+    src = _click_peaks(in_wav)
+    dst = _click_peaks(out_wav)
+    if len(src) < 2 or len(dst) < 2:
+        return 0.0                       # not transient-rich: no measure
+    # Expected dst spacing = src spacing / rate; the delay = dst[0] shifted so
+    # the median mapped delta is zero.
+    deltas = [dst[k] - src[k] / rate for k in range(min(len(src), len(dst)))]
+    return float(sorted(deltas)[len(deltas) // 2])
+
+
+def measure_overlap_phase_ms(outgoing_analysis, incoming_analysis,
+                             boundary_sec: float, td_sec: float,
+                             *, sr: int = SAMPLE_RATE) -> tuple[float, ...]:
+    """Real-beat phase measurement of a planned overlap (T026).
+
+    Re-implements tempo.phase_errors_ms against the persisted plan's anchors so
+    preview and render cannot disagree (ADR-0005 §7). Returns the per-beat
+    absolute phase error in milliseconds.
+    """
+    from .tempo import phase_errors_ms
+
+    window_start = boundary_sec - td_sec / 2.0
+    window_end = boundary_sec + td_sec / 2.0
+    incoming_window = [b for b in incoming_analysis.beats_sec
+                       if window_start <= b <= window_end]
+    outgoing_window = [b for b in outgoing_analysis.beats_sec
+                       if window_start <= b <= window_end]
+    if not incoming_window or not outgoing_window:
+        return ()
+    source_anchor, output_anchor = incoming_window[0], outgoing_window[0]
+    rate = outgoing_analysis.bpm / incoming_analysis.bpm
+    return phase_errors_ms(tuple(incoming_window), tuple(outgoing_window),
+                           source_anchor, output_anchor, rate, sr)

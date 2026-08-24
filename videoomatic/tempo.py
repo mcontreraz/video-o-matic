@@ -147,3 +147,34 @@ def build_tempo_match(source, target, in_start: float, boundary_sec: float,
         confidence=round(min(source.tempo_confidence, target.tempo_confidence),
                          4),
         fallback_reason=None)
+
+
+# --------------------------------------------------------------------------- #
+# Linked A/V mapping (ADR-0005 §7, T027)
+# --------------------------------------------------------------------------- #
+def source_time_for_frame(output_time: float, tempo_match: TempoMatchPlan,
+                          sr: int = SAMPLE_RATE) -> float:
+    """Inverse tempo map: the source media time for an output frame time.
+
+    Audio is authoritative at sample precision; video picks the nearest source
+    frame through this map (ADR-0005 §7). A fallback plan (no anchors) returns
+    the identity — no retiming.
+    """
+    if not tempo_match.anchors or tempo_match.playback_rate == 1.0:
+        return output_time
+    anchor = tempo_match.anchors[0]
+    out_anchor_sec = anchor.output_sample / sr
+    src_anchor_sec = anchor.source_sample / sr
+    return src_anchor_sec + (output_time - out_anchor_sec) * tempo_match.playback_rate
+
+
+def nearest_frame_time(source_time_sec: float, fps: float) -> float:
+    """Timestamp of the video frame closest to `source_time_sec`."""
+    return round(source_time_sec * fps) / fps
+
+
+def av_error_frames(output_time: float, tempo_match: TempoMatchPlan,
+                    fps: float, sr: int = SAMPLE_RATE) -> float:
+    """A/V error in output frames after nearest-frame selection (T027)."""
+    source = source_time_for_frame(output_time, tempo_match, sr)
+    return abs(source - nearest_frame_time(source, fps)) * fps
