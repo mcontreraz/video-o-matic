@@ -238,11 +238,13 @@ def _load_wave(path: Path, sr: int | None) -> "list[float]":
 
     Any runtime backend failure (e.g. numba JIT errors on Python 3.14) falls
     back instead of crashing — the waveform is best-effort (PR #13 review).
+    Video containers (mp4/mov) that soundfile cannot open are decoded to WAV
+    via ffmpeg first (T036 E2E).
     """
-    try:
-        import librosa  # lazy: AGENTS.md import rule
+    from .bpm import _load_librosa_audio  # lazy: optional-dependency chain
 
-        y, _ = librosa.load(str(path), sr=sr, mono=True)
+    try:
+        y, _ = _load_librosa_audio(path, sr)
         return list(y)
     except Exception:
         pass

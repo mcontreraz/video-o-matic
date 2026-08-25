@@ -8,26 +8,30 @@ overlays, mixes voice-over, and exports in two formats: **16:9 (YouTube)** and
 
 Architecture: see [`doc/discovery.md`](doc/discovery.md) and the ADRs —
 [`ADR-0001`](doc/ADR-0001-core-architecture.md) (chroma-tv patterns: Director
-shared by preview/render, atomic persistence, VideoToolbox encoding, BPM core)
-and [`ADR-0002`](doc/ADR-0002-gui-pyside6.md) (PySide6 desktop GUI).
+shared by preview/render, atomic persistence, VideoToolbox encoding, BPM core),
+[`ADR-0002`](doc/ADR-0002-gui-pyside6.md) (PySide6 desktop GUI) and
+[`ADR-0008`](doc/ADR-0008-n-track-automix-mvp.md) (N-track automix MVP — no
+separate BGM).
 
 Engine work follows SDD (Spec-Driven Development): see
 [`specs/001-auto-mix-engine/`](specs/001-auto-mix-engine/) (spec, plan, tasks).
 
 ## Status
 
-Scaffold (Phase 1 implemented, pipeline pending):
+Engine gate reached: ingest → automatic selection (ADR-0004) → N-track automix
+plan (ADR-0008) → preview == render → dual-format MP4 (16:9 + 9:16).
 
 | Module | Phase | Status |
 |---|---|---|
-| `models.py` / `persistence.py` | 1 | ✅ implemented |
+| `models.py` / `persistence.py` | 1 | ✅ implemented (schema v3, ADR-0008) |
 | `formats.py` / `geometry.py` / `bpm.py` | 1 / 2b | ✅ implemented |
 | `hardware.py` (multi-platform discovery) | 1 | ✅ implemented |
-| `trimmer.py` (probe) | 2 | 🟡 probe done, extraction pending |
-| `composer.py` / `overlays.py` / `audio.py` / `encoder.py` | 3–6 | ⏳ stubs |
-| `renderer.py` (Director) | 7 | 🟡 `plan()` done, render pending |
-| `cli.py` | 8 | ✅ validate / analyze / plan; render pending |
-| `gui.py` (PySide6) | 2 (GUI) | 🟡 scaffold: theme + beat-grid timeline |
+| `trimmer.py` (probe + extraction) | 2 | ✅ implemented |
+| `clip_analysis.py` (selection) | 2 (ADR-0004) | ✅ implemented |
+| `composer.py` / `overlays.py` / `audio.py` / `encoder.py` | 3–6 | ✅ implemented |
+| `renderer.py` (Director) | 7 | ✅ `preview_frame` + `render` (T033/T034) |
+| `cli.py` | 8 | ✅ validate / analyze / plan / render |
+| `gui.py` (PySide6) | 2 (GUI) | 🟡 shell + plan timeline + master preview (I-1); full preview/render pending (I-2) |
 
 ## Install
 
@@ -42,10 +46,10 @@ pip install -r requirements.txt
 ```bash
 python -m videoomatic doctor                       # hardware / render capabilities
 python -m videoomatic validate project.json      # semantics + ffprobe sources
-python -m videoomatic analyze video/scene1.mp4   # inspect one source track
+python -m videoomatic analyze video/scene1.mp4   # inspect one source track (BPM, beats, loudness)
 python -m videoomatic plan project.json          # analyze N tracks + automix plan
-python -m videoomatic render project.json        # pending Phase 7
-python -m videoomatic gui                        # PySide6 desktop (Phase 2)
+python -m videoomatic render project.json        # N-track automix → youtube + tiktok MP4
+python -m videoomatic gui                        # PySide6 desktop (Phase I)
 ```
 
 ## Platforms
@@ -72,7 +76,6 @@ Run `python -m videoomatic doctor` to see what your machine offers.
   "transition": {"kind": "crossfade", "duration_sec": 0.5},
   "overlays": {"text": "MY MIX", "text_position": "bottom-center"},
   "voice_over": {"outro_path": "audio/suscribete.wav", "duck_source_db": -12},
-  "sync_to_bpm": true,
   "output_dir": "output"
 }
 ```
@@ -83,3 +86,4 @@ Run `python -m videoomatic doctor` to see what your machine offers.
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q videoomatic tests
 ```
+

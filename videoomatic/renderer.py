@@ -39,6 +39,7 @@ class Cut:
     duration_sec: float       # effective duration of this cut
     snapped: bool = False     # True when BPM snapping moved the cut time
     media_duration_sec: float | None = None  # decodable source duration
+    media_start_sec: float = 0.0  # offset INSIDE the source (ADR-0004 range)
 
 
 @dataclass(frozen=True)
@@ -198,7 +199,8 @@ class Director:
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=durations[i],
                 snapped=snapped_flags[i],
-                media_duration_sec=project.sources[i].duration_sec)
+                media_duration_sec=project.sources[i].duration_sec,
+                media_start_sec=project.sources[i].start_offset_sec)
             for i in range(len(starts))
         )
 
@@ -408,8 +410,14 @@ class Director:
     # ------------------------------------------------------------------ #
     # Render / preview (Phase 7 — T033/T034, FR-E09..E12)
     # ------------------------------------------------------------------ #
-    def _decode_frame(self, clip_index: int, local_sec: float):
+    def _decode_frame(self, clip_index: int, local_sec: float,
+                      media_start_sec: float = 0.0):
         """One BGR frame at media time `local_sec` of `clip_index` (T033).
+
+        `media_start_sec` is the ADR-0004 range offset INSIDE the source (the
+        automatic selection can start a clip past t=0); the video is decoded
+        from `media_start_sec + local_sec` so A/V share the same moment as the
+        audio mix (FR-E26/SC-E24).
 
         The trimmer's output-seek (`-ss` after `-i`) can return zero frames
         when `-t` ends exactly on a frame boundary and the requested time is
@@ -428,11 +436,12 @@ class Director:
         fps = self.profile.fps
         step = 1.0 / fps
         media = self.project.sources[clip_index].duration_sec
-        duration = min(2.0 * step, max(step, media - local_sec))
-        frames = list(extract_segment(source, local_sec, duration, fps=fps))
+        offset = media_start_sec + local_sec
+        duration = min(2.0 * step, max(step, media - offset))
+        frames = list(extract_segment(source, offset, duration, fps=fps))
         if not frames:
             raise RuntimeError(
-                f"no frame decoded from {source} at {local_sec:.4f}s")
+                f"no frame decoded from {source} at {offset:.4f}s")
         return frames[0]
 
     def preview_frame(self, time_sec: float):
@@ -450,18 +459,37 @@ class Director:
                 and segment.outgoing_local_sec is not None):
             from .composer import compose
 
-            outgoing = self._decode_frame(segment.outgoing_index,
-                                          segment.outgoing_local_sec)
-            incoming = self._decode_frame(segment.clip_index, segment.local_sec)
+            outgoing = self._decode_frame(
+                segment.outgoing_index, segment.outgoing_local_sec,
+                self._media_start_for(segment.outgoing_index))
+            incoming = self._decode_frame(
+                segment.clip_index, segment.local_sec,
+                self._media_start_for(segment.clip_index))
             frame = compose(segment, outgoing, incoming)
         else:
-            frame = self._decode_frame(segment.clip_index, segment.local_sec)
+            frame = self._decode_frame(
+                segment.clip_index, segment.local_sec,
+                self._media_start_for(segment.clip_index))
         from .overlays import render_overlay_frame
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()
         return render_overlay_frame(
             frame, self.project, segment.time_sec,
             total_sec=plan.total_duration_sec)
+
+    def _media_start_for(self, clip_index: int) -> float:
+        """ADR-0004 offset inside the source for `clip_index` (0 = start).
+
+        Reads the persisted cut's `media_start_sec` (the automatic selection
+        can begin a clip past t=0); falls back to the clip's manual offset and
+        then 0. Preview and render must decode the SAME moment (FR-E11).
+        """
+        plan = self._cached_plan if self._cached_plan is not None else None
+        if plan is not None:
+            for cut in plan.cuts:
+                if cut.index == clip_index:
+                    return getattr(cut, "media_start_sec", 0.0) or 0.0
+        return self.project.sources[clip_index].start_offset_sec
 
     def _plan_from_mix(self, mix_plan) -> Plan:
         """Convert an N-track `MixPlan` (plan_mix) to the Director `Plan`.

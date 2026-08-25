@@ -162,6 +162,11 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
     sync = project.sync_to_bpm if sync_to_bpm is None else sync_to_bpm
     range_by_index = {r.clip_index: r for r in (ranges or ())}
     durations = effective_durations(project, ranges)
+    media_starts = [
+        (range_by_index[i].start_sec if i in range_by_index
+         else project.sources[i].start_offset_sec)
+        for i in range(len(project.sources))
+    ]
 
     # Visual beat grid used by the legacy/incomplete-analysis path.
     beats: tuple[float, ...] = ()
@@ -196,11 +201,6 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
         starts = [0.0]
         flags = [False]
         effective = [durations[0]]
-        media_starts = [
-            (range_by_index[i].start_sec if i in range_by_index
-             else project.sources[i].start_offset_sec)
-            for i in range(len(project.sources))
-        ]
         output_grids: list[tuple[float, ...]] = [tuple(
             b - media_starts[0] for b in analyses[0].beats_sec
             if b >= media_starts[0]
@@ -276,7 +276,8 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
     cuts = tuple(
         Cut(index=i, start_sec=round(starts[i], 6),
             duration_sec=round(effective[i], 6), snapped=flags[i],
-            media_duration_sec=durations[i])
+            media_duration_sec=durations[i],
+            media_start_sec=media_starts[i])
         for i in range(len(starts))
     )
 
