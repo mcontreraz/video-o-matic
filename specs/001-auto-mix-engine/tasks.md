@@ -137,11 +137,11 @@ ruta Director que usará el render).
 
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
 
-- [ ] T033 [MVP] [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
+- [x] T033 [MVP] [P] `Director.render`: frame loop vía `preview_frame`, RenderResult,
   cancelación, progreso y limpieza
-- [ ] T034 [MVP] Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
+- [x] T034 [MVP] Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
   backup/rollback en TempWorkspace
-- [ ] T035 [MVP] Wiring CLI `render` (reemplaza exit 2); batch queda post-MVP
+- [x] T035 [MVP] Wiring CLI `render` (reemplaza exit 2); batch queda post-MVP
 - [ ] T036 [MVP] Tests end-to-end: selección automática evita black/freeze; fixed override;
   overlays WYSIWYG idénticos en preview y master (SC-E25/E26); 2–3 clips + tonos,
   tracks 124↔128 phase-locked, ambos MP4, ffprobe, mismo SelectedClipRange y

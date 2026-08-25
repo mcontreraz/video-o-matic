@@ -18,17 +18,19 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .bpm import detect_beat_info
 from .formats import profile_by_name
 from .models import Project, ValidationError
 from .persistence import load_project
 from .renderer import Director
 from .trimmer import probe
 
-# Exit codes: 0 ok, 1 validation/analysis failure, 2 pending pipeline phases.
+# Exit codes: 0 ok, 1 validation/analysis failure, 2 pending pipeline phases,
+# 3 render failed, 4 render cancelled.
 EXIT_OK = 0
 EXIT_VALIDATION = 1
 EXIT_PENDING = 2
+EXIT_RENDER_FAILED = 3
+EXIT_CANCELLED = 4
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -54,14 +56,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("project_json")
     p_plan.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
-    p_render = sub.add_parser("render", help="render a project (pending Phase 7)")
+    p_render = sub.add_parser("render", help="render a project to MP4 (youtube 16:9 + tiktok 9:16)")
     p_render.add_argument("project_json")
     p_render.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
-    p_render.add_argument("--output-dir")
+    p_render.add_argument("--output-dir", help="destination directory (default: project dir)")
+    p_render.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
     p_batch = sub.add_parser("batch", help="render several projects (pending Phase 7)")
     p_batch.add_argument("projects", nargs="+")
     p_batch.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+    p_batch.add_argument("--output-dir")
 
     sub.add_parser("gui", help="launch the PySide6 desktop GUI (Phase 2, ADR-0002)")
     return parser
@@ -230,11 +234,47 @@ def _cmd_render(args) -> int:
     except ValidationError as exc:
         print(f"invalid project: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
-    plan = Director(project, profile_by_name("youtube")).plan()
-    print(f"plan ok: '{plan.project_name}' — {plan.total_duration_sec:.2f}s")
-    print("render pipeline is pending (Phase 7 — renderer.Director.render).",
-          file=sys.stderr)
-    return EXIT_PENDING
+
+    from .analysis import analyze_sources
+    from .formats import load_profiles
+    from .mix_planner import plan_mix
+
+    try:
+        profiles = [profile_by_name(name, load_profiles()) for name in args.formats]
+    except KeyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    out_dir = args.output_dir or str(Path(args.project_json).parent)
+    director = Director(project, profiles[0])
+    mix_plan = None
+    try:
+        # ADR-0008: N-track automix — the persisted MixPlan drives BOTH the
+        # timeline (cuts/fades/fps) and the phase-locked audio retiming.
+        analyses = analyze_sources(project, cache_dir=args.cache_dir)
+        mix_plan = plan_mix(project, analyses, fps=profiles[0].fps)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"error: cannot build N-track automix plan: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    def _on_progress(event) -> None:
+        if event.kind == "progress":
+            print(f"\r  render {event.progress:5.1f}%", end="", flush=True)
+
+    result = director.render(out_dir, profiles=profiles, mix_plan=mix_plan,
+                             on_progress=_on_progress)
+    print()
+    if result.status == "completed":
+        print(f"render ok: {result.frames} frames, "
+              f"{result.duration_sec:.2f}s ({result.codec})")
+        for out in result.outputs:
+            print(f"  -> {out}")
+        return EXIT_OK
+    if result.status == "cancelled":
+        print("render cancelled", file=sys.stderr)
+        return EXIT_CANCELLED
+    print(f"render failed: {result.error}", file=sys.stderr)
+    return EXIT_RENDER_FAILED
 
 
 def _cmd_batch(args) -> int:

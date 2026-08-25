@@ -257,7 +257,11 @@ def _load_wave(path: Path, sr: int | None) -> "list[float]":
             if read < src.hop_size:
                 break
         return samples
-    except ImportError:
+    except Exception:
+        # aubio is a C extension that only decodes WAV/AIFF-style containers:
+        # an mp4/mov source raises at open. The waveform is best-effort — a
+        # non-decodable container degrades to [] instead of failing the whole
+        # per-source analysis (ADR-0008, PR #13 review).
         return []
 
 
