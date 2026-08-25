@@ -149,6 +149,28 @@ class TestRender(unittest.TestCase):
         self.assertAlmostEqual(seen[-1], 100.0)
         self.assertLessEqual(max(seen), 100.0)
 
+    def test_render_falls_back_to_software_encoder(self):
+        # T031 regression: a hardware codec that is announced but cannot
+        # initialize (e.g. h264_vaapi on a GPU-less CI runner) kills the
+        # ffmpeg pipe mid-write; render must retry the whole pass with the
+        # software fallback instead of failing with a Broken pipe.
+        import videoomatic.hardware as hw
+        from dataclasses import replace
+        from unittest import mock
+
+        caps = hw.detect()
+        fake = replace(caps, encode_codec="h264_vaapi", platform="linux",
+                       software_fallback="libx264", hwaccel=None)
+        with mock.patch("videoomatic.hardware.detect", return_value=fake):
+            proj = make_project(self.dir / "a.mp4", td=0.2, duration=0.5)
+            out = self.dir / "out-fallback"
+            result = Director(proj, YOUTUBE_SMALL).render(
+                out, [YOUTUBE_SMALL])
+        self.assertEqual(result.status, "completed", result.error)
+        mp4s = list(out.glob("*.mp4"))
+        self.assertEqual(len(mp4s), 1)
+        self.assertGreater(mp4s[0].stat().st_size, 0)
+
     def test_render_cancellation_leaves_no_outputs(self):
         proj = make_project(self.dir / "a.mp4", self.dir / "b.mp4", td=0.2, duration=0.5)
         out = self.dir / "out3"

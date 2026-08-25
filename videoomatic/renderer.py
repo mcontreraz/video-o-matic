@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -557,43 +558,60 @@ class Director:
             mix_master_audio(self.project, str(master_wav),
                              total_sec=total, target_lufs=-14.0, true_peak_dbtp=-1.0)
 
-            for profile in profiles:
-                name = f"{_safe_name(self.project.name)}-{profile.name}.mp4"
-                writer = FrameWriter(
-                    workspace.root / name, width=profile.width,
-                    height=profile.height, fps=fps,
-                    codec=codec, audio_wav=str(master_wav),
-                    audio_codec=profile.audio_codec,
-                    audio_bitrate=profile.audio_bitrate)
-                writers.append(writer)
-                # FrameWriter writes to <name>.tmp and publishes atomically;
-                # TempWorkspace moves that .tmp into the destination dir.
-                outputs[name] = writer.tmp_path
+            def _run_pass(active_codec: str) -> None:
+                nonlocal writers, outputs
+                writers = []
+                outputs = {}
+                for profile in profiles:
+                    name = f"{_safe_name(self.project.name)}-{profile.name}.mp4"
+                    writer = FrameWriter(
+                        workspace.root / name, width=profile.width,
+                        height=profile.height, fps=fps,
+                        codec=active_codec, audio_wav=str(master_wav),
+                        audio_codec=profile.audio_codec,
+                        audio_bitrate=profile.audio_bitrate)
+                    writers.append(writer)
+                    outputs[name] = writer.tmp_path
+                for i in range(n_frames):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _RenderCancelled(frames=i)
+                    t = i / fps
+                    master = self._reframe(self.preview_frame(t),
+                                           master_profile)
+                    for writer, profile in zip(writers, profiles):
+                        frame = master if profile.name == master_profile.name \
+                            else self._reframe(master, profile)
+                        writer.write(frame)
+                    if on_progress is not None:
+                        on_progress(RenderEvent(
+                            kind="progress",
+                            progress=round(100.0 * (i + 1) / n_frames, 2)))
+                for writer in writers:
+                    writer.close()
 
-            for i in range(n_frames):
-                if cancel_event is not None and cancel_event.is_set():
-                    for writer in writers:
-                        writer.cancel()
-                    return RenderResult(
-                        status="cancelled", frames=i,
-                        duration_sec=total, codec=codec)
-                t = i / fps
-                master = self._reframe(self.preview_frame(t), master_profile)
-                for writer, profile in zip(writers, profiles):
-                    frame = master if profile.name == master_profile.name \
-                        else self._reframe(master, profile)
-                    writer.write(frame)
-                if on_progress is not None:
-                    on_progress(RenderEvent(
-                        kind="progress",
-                        progress=round(100.0 * (i + 1) / n_frames, 2)))
-
-            for writer in writers:
-                writer.close()
+            try:
+                _run_pass(codec)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                # T031 retry: a hardware encoder that is announced but cannot
+                # initialize (e.g. h264_vaapi on a GPU-less runner) kills the
+                # pipe mid-write; re-run the whole pass with the software
+                # fallback before reporting failure.
+                for writer in writers:
+                    writer.cancel()
+                software = detect().software_fallback
+                if software == codec:
+                    raise
+                _run_pass(software)
             published = workspace.publish_all(outputs, dest)
             return RenderResult(
                 status="completed", outputs=tuple(str(p) for p in published),
                 frames=n_frames, duration_sec=total, codec=codec)
+        except _RenderCancelled as cancelled:
+            for writer in writers:
+                writer.cancel()
+            return RenderResult(
+                status="cancelled", frames=cancelled.frames,
+                duration_sec=total, codec=codec)
         except Exception as exc:
             for writer in writers:
                 writer.cancel()
@@ -602,6 +620,14 @@ class Director:
                 duration_sec=total, codec=codec)
         finally:
             workspace.cleanup()
+
+
+class _RenderCancelled(Exception):
+    """Internal: cancellation requested between frames (T033)."""
+
+    def __init__(self, frames: int):
+        super().__init__("render cancelled")
+        self.frames = frames
 
 
 def _safe_name(name: str) -> str:
