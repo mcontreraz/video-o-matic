@@ -1,8 +1,11 @@
 """Tests for videoomatic.persistence — atomic writes + tolerant project loading."""
 
+import json
 import os
 import tempfile
 import unittest
+
+from pathlib import Path
 
 from videoomatic.models import (
     ClipAnalysis,
@@ -63,6 +66,36 @@ class TestProjectPersistence(unittest.TestCase):
             self.assertEqual(loaded.fade_in_sec, 0.0)   # default when absent
             self.assertEqual(loaded.fade_out_sec, 0.0)
             self.assertEqual(loaded.version, 3)  # SCHEMA_VERSION v3 (ADR-0008)
+
+    def test_wipe_direction_roundtrip(self):
+        # P002 (T011): wipe_direction persists and defaults on legacy files.
+        project = Project(
+            name="wipe",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=5.0)],
+            transition=TransitionConfig(kind="wipe", duration_sec=0.5,
+                                        wipe_direction="bottom-top"),
+            overlays=OverlayConfig(),
+            voice_over=VoiceOverConfig(),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "project.json")
+            save_project(project, path)
+            loaded = load_project(path)
+            self.assertEqual(loaded.transition.kind, "wipe")
+            self.assertEqual(loaded.transition.wipe_direction, "bottom-top")
+
+    def test_wipe_direction_defaults_on_legacy_json(self):
+        # A legacy file without wipe_direction loads as "left-right".
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.json"
+            path.write_text(json.dumps({
+                "version": 2,
+                "name": "legacy",
+                "sources": [{"source_path": "s.mp4", "duration_sec": 5.0}],
+                "transition": {"kind": "wipe", "duration_sec": 0.5},
+            }))
+            loaded = load_project(path)
+            self.assertEqual(loaded.transition.wipe_direction, "left-right")
 
     def test_global_fades_roundtrip(self):
         project = Project(

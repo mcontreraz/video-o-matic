@@ -46,7 +46,7 @@ son MVP; no existe BGM separada.
 - [x] T010 [MVP] [P] Blends numpy: `crossfade` + fades globales; timeline
   secuencial y ventana `[C−td/2,C+td/2]` (total = Σ duraciones); `models.py`/
   `persistence.py`: `fade_in_sec`/`fade_out_sec` (defaults 0, tolerantes)
-- [ ] T011 [POST-MVP → P002] `fade_to_black`, `wipe` + `wipe_direction`; persistence de
+- [x] T011 [POST-MVP → P002] `fade_to_black`, `wipe` + `wipe_direction`; persistence de
   `wipe_direction`; slide diferido con `NotImplementedError`
 - [x] T012 [MVP] [P] `Director.resolve_segment(t)` → clip activo + blend progress, respeta
   Plan y se usa en `preview_frame`

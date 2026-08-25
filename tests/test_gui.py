@@ -206,27 +206,30 @@ class TestGuiShell(unittest.TestCase):
         window._worker.shutdown()
 
     def test_mvp_transitions_only(self):
-        # PR #16 review (ADR-0007): only cut/crossfade are offered.
+        # PR #16 review + P002: cut/crossfade/fade-to-black/wipe are offered;
+        # slide stays deferred.
         import unittest.mock as mock
 
         from videoomatic.gui_impl import MVP_TRANSITIONS, MainWindow
 
-        self.assertEqual(MVP_TRANSITIONS, ("cut", "crossfade"))
+        # P002: cut/crossfade/fade-to-black/wipe are offered; slide deferred.
+        self.assertEqual(MVP_TRANSITIONS,
+                         ("cut", "crossfade", "fade-to-black", "wipe"))
         window = self._window()
         items = [window._transition_kind.itemText(i)
                  for i in range(window._transition_kind.count())]
-        self.assertEqual(items, ["cut", "crossfade"])
-        # A loaded post-MVP kind is preserved + flagged, not offered.
-        wipe = Project(
+        self.assertEqual(items, list(MVP_TRANSITIONS))
+        # A loaded slide (deferred) kind is preserved + flagged, not offered.
+        slide_proj = Project(
             name="w", sources=(),
-            transition=TransitionConfig(kind="wipe", duration_sec=0.5),
+            transition=TransitionConfig(kind="slide", duration_sec=0.5),
             overlays=OverlayConfig(), voice_over=VoiceOverConfig())
-        w2 = self._window(project=wipe)
-        self.assertEqual(w2._preserved_kind, "wipe")
+        w2 = self._window(project=slide_proj)
+        self.assertEqual(w2._preserved_kind, "slide")
         self.assertIn("post-MVP", w2._post_mvp_note.text())
-        # A wipe project without clips is invalid → save is blocked (no modal
+        # A slide project without clips is invalid → save is blocked (no modal
         # hang in offscreen tests) and the kind stays untouched in memory.
-        out = self.dir / "wipe.json"
+        out = self.dir / "slide.json"
         with mock.patch("videoomatic.gui_impl.QMessageBox.warning"):
             saved = w2._save_to(str(out))
         self.assertFalse(saved)

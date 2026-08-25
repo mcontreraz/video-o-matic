@@ -11,7 +11,9 @@ import unittest
 
 import numpy as np
 
-from videoomatic.composer import apply_fade, blend, compose, crossfade, cut
+from videoomatic.composer import (
+    apply_fade, blend, compose, crossfade, cut, fade_to_black, wipe,
+)
 from videoomatic.models import (
     BeatInfo,
     ClipConfig,
@@ -78,11 +80,72 @@ class TestBlendDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             blend("teleport", frame(0), frame(0), 0.5)
 
-    def test_post_mvp_kinds_raise_not_implemented(self):
-        # P002: registered for config compat but not implemented (ADR-0007).
-        for kind in ("fade-to-black", "wipe", "slide"):
-            with self.assertRaises(NotImplementedError):
-                blend(kind, frame(0), frame(0), 0.5)
+    def test_slide_still_deferred(self):
+        # P002 (FR-E05): slide stays registered for config compat but is not
+        # implemented yet — fade-to-black and wipe ARE implemented.
+        with self.assertRaises(NotImplementedError):
+            blend("slide", frame(0), frame(0), 0.5)
+
+
+# --------------------------------------------------------------------------- #
+# P002 transitions (fade-to-black, directional wipe) — T011
+# --------------------------------------------------------------------------- #
+class TestP002Transitions(unittest.TestCase):
+    def test_fade_to_black_midpoint_is_black(self):
+        out, inc = frame(100), frame(200)
+        mid = fade_to_black(out, inc, 0.5)
+        self.assertTrue(np.array_equal(mid, np.zeros_like(mid)))
+
+    def test_fade_to_black_endpoints(self):
+        out, inc = frame(100), frame(200)
+        self.assertTrue(np.array_equal(fade_to_black(out, inc, 0.0), out))
+        self.assertTrue(np.array_equal(fade_to_black(out, inc, 1.0), inc))
+
+    def test_fade_to_black_halfway_gains(self):
+        # At p=0.25 the outgoing is at 50% (100 → 50).
+        got = fade_to_black(frame(100), frame(200), 0.25)
+        self.assertEqual(int(got[0, 0, 0]), 50)
+        # At p=0.75 the incoming is at 50% (200 → 100).
+        got = fade_to_black(frame(100), frame(200), 0.75)
+        self.assertEqual(int(got[0, 0, 0]), 100)
+
+    def test_wipe_left_right_front_advances(self):
+        out, inc = frame(10), frame(200)
+        w = 6
+        # p=0 → all outgoing; p=1 → all incoming.
+        self.assertTrue(np.array_equal(wipe(out, inc, 0.0), out))
+        self.assertTrue(np.array_equal(wipe(out, inc, 1.0), inc))
+        # p=0.5 → left half incoming, right half outgoing (6 cols → 3/3).
+        got = wipe(out, inc, 0.5)
+        self.assertTrue(np.array_equal(got[:, :3], inc[:, :3]))
+        self.assertTrue(np.array_equal(got[:, 3:], out[:, 3:]))
+
+    def test_wipe_right_left_reverses(self):
+        out, inc = frame(10), frame(200)
+        got = wipe(out, inc, 0.5, direction="right-left")
+        self.assertTrue(np.array_equal(got[:, :3], out[:, :3]))
+        self.assertTrue(np.array_equal(got[:, 3:], inc[:, 3:]))
+
+    def test_wipe_vertical_directions(self):
+        out, inc = frame(10), frame(200)
+        h = 4
+        top = wipe(out, inc, 0.5, direction="top-bottom")
+        self.assertTrue(np.array_equal(top[:2], inc[:2]))
+        self.assertTrue(np.array_equal(top[2:], out[2:]))
+        bottom = wipe(out, inc, 0.5, direction="bottom-top")
+        self.assertTrue(np.array_equal(bottom[:2], out[:2]))
+        self.assertTrue(np.array_equal(bottom[2:], inc[2:]))
+
+    def test_wipe_invalid_direction_raises(self):
+        with self.assertRaises(ValueError):
+            wipe(frame(0), frame(0), 0.5, direction="diagonal")
+
+    def test_blend_dispatch_wipe_and_fade(self):
+        out, inc = frame(10), frame(200)
+        got = blend("wipe", out, inc, 0.5, direction="left-right")
+        self.assertTrue(np.array_equal(got[:, :3], inc[:, :3]))
+        self.assertTrue(np.array_equal(
+            blend("fade-to-black", out, inc, 0.5), np.zeros_like(out)))
 
 
 # --------------------------------------------------------------------------- #

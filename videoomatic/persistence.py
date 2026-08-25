@@ -135,6 +135,8 @@ def project_to_dict(project: Project) -> JSON:
         "transition": {
             "kind": project.transition.kind,
             "duration_sec": project.transition.duration_sec,
+            "wipe_direction": getattr(project.transition, "wipe_direction",
+                                      "left-right"),
         },
         "overlays": {
             "text": project.overlays.text,
@@ -198,6 +200,8 @@ def project_from_dict(data: JSON) -> Project:
     transition = TransitionConfig(
         kind=data.get("transition", {}).get("kind", "crossfade"),
         duration_sec=float(data.get("transition", {}).get("duration_sec", 0.5)),
+        wipe_direction=data.get("transition", {}).get(
+            "wipe_direction", "left-right"),
     )
     ov = data.get("overlays", {})
     logo_path = ov.get("logo_path")

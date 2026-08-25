@@ -14,6 +14,7 @@ SCHEMA_VERSION = 3   # v3 (ADR-0008): background_music removed — N-track autom
                     # v2: selection_mode migration by declared version (PR #1)
 
 TRANSITION_KINDS = ("cut", "crossfade", "fade-to-black", "wipe", "slide")
+WIPE_DIRECTIONS = ("left-right", "right-left", "top-bottom", "bottom-top")
 TEXT_POSITIONS = (
     "top-left", "top-center", "top-right",
     "bottom-left", "bottom-center", "bottom-right",
@@ -65,6 +66,7 @@ class TransitionConfig:
 
     kind: str = "crossfade"      # cut | crossfade | fade-to-black | wipe | slide
     duration_sec: float = 0.5
+    wipe_direction: str = "left-right"   # wipe only (P002)
 
     def validate(self) -> None:
         if self.kind not in TRANSITION_KINDS:
@@ -74,6 +76,11 @@ class TransitionConfig:
             )
         if self.duration_sec < 0:
             raise ValidationError("TransitionConfig.duration_sec must be >= 0")
+        if self.wipe_direction not in WIPE_DIRECTIONS:
+            raise ValidationError(
+                f"invalid wipe_direction {self.wipe_direction!r}; "
+                f"expected one of {WIPE_DIRECTIONS}"
+            )
 
 
 @dataclass(frozen=True)

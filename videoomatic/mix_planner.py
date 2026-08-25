@@ -50,6 +50,7 @@ class MixPlan:
     notes: tuple[str, ...] = field(default_factory=tuple)
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
+    wipe_direction: str = "left-right"   # P002: wipe front direction
     fps: int = 30
 
 
@@ -293,6 +294,8 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
         confidence=round(confidence, 4),
         bpm=bpm,
         notes=tuple(notes),
+        wipe_direction=getattr(project.transition, "wipe_direction",
+                               "left-right"),
         fade_in_sec=project.fade_in_sec,
         fade_out_sec=project.fade_out_sec,
         fps=fps,

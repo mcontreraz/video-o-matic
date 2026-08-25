@@ -1,6 +1,11 @@
-"""Tests for videoomatic.renderer — Director.plan (cut timeline + BPM snapping)."""
+"""Tests for videoomatic.renderer — Director.plan (cut timeline + BPM snapping)
+and the P002 wipe/fade-to-black blends through the Director path."""
 
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from videoomatic.models import (
     BeatInfo,
@@ -121,6 +126,88 @@ class TestPlan(unittest.TestCase):
         self.assertAlmostEqual(state.local_sec,
                                source_time_for_frame(5.5, tempo), places=6)
         self.assertNotAlmostEqual(state.local_sec, 5.5 - plan.cuts[1].start_sec)
+
+
+class TestP002DirectorBlends(unittest.TestCase):
+    """P002 (T011): wipe direction and fade-to-black flow through the
+    Director's plan → resolve_segment → compose path (preview == render)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("ffmpeg"):
+            raise unittest.SkipTest("ffmpeg required")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=red:s=320x180:r=30:d=2", "-pix_fmt", "yuv420p",
+             str(cls.dir / "a.mp4")], check=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=blue:s=320x180:r=30:d=2", "-pix_fmt", "yuv420p",
+             str(cls.dir / "b.mp4")], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _director(self, kind, direction=None):
+        import numpy as np  # noqa: F401 (import safety pattern)
+
+        project = Project(
+            name="p002",
+            sources=[ClipConfig(source_path=str(self.dir / "a.mp4"),
+                                duration_sec=2.0),
+                     ClipConfig(source_path=str(self.dir / "b.mp4"),
+                                duration_sec=2.0)],
+            transition=TransitionConfig(
+                kind=kind, duration_sec=0.5,
+                wipe_direction=direction or "left-right"),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+        return Director(project, YOUTUBE)
+
+    def test_plan_carries_wipe_direction(self):
+        director = self._director("wipe", direction="bottom-top")
+        plan = director.plan()
+        self.assertEqual(plan.wipe_direction, "bottom-top")
+        self.assertEqual(plan.transition_kind, "wipe")
+
+    def test_wipe_left_right_split_at_center(self):
+        import numpy as np
+
+        director = self._director("wipe", direction="left-right")
+        director.plan()
+        frame = director.preview_frame(2.0)   # p=0.5, window [1.75, 2.25]
+        left, right = frame[5, 5], frame[5, -5]
+        self.assertGreater(int(left[0]), 200)      # blue (incoming) left
+        self.assertLess(int(left[2]), 50)
+        self.assertGreater(int(right[2]), 200)     # red (outgoing) right
+        self.assertLess(int(right[0]), 50)
+
+    def test_wipe_right_left_inverts(self):
+        import numpy as np
+
+        director = self._director("wipe", direction="right-left")
+        director.plan()
+        frame = director.preview_frame(2.0)
+        left, right = frame[5, 5], frame[5, -5]
+        self.assertGreater(int(left[2]), 200)      # red on the left
+        self.assertGreater(int(right[0]), 200)     # blue on the right
+
+    def test_fade_to_black_center_is_black(self):
+        import numpy as np
+
+        director = self._director("fade-to-black")
+        director.plan()
+        frame = director.preview_frame(2.0)        # p=0.5 → black
+        self.assertLess(float(frame.max()), 10.0)
+
+    def test_segment_state_carries_wipe_direction(self):
+        director = self._director("wipe", direction="top-bottom")
+        plan = director.plan()
+        state = director.resolve_segment(2.0, plan)
+        self.assertEqual(state.blend_kind, "wipe")
+        self.assertEqual(state.wipe_direction, "top-bottom")
 
 
 if __name__ == "__main__":
