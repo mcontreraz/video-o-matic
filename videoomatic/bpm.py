@@ -10,6 +10,9 @@ composer's cut grid and the GUI's beat ruler.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 from .models import BeatInfo
@@ -21,11 +24,48 @@ DETECTION_HINT = (
 )
 
 
+def decode_audio_to_wav(audio_path: Path, sr: int) -> Path:
+    """Decode any ffmpeg-readable container to a mono 16-bit PCM WAV.
+
+    librosa/soundfile cannot open mp4/mov directly (the user's video
+    container); ffmpeg decodes the audio track once so BPM detection works on
+    real footage (T036 E2E acceptance).
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="vom-audio-"))
+    out = tmp / "decoded.wav"
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(audio_path),
+         "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le",
+         str(out)],
+        capture_output=True, text=True)
+    if proc.returncode != 0 or not out.is_file():
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(
+            f"cannot decode audio track: {proc.stderr[-400:]}")
+    return out
+
+
+def _load_librosa_audio(audio_path: Path, sr: int | None):
+    """`librosa.load` with an ffmpeg decode fallback for video containers."""
+    import librosa  # local import: optional dependency
+
+    try:
+        return librosa.load(str(audio_path), sr=sr, mono=True)
+    except Exception:
+        # soundfile cannot read mp4/mov; decode the audio track to WAV first.
+        target_sr = sr or 22050
+        wav = decode_audio_to_wav(audio_path, target_sr)
+        try:
+            return librosa.load(str(wav), sr=sr, mono=True)
+        finally:
+            shutil.rmtree(wav.parent, ignore_errors=True)
+
+
 def _detect_librosa(audio_path: Path, sr: int | None, start_bpm: float,
                    end_bpm: float, hop_length: int = 512) -> BeatInfo:
     import librosa  # local import: optional dependency
 
-    y, sr = librosa.load(str(audio_path), sr=sr, mono=True)
+    y, sr = _load_librosa_audio(audio_path, sr)
     try:
         tempo, beat_frames = librosa.beat.beat_track(
             y=y, sr=sr, start_bpm=start_bpm, max_tempo=end_bpm,

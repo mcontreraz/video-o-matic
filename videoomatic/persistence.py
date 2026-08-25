@@ -577,6 +577,7 @@ def _cut_to_dict(cut) -> JSON:
         "duration_sec": cut.duration_sec,
         "snapped": cut.snapped,
         "media_duration_sec": cut.media_duration_sec,
+        "media_start_sec": getattr(cut, "media_start_sec", 0.0),
     }
 
 
@@ -609,7 +610,8 @@ def mix_plan_from_dict(data: JSON):
                        start_sec=float(c["start_sec"]),
                        duration_sec=float(c["duration_sec"]),
                        snapped=bool(c.get("snapped", False)),
-                       media_duration_sec=c.get("media_duration_sec"))
+                       media_duration_sec=c.get("media_duration_sec"),
+                       media_start_sec=float(c.get("media_start_sec", 0.0)))
                    for c in data.get("cuts", ())),
         transition_kind=str(data.get("transition_kind", "cut")),
         transition_duration_sec=float(data.get("transition_duration_sec", 0.0)),

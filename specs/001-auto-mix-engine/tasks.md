@@ -62,7 +62,7 @@ son MVP; no existe BGM separada.
 - [x] T016 [MVP] `render_image_overlays()`: rect normalizado → rect en píxeles, resize con
   aspect del PNG (nunca distorsiona), `opacity`, ventana start/end, z-order
   (ADR-0006; SC-E25)
-- [ ] T017 [MVP] Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
+- [x] T017 [MVP] Tests `test_overlays.py`: píxeles/transparencia/opacity, rect en 16:9 y
   9:16, z-order, ventana de tiempo, migración legacy con salida idéntica y paridad
   preview==render del overlay (SC-E25/E26). Cobertura pura lista; la paridad real
   queda pendiente del wiring de `Director` en T033/T035.
@@ -142,12 +142,12 @@ ruta Director que usará el render).
 - [x] T034 [MVP] Multi-formato master 16:9 + post-pass 9:16; `publish_all` con
   backup/rollback en TempWorkspace
 - [x] T035 [MVP] Wiring CLI `render` (reemplaza exit 2); batch queda post-MVP
-- [ ] T036 [MVP] Tests end-to-end: selección automática evita black/freeze; fixed override;
+- [x] T036 [MVP] Tests end-to-end: selección automática evita black/freeze; fixed override;
   overlays WYSIWYG idénticos en preview y master (SC-E25/E26); 2–3 clips + tonos,
   tracks 124↔128 phase-locked, ambos MP4, ffprobe, mismo SelectedClipRange y
   TransitionPlan en preview/render, cancel/rollback. Todas las pistas fuente deben
   oírse; no existe ruta BGM que las silencie
-- [ ] T037 [MVP] Engine acceptance según quickstart + actualizar README/discovery
+- [x] T037 [MVP] Engine acceptance según quickstart + actualizar README/discovery
 
 ## Phase I-2 — Preview full + render desde la GUI (post-Phase H)
 
