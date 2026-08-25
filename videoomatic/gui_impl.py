@@ -35,12 +35,13 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPointF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenuBar,
-    QMessageBox, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout,
+    QWidget,
 )
 
 from . import __version__
@@ -48,8 +49,8 @@ from .analysis import analyze_audio
 from .formats import profile_by_name
 from .gui_theme import QSS
 from .models import (
-    BeatInfo, ClipConfig, OverlayConfig, Project, TransitionConfig,
-    ValidationError, VoiceOverConfig,
+    BeatInfo, ClipConfig, MigrationError, OverlayConfig, Project,
+    TransitionConfig, ValidationError, VoiceOverConfig,
 )
 from .persistence import load_project, save_project
 from .renderer import Director
@@ -326,17 +327,14 @@ class MediaWorker(QThread):
                 self.probe_done.emit(
                     (job["generation"], job["path"], media))
             elif job["kind"] == "frame":
-                # Master frame preview (T040): the SAME composition path the
-                # render will use — resolve_segment → trimmer decode →
-                # composer.compose (blend + fade gain) → overlays.
+                # Master frame preview (T040/T042): the SAME composition path
+                # the render uses — Director.preview_frame (resolve_segment →
+                # trimmer decode → composer.compose → overlays, FR-E11).
                 generation = job["generation"]
                 try:
-                    from .composer import compose
                     from .formats import profile_by_name
-                    from .overlays import render_overlay_frame
                     from .persistence import project_from_dict
                     from .renderer import Director
-                    from .trimmer import extract_segment
 
                     project = project_from_dict(job["project_dict"])
                     profile = profile_by_name(DEFAULT_PROFILE)
@@ -346,29 +344,67 @@ class MediaWorker(QThread):
                                           downbeats_sec=())
                                  if beats else None)
                     plan = director.plan(beat_info)
-                    segment = director.resolve_segment(job["playhead"], plan)
-                    fps = profile.fps
-
-                    def decode(clip_index: int, local_sec: float):
-                        source = project.sources[clip_index].source_path
-                        return next(extract_segment(source, local_sec,
-                                                    1.0 / fps, fps=fps))
-
-                    if (segment.blend_kind is not None
-                            and segment.outgoing_index is not None
-                            and segment.outgoing_local_sec is not None):
-                        outgoing = decode(segment.outgoing_index,
-                                          segment.outgoing_local_sec)
-                        incoming = decode(segment.clip_index, segment.local_sec)
-                        frame = compose(segment, outgoing, incoming)
-                    else:
-                        frame = decode(segment.clip_index, segment.local_sec)
-                    frame = render_overlay_frame(
-                        frame, project, job["playhead"],
-                        total_sec=plan.total_duration_sec)
+                    director._cached_plan = plan
+                    frame = director.preview_frame(job["playhead"])
                     self.frame_done.emit((generation, frame, None))
                 except Exception as exc:  # worker boundary: always report to Qt
                     self.frame_done.emit((generation, None, str(exc)))
+
+
+class RenderWorker(QThread):
+    """Background N-track render job (T043, ADR-0001/0002).
+
+    Runs `Director.render` off the Qt thread with a bounded job model: one
+    job at a time, cancellation via `threading.Event`, progress 0..100 and
+    final result/error posted through signals. The UI never blocks.
+    """
+
+    progress = Signal(float)             # 0..100
+    finished_ok = Signal(object)         # RenderResult (outputs)
+    failed = Signal(str)                 # error message
+    cancelled = Signal()
+
+    def __init__(self, project: Project, profiles: list | None = None,
+                 out_dir: str | None = None):
+        super().__init__()
+        self._project = project
+        self._profiles = profiles
+        self._out_dir = out_dir
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        from .formats import default_profiles
+        from .renderer import Director
+
+        profiles = self._profiles or default_profiles()
+        out_dir = self._out_dir or self._project.output_dir or "output"
+        director = Director(self._project, profiles[0])
+        try:
+            # N-track automix plan (ADR-0008): the persisted MixPlan drives
+            # both the timeline and the phase-locked audio retiming.
+            from .analysis import analyze_sources
+            from .mix_planner import plan_mix
+
+            analyses = analyze_sources(self._project)
+            mix_plan = plan_mix(self._project, analyses,
+                                fps=profiles[0].fps)
+            result = director.render(
+                out_dir, profiles=profiles, mix_plan=mix_plan,
+                cancel_event=self._cancel,
+                on_progress=lambda ev: self.progress.emit(
+                    ev.progress if ev.progress is not None else 0.0))
+        except Exception as exc:  # worker boundary: always report to Qt
+            self.failed.emit(str(exc))
+            return
+        if result.status == "cancelled":
+            self.cancelled.emit()
+        elif result.status == "completed":
+            self.finished_ok.emit(result)
+        else:
+            self.failed.emit(result.error or "render failed")
 
 
 class MainWindow(QMainWindow):
@@ -391,6 +427,8 @@ class MainWindow(QMainWindow):
         self._syncing = False
         self._frame_generation = 0          # master frame preview (T040)
         self._playhead = 0.0
+        self._render_worker: RenderWorker | None = None   # Automix & Render
+        self._last_output_dir = None
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
         self.resize(1280, 800)
         self._build_ui()
@@ -499,6 +537,10 @@ class MainWindow(QMainWindow):
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
         # The plan changed → the master frame preview at the playhead is stale.
         self._frame_debounce.start()
+        # Automix & Render is available once the project has clips (T042).
+        self._render_btn.setEnabled(
+            bool(project.sources)
+            and not (self._render_worker and self._render_worker.isRunning()))
         sync = ("source beats" if plan.bpm else
                 ("analyzing source…" if (project.sync_to_bpm
                                          and self._analysis_running_path
@@ -655,6 +697,11 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, KeyError) as exc:
             QMessageBox.warning(self, "Open failed", str(exc))
             return False
+        except MigrationError as exc:
+            # T038a (ADR-0008): legacy `background_music` projects are
+            # rejected with an explicit message — never silently re-used.
+            QMessageBox.warning(self, "Legacy project", str(exc))
+            return False
         self.project = project
         self._path = path
         self._project_generation += 1
@@ -691,6 +738,8 @@ class MainWindow(QMainWindow):
             self._debounce.stop()
             self.setEnabled(False)
             self.statusBar().showMessage("closing after media worker finishes…")
+            if self._render_worker is not None:
+                self._render_worker.cancel()     # best-effort; QThread reaped on exit
             self._worker.request_shutdown()
         if self._worker.isRunning():
             event.ignore()
@@ -738,6 +787,10 @@ class MainWindow(QMainWindow):
         self._text_pos.setCurrentText(self.project.overlays.text_position)
         self._fade_in.setValue(self.project.fade_in_sec)
         self._fade_out.setValue(self.project.fade_out_sec)
+        # Automix & Render needs at least one clip (T042).
+        self._render_btn.setEnabled(bool(self._clips.count())
+                                    and not (self._render_worker
+                                             and self._render_worker.isRunning()))
 
     # ------------------------------------------------------------------ #
     # UI construction
@@ -879,11 +932,96 @@ class MainWindow(QMainWindow):
         self._render_btn = QPushButton("Automix & Render")
         self._render_btn.setEnabled(False)
         self._render_btn.setToolTip(
-            "Available in Phase I-2 (needs the frame pipeline, Phase H)")
+            "Render the N-track automix to youtube + tiktok MP4")
+        self._render_btn.clicked.connect(self._start_render)
         right_layout.addWidget(self._render_btn)
+
+        self._render_progress = QProgressBar()
+        self._render_progress.setVisible(False)
+        self._render_progress.setRange(0, 100)
+        right_layout.addWidget(self._render_progress)
+
+        self._render_cancel_btn = QPushButton("Cancel render")
+        self._render_cancel_btn.setEnabled(False)
+        self._render_cancel_btn.clicked.connect(self._cancel_render)
+        right_layout.addWidget(self._render_cancel_btn)
+
+        self._render_open_btn = QPushButton("Open output folder")
+        self._render_open_btn.setEnabled(False)
+        self._render_open_btn.clicked.connect(self._open_output_folder)
+        right_layout.addWidget(self._render_open_btn)
+
         right_layout.addStretch(1)
         layout.addWidget(right, 3)
         return container
+
+    # ------------------------------------------------------------------ #
+    # Automix & Render (T042/T043, ADR-0001/0002)
+    # ------------------------------------------------------------------ #
+    def _start_render(self):
+        """Run the N-track automix render off the Qt thread."""
+        project = self._build_project()
+        if not project.sources:
+            self.statusBar().showMessage("add at least one video to render",
+                                         5000)
+            return
+        if not self._validate_or_warn(project, modal=True):
+            return
+        out_dir = project.output_dir or str(Path(project.name + "-out"))
+        if self._render_worker is not None and self._render_worker.isRunning():
+            return                      # a render is already active
+        self._render_worker = RenderWorker(project, out_dir=out_dir)
+        self._render_worker.progress.connect(self._on_render_progress)
+        self._render_worker.finished_ok.connect(self._on_render_done)
+        self._render_worker.failed.connect(self._on_render_failed)
+        self._render_worker.cancelled.connect(self._on_render_cancelled)
+        self._render_btn.setEnabled(False)
+        self._render_cancel_btn.setEnabled(True)
+        self._render_progress.setVisible(True)
+        self._render_progress.setValue(0)
+        self.statusBar().showMessage("rendering… (youtube + tiktok)", 0)
+        self._render_worker.start()
+
+    def _cancel_render(self):
+        if self._render_worker is not None:
+            self._render_worker.cancel()
+            self._render_cancel_btn.setEnabled(False)
+            self.statusBar().showMessage("cancelling render…", 0)
+
+    def _on_render_progress(self, value: float):
+        self._render_progress.setValue(int(value))
+
+    def _on_render_done(self, result):
+        self._render_reset_ui()
+        self._render_open_btn.setEnabled(True)
+        self._last_output_dir = Path(result.outputs[0]).parent \
+            if result.outputs else None
+        self.statusBar().showMessage(
+            f"render ok: {len(result.outputs)} file(s) · "
+            f"{result.duration_sec:.1f}s · {result.codec}", 0)
+
+    def _on_render_failed(self, message: str):
+        self._render_reset_ui()
+        self.statusBar().showMessage(f"render failed: {message}", 8000)
+
+    def _on_render_cancelled(self):
+        self._render_reset_ui()
+        self.statusBar().showMessage("render cancelled", 5000)
+
+    def _render_reset_ui(self):
+        self._render_progress.setVisible(False)
+        self._render_cancel_btn.setEnabled(False)
+        self._render_btn.setEnabled(True)
+
+    def _open_output_folder(self):
+        target = getattr(self, "_last_output_dir", None)
+        if target is None:
+            return
+        try:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception as exc:  # pragma: no cover - platform-dependent
+            self.statusBar().showMessage(
+                f"cannot open output folder: {exc}", 5000)
 
     def _on_transition_changed(self, *_):
         self._transition_edited = True

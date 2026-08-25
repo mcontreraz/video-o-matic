@@ -122,7 +122,7 @@ ruta Director que usará el render).
 - [x] T038 [MVP] [P] PySide6 shell import-safe: lista agregar/reordenar/eliminar
   videos, transición + texto overlay y carga/guardado
   atómico del project (models+persistence ya en main)
-- [ ] T038a [MVP] ADR-0008 GUI: retirar selector/estado BGM, presentar cada video
+- [x] T038a [MVP] ADR-0008 GUI: retirar selector/estado BGM, presentar cada video
   como pista musical con estado de análisis y migrar/rechazar proyectos BGM legacy
 - [x] T039 [MVP] Timeline del plan real: consume `Director.plan()` (cortes,
   duraciones, snaps, beat grid con `BeatInfo`) y pinta beat-ruler + lanes sobre
@@ -132,7 +132,7 @@ ruta Director que usará el render).
   + `render_overlay_frame` — la misma ruta WYSIWYG del render) en el MediaWorker
   (QThread) → QImage 16:9; playhead navegable (click en el timeline), estado
   inválido sin clips y descarte de resultados obsoletos por generación
-- [ ] T041 [MVP] Smoke launch `python -m videoomatic gui` (offscreen) + tests de
+- [x] T041 [MVP] Smoke launch `python -m videoomatic gui` (offscreen) + tests de
   wiring de la shell (import-safe, carga/guardado, reorden/delete, master preview)
 
 ## Phase H — Director + integración (spec E5/E6/E7, FR-E09..E12)
@@ -151,13 +151,13 @@ ruta Director que usará el render).
 
 ## Phase I-2 — Preview full + render desde la GUI (post-Phase H)
 
-- [ ] T042 [MVP] Preview full vía `preview_frame` (mismo Director, SC-E25): scrub
+- [x] T042 [MVP] Preview full vía `preview_frame` (mismo Director, SC-E25): scrub
   del playhead con blending/overlays completos + acción primaria “Automix &
   Render” (necesita T033); overlays por rect normalizado (drag post-MVP,
   P006/GUI) — el master preview de T040 queda como base WYSIWYG
-- [ ] T043 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
+- [x] T043 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
   acción abrir carpeta de salida; cola acotada según ADR-0001/0002 (necesita T033)
-- [ ] T044 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
+- [x] T044 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
   ingesta→preview→render dual (SC-E27)
 
 ## Dependencies & Execution Order
