@@ -5,16 +5,25 @@ stream through the Director — never buffer the full output — and the same
 `preview_frame(time)` path used by the PySide6 GUI is what the render loop
 walks frame by frame.
 
-`plan()` and `resolve_segment()` are implemented now: the former computes the
-timeline (clips, transition windows, total duration) and snaps cut times to the
-detected beat grid when the project asks for BPM sync; the latter maps any
-timeline time to the active clip + blend progress (Phase C, T012).
+`plan()`, `resolve_segment()` and `preview_frame()` (T033) are implemented:
+the first two compute the timeline (clips, transition windows, total
+duration) and map any timeline time to the active clip + blend progress; the
+last decodes the active source frame(s), composes the transition blend +
+global fade and draws the overlays — the exact pixels the render writes.
+`render()` (T033/T034) walks every frame through `preview_frame` into one
+FrameWriter per format, mixes the master audio once, publishes each output
+atomically via `TempWorkspace.publish_all` (backup/rollback) and reports
+progress/cancellation through a RenderEvent callback (FR-E09..E12).
 """
 
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .mix_planner import snap_timeline
 from .models import BeatInfo, ExportProfile, Project
@@ -69,6 +78,88 @@ class SegmentState:
     outgoing_local_sec: float | None = None
     fade: str | None = None        # "in" | "out" | None (global edge fade)
     fade_progress: float | None = None   # 0..1 gain applied to the composed frame
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    """Outcome of one render job (data-model, T033)."""
+
+    status: str                    # "completed" | "failed" | "cancelled"
+    outputs: tuple[str, ...] = ()
+    frames: int = 0
+    duration_sec: float = 0.0
+    codec: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RenderEvent:
+    """Progress/status event delivered via the render callback (FR-E12)."""
+
+    kind: str                      # "progress" | "status" | "completed" | ...
+    progress: float | None = None  # 0..100 when kind == "progress"
+    message: str | None = None
+    outputs: tuple[str, ...] = ()
+
+
+class TempWorkspace:
+    """Per-job temp dir + transactional multi-file publish (T034, hallazgo #6).
+
+    - `root`: a unique directory for the job (`tempfile.mkdtemp`).
+    - `cleanup()`: removes EVERYTHING — after success only the published files
+      remain in the destination dir; after failure/cancel nothing remains.
+    - `publish_all(outputs, dest_dir)`: commit with backup/rollback —
+      1. existing destinations move to `<dest>.bak`;
+      2. each temp `os.replace`s over its destination (with fsync);
+      3. if ANY step fails, the `.bak` files are restored and the partial
+         publications removed;
+      4. `.bak` files are deleted only after total success.
+    """
+
+    def __init__(self, root: str | Path | None = None):
+        self.root = Path(root) if root is not None else Path(
+            tempfile.mkdtemp(prefix="vom-"))
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def publish_all(self, outputs: dict[str, Path], dest_dir: str | Path) -> list[Path]:
+        """Commit `outputs` (destination name → temp path) into `dest_dir`.
+
+        Returns the list of published paths. Raises on failure after restoring
+        any pre-existing destination files (transactional, SC-E07).
+        """
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        backups: dict[Path, Path] = {}
+        published: list[Path] = []
+        try:
+            # 1. Park existing destinations as .bak.
+            for name in outputs:
+                target = dest / name
+                if target.exists():
+                    backup = target.with_suffix(target.suffix + ".bak")
+                    os.replace(target, backup)
+                    backups[target] = backup
+            # 2. Move each temp into place (atomic), fsync.
+            for name, tmp in outputs.items():
+                target = dest / name
+                os.replace(tmp, target)
+                with open(target, "rb") as handle:
+                    os.fsync(handle.fileno())
+                published.append(target)
+        except Exception:
+            # 3. Rollback: drop partial publications, restore backups.
+            for target in published:
+                target.unlink(missing_ok=True)
+            for target, backup in backups.items():
+                if backup.exists():
+                    os.replace(backup, target)
+            raise
+        # 4. Success: remove the backups.
+        for backup in backups.values():
+            backup.unlink(missing_ok=True)
+        return published
 
 
 class Director:
@@ -314,37 +405,220 @@ class Director:
         )
 
     # ------------------------------------------------------------------ #
-    # Render / preview (Phase 7)
+    # Render / preview (Phase 7 — T033/T034, FR-E09..E12)
     # ------------------------------------------------------------------ #
+    def _decode_frame(self, clip_index: int, local_sec: float):
+        """One BGR frame at media time `local_sec` of `clip_index` (T033).
+
+        The trimmer's output-seek (`-ss` after `-i`) can return zero frames
+        when `-t` ends exactly on a frame boundary and the requested time is
+        not frame-aligned (arbitrary playhead scrub). Request up to two frames
+        of headroom (bounded by the source duration) and take the first one.
+
+        The whole segment is consumed (list) rather than a single `next()`:
+        abandoning the generator mid-stream triggers GeneratorExit and the
+        trimmer's terminate + `wait(timeout=10)` — with a hardware decoder
+        (videotoolbox) SIGTERM does not stop ffmpeg quickly, so every dropped
+        frame would cost ~10s. Consuming the short segment closes cleanly.
+        """
+        from .trimmer import extract_segment
+
+        source = self.project.sources[clip_index].source_path
+        fps = self.profile.fps
+        step = 1.0 / fps
+        media = self.project.sources[clip_index].duration_sec
+        duration = min(2.0 * step, max(step, media - local_sec))
+        frames = list(extract_segment(source, local_sec, duration, fps=fps))
+        if not frames:
+            raise RuntimeError(
+                f"no frame decoded from {source} at {local_sec:.4f}s")
+        return frames[0]
+
     def preview_frame(self, time_sec: float):
         """Compose the frame at `time_sec` — shared by GUI preview and render.
 
         Segment resolution (T012) runs here first; the pixel composition is
         `composer.compose(segment, outgoing_frame, incoming_frame)` — the pure
         path that runs the transition blend and the global fade gain (SC-E03/
-        SC-E14) and that render will reuse frame by frame (ADR-0001 Pattern A).
-        What remains for Phase 7 (T033) is the *decode* of the two source
-        frames from `SegmentState` and the overlay/mix/encode wiring.
+        SC-E14) — and `render_overlay_frame` draws the WYSIWYG overlays
+        (ADR-0006). This is the EXACT path the render loop walks frame by
+        frame (ADR-0001 Pattern A / FR-E11): preview == render.
         """
         segment = self.resolve_segment(time_sec)
-        raise NotImplementedError(
-            "Phase 7 — renderer.Director.preview_frame: frame decode pending "
-            "(composition path: composer.compose on "
-            f"clip={segment.clip_index} @ {segment.time_sec:.3f}s)"
-        )
+        if (segment.blend_kind is not None and segment.outgoing_index is not None
+                and segment.outgoing_local_sec is not None):
+            from .composer import compose
 
-    def render(self, writer, cancel_event=None, workers: int | None = None) -> dict:
-        """Walk every frame through preview_frame and stream to `writer`.
+            outgoing = self._decode_frame(segment.outgoing_index,
+                                          segment.outgoing_local_sec)
+            incoming = self._decode_frame(segment.clip_index, segment.local_sec)
+            frame = compose(segment, outgoing, incoming)
+        else:
+            frame = self._decode_frame(segment.clip_index, segment.local_sec)
+        from .overlays import render_overlay_frame
 
-        `writer` is a FrameWriter (encoder pipe); `cancel_event` is a
-        threading.Event checked between frames. `workers` defaults to the
-        host's detected parallelism (hardware.detect) and drives the parallel
-        segment pre-processing (decode/trim per source). Returns a
-        RenderResult dict.
+        plan = self._cached_plan if self._cached_plan is not None else self.plan()
+        return render_overlay_frame(
+            frame, self.project, segment.time_sec,
+            total_sec=plan.total_duration_sec)
+
+    @staticmethod
+    def _reframe(frame, profile: ExportProfile):
+        """Fit a decoded frame to the profile's canvas (T034).
+
+        FR-E10: the short (9:16) output is the center-crop of the 16:9 master;
+        `reframing` on the profile decides contain (pillarbox/letterbox) vs
+        center-crop. Resize is pure numpy (AGENTS.md: no cv2 at module level;
+        the project avoids the cv2 dependency entirely).
         """
+        import numpy as np
+
+        h, w = frame.shape[:2]
+        target_w, target_h = profile.width, profile.height
+        if (w, h) == (target_w, target_h):
+            return frame
+        if profile.reframing == "center-crop":
+            from .geometry import center_crop_box
+
+            x, y, cw, ch = center_crop_box(w, h, target_w, target_h)
+            cropped = frame[y:y + ch, x:x + cw]
+            if (cw, ch) == (target_w, target_h):
+                return cropped.copy()
+            return _resize_nearest(cropped, target_w, target_h)
+        # contain: scale to fit, center with black bars.
+        from .geometry import contain_scale
+
+        scale, off_x, off_y = contain_scale(w, h, target_w, target_h)
+        out_w, out_h = max(1, int(w * scale)), max(1, int(h * scale))
+        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+        scaled = frame if (out_w, out_h) == (w, h) \
+            else _resize_nearest(frame, out_w, out_h)
+        canvas[off_y:off_y + out_h, off_x:off_x + out_w] = scaled
+        return canvas
+
+    def render(
+        self,
+        out_dir: str | Path,
+        profiles: list[ExportProfile] | None = None,
+        *,
+        cancel_event=None,
+        on_progress=None,
+        workers: int | None = None,
+        beat_info: BeatInfo | None = None,
+    ) -> RenderResult:
+        """Render the project to one MP4 per profile (FR-E09) and publish.
+
+        Walks every frame of the master (16:9) through `preview_frame` —
+        preview == render (FR-E11) — streaming each into its FrameWriter
+        (bounded memory, FR-E12). The short (9:16) output is the center-crop
+        of the master (FR-E10). The master audio is mixed ONCE and muxed as
+        AAC into every output. Each output is published atomically via
+        `TempWorkspace.publish_all` (backup/rollback, T034). Cancellation is
+        checked between frames (`cancel_event: threading.Event`) and progress
+        is reported 0..100 through `on_progress(RenderEvent)`.
+
+        Returns a RenderResult; a failed/cancelled job never leaves partial
+        files and never truncates previous outputs.
+        """
+        from .audio import mix_master_audio
+        from .encoder import FrameWriter
+        from .formats import default_profiles
         from .hardware import detect
 
-        workers = workers or detect().parallel_workers
-        raise NotImplementedError(
-            f"Phase 7 — renderer.Director.render (workers={workers})"
-        )
+        dest = Path(out_dir)
+        profiles = list(profiles) if profiles is not None else default_profiles()
+        if not profiles:
+            raise ValueError("render requires at least one export profile")
+        plan = self.plan(beat_info)
+        total = plan.total_duration_sec
+        fps = self.profile.fps
+        n_frames = max(1, math.ceil(total * fps))
+        master_profile = profiles[0]   # FR-E10: short formats crop the master
+        if master_profile.reframing != "pillarbox":
+            # The master canvas must be the 16:9 reference; every other
+            # profile derives from it (center-crop).
+            master_profile = ExportProfile(
+                name=master_profile.name, width=master_profile.width,
+                height=master_profile.height, fps=master_profile.fps,
+                codec=master_profile.codec, bitrate=master_profile.bitrate,
+                audio_codec=master_profile.audio_codec,
+                audio_bitrate=master_profile.audio_bitrate,
+                reframing="pillarbox")
+
+        caps = detect()
+        codec = caps.encode_codec
+        workspace = TempWorkspace()
+        writers: list[FrameWriter] = []
+        outputs: dict[str, Path] = {}
+        try:
+            # Master audio: mixed once (lossless PCM in the workspace) and
+            # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).
+            master_wav = workspace.root / "master.wav"
+            mix_master_audio(self.project, str(master_wav),
+                             total_sec=total, target_lufs=-14.0, true_peak_dbtp=-1.0)
+
+            for profile in profiles:
+                name = f"{_safe_name(self.project.name)}-{profile.name}.mp4"
+                writer = FrameWriter(
+                    workspace.root / name, width=profile.width,
+                    height=profile.height, fps=fps,
+                    codec=codec, audio_wav=str(master_wav),
+                    audio_codec=profile.audio_codec,
+                    audio_bitrate=profile.audio_bitrate)
+                writers.append(writer)
+                # FrameWriter writes to <name>.tmp and publishes atomically;
+                # TempWorkspace moves that .tmp into the destination dir.
+                outputs[name] = writer.tmp_path
+
+            for i in range(n_frames):
+                if cancel_event is not None and cancel_event.is_set():
+                    for writer in writers:
+                        writer.cancel()
+                    return RenderResult(
+                        status="cancelled", frames=i,
+                        duration_sec=total, codec=codec)
+                t = i / fps
+                master = self._reframe(self.preview_frame(t), master_profile)
+                for writer, profile in zip(writers, profiles):
+                    frame = master if profile.name == master_profile.name \
+                        else self._reframe(master, profile)
+                    writer.write(frame)
+                if on_progress is not None:
+                    on_progress(RenderEvent(
+                        kind="progress",
+                        progress=round(100.0 * (i + 1) / n_frames, 2)))
+
+            for writer in writers:
+                writer.close()
+            published = workspace.publish_all(outputs, dest)
+            return RenderResult(
+                status="completed", outputs=tuple(str(p) for p in published),
+                frames=n_frames, duration_sec=total, codec=codec)
+        except Exception as exc:
+            for writer in writers:
+                writer.cancel()
+            return RenderResult(
+                status="failed", error=str(exc),
+                duration_sec=total, codec=codec)
+        finally:
+            workspace.cleanup()
+
+
+def _safe_name(name: str) -> str:
+    """Filesystem-safe version of the project name (FR-E09 filenames)."""
+    safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in name)
+    return safe.strip("-.") or "project"
+
+
+def _resize_nearest(src, out_w: int, out_h: int):
+    """Nearest-neighbour resize in pure numpy (no cv2 dependency).
+
+    Sufficient for the MVP reframe (scale/crop of BGR frames); the encoder
+    pipe keeps the pixel work cheap and deterministic.
+    """
+    import numpy as np
+
+    h, w = src.shape[:2]
+    rows = (np.arange(out_h) * h // out_h).astype(np.int64)
+    cols = (np.arange(out_w) * w // out_w).astype(np.int64)
+    return src[rows][:, cols]

@@ -25,10 +25,13 @@ from .persistence import load_project
 from .renderer import Director
 from .trimmer import probe
 
-# Exit codes: 0 ok, 1 validation/analysis failure, 2 pending pipeline phases.
+# Exit codes: 0 ok, 1 validation/analysis failure, 2 pending pipeline phases,
+# 3 render failed, 4 render cancelled.
 EXIT_OK = 0
 EXIT_VALIDATION = 1
 EXIT_PENDING = 2
+EXIT_RENDER_FAILED = 3
+EXIT_CANCELLED = 4
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -54,14 +57,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("project_json")
     p_plan.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
-    p_render = sub.add_parser("render", help="render a project (pending Phase 7)")
+    p_render = sub.add_parser("render", help="render a project to MP4 (youtube 16:9 + tiktok 9:16)")
     p_render.add_argument("project_json")
     p_render.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
-    p_render.add_argument("--output-dir")
+    p_render.add_argument("--output-dir", help="destination directory (default: project dir)")
+    p_render.add_argument("--audio", help="audio file to detect BPM from (for sync_to_bpm)")
 
     p_batch = sub.add_parser("batch", help="render several projects (pending Phase 7)")
     p_batch.add_argument("projects", nargs="+")
     p_batch.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+    p_batch.add_argument("--output-dir")
 
     sub.add_parser("gui", help="launch the PySide6 desktop GUI (Phase 2, ADR-0002)")
     return parser
@@ -230,11 +235,48 @@ def _cmd_render(args) -> int:
     except ValidationError as exc:
         print(f"invalid project: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
-    plan = Director(project, profile_by_name("youtube")).plan()
-    print(f"plan ok: '{plan.project_name}' — {plan.total_duration_sec:.2f}s")
-    print("render pipeline is pending (Phase 7 — renderer.Director.render).",
-          file=sys.stderr)
-    return EXIT_PENDING
+
+    beat_info = None
+    if project.sync_to_bpm:
+        if not args.audio:
+            print("project has sync_to_bpm; pass --audio <file> to detect BPM",
+                  file=sys.stderr)
+            return EXIT_VALIDATION
+        try:
+            beat_info = detect_beat_info(args.audio)
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_VALIDATION
+
+    from .formats import load_profiles
+
+    try:
+        profiles = [profile_by_name(name, load_profiles()) for name in args.formats]
+    except KeyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    out_dir = args.output_dir or str(Path(args.project_json).parent)
+    director = Director(project, profiles[0])
+
+    def _on_progress(event) -> None:
+        if event.kind == "progress":
+            print(f"\r  render {event.progress:5.1f}%", end="", flush=True)
+
+    result = director.render(out_dir, profiles=profiles, beat_info=beat_info,
+                             on_progress=_on_progress)
+    print()
+    if result.status == "completed":
+        print(f"render ok: {result.frames} frames, "
+              f"{result.duration_sec:.2f}s ({result.codec})")
+        for out in result.outputs:
+            print(f"  -> {out}")
+        return EXIT_OK
+    if result.status == "cancelled":
+        print("render cancelled", file=sys.stderr)
+        return EXIT_CANCELLED
+    print(f"render failed: {result.error}", file=sys.stderr)
+    return EXIT_RENDER_FAILED
 
 
 def _cmd_batch(args) -> int:
