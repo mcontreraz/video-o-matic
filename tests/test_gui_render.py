@@ -128,8 +128,10 @@ class TestGuiRenderWiring(unittest.TestCase):
         worker.finished_ok.connect(lambda r: result_holder.setdefault("r", r))
         worker.failed.connect(lambda e: result_holder.setdefault("e", e))
         worker.start()
+        # Full 1080p dual-format render with N-track retiming takes ~65s on
+        # a fast host; allow generous headroom for slower CI runners.
         ok = wait_for(lambda: "r" in result_holder or "e" in result_holder,
-                      timeout=60)
+                      timeout=180)
         worker.wait()
         self.assertTrue(ok, f"render never finished: {result_holder}")
         self.assertNotIn("e", result_holder)
@@ -191,7 +193,7 @@ class TestGuiRenderWiring(unittest.TestCase):
         ok = wait_for(
             lambda: "render ok" in window.statusBar().currentMessage()
             or "render failed" in window.statusBar().currentMessage(),
-            timeout=90)
+            timeout=180)
         self.assertTrue(ok,
                         f"render status never settled: "
                         f"{window.statusBar().currentMessage()}")
