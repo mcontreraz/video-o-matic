@@ -245,14 +245,19 @@ class TestCliRender(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
         # Two decodable clips WITH audio: analyze_sources requires >= 2
-        # sources with decodable audio (ADR-0008).
+        # sources with decodable audio (ADR-0008). Explicit codecs (like
+        # test_audio.make_clip) so the runner's ffmpeg muxes a decodable
+        # AAC track reliably.
         for name, color, freq in (("a.mp4", "red", 440),
                                   ("b.mp4", "blue", 660)):
             subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-                 "-i", f"color=c={color}:s=640x360:r=30:d=0.5",
-                 "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=0.5",
-                 "-shortest", "-pix_fmt", "yuv420p",
+                ["ffmpeg", "-y", "-v", "error",
+                 "-f", "lavfi", "-i",
+                 f"testsrc=duration=0.5:r=30:size=320x180",
+                 "-f", "lavfi", "-i",
+                 f"sine=frequency={freq}:duration=0.5",
+                 "-shortest", "-c:v", "libx264", "-c:a", "aac",
+                 "-pix_fmt", "yuv420p",
                  str(cls.dir / name)], check=True)
         proj = make_project(cls.dir / "a.mp4", cls.dir / "b.mp4",
                             td=0.2, duration=0.5)
