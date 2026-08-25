@@ -22,9 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from videoomatic.analysis import analyze_sources
-from videoomatic.clip_analysis import (
-    SelectionConfig, select_clip_range_for_config, sample_clip,
-)
+from videoomatic.clip_analysis import select_clip_range_for_config, sample_clip
 from videoomatic.mix_planner import plan_mix
 from videoomatic.models import (
     ClipConfig, ExportProfile, OverlayConfig, Project, TransitionConfig,
