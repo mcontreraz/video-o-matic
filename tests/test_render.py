@@ -153,7 +153,8 @@ class TestRender(unittest.TestCase):
         # T031 regression: a hardware codec that is announced but cannot
         # initialize (e.g. h264_vaapi on a GPU-less CI runner) kills the
         # ffmpeg pipe mid-write; render must retry the whole pass with the
-        # software fallback instead of failing with a Broken pipe.
+        # software fallback instead of failing with a Broken pipe, and the
+        # result must report the codec that was ACTUALLY used.
         import videoomatic.hardware as hw
         from dataclasses import replace
         from unittest import mock
@@ -167,6 +168,7 @@ class TestRender(unittest.TestCase):
             result = Director(proj, YOUTUBE_SMALL).render(
                 out, [YOUTUBE_SMALL])
         self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.codec, "libx264")
         mp4s = list(out.glob("*.mp4"))
         self.assertEqual(len(mp4s), 1)
         self.assertGreater(mp4s[0].stat().st_size, 0)

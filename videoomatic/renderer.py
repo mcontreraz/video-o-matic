@@ -633,6 +633,7 @@ class Director:
 
             try:
                 _run_pass(codec)
+                used_codec = codec
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 # T031 retry: a hardware encoder that is announced but cannot
                 # initialize (e.g. h264_vaapi on a GPU-less runner) kills the
@@ -644,10 +645,11 @@ class Director:
                 if software == codec:
                     raise
                 _run_pass(software)
+                used_codec = software
             published = workspace.publish_all(outputs, dest)
             return RenderResult(
                 status="completed", outputs=tuple(str(p) for p in published),
-                frames=n_frames, duration_sec=total, codec=codec)
+                frames=n_frames, duration_sec=total, codec=used_codec)
         except _RenderCancelled as cancelled:
             for writer in writers:
                 writer.cancel()
