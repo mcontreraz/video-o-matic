@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .bpm import detect_beat_info
 from .formats import profile_by_name
 from .models import Project, ValidationError
 from .persistence import load_project
@@ -61,7 +60,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("project_json")
     p_render.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
     p_render.add_argument("--output-dir", help="destination directory (default: project dir)")
-    p_render.add_argument("--audio", help="audio file to detect BPM from (for sync_to_bpm)")
+    p_render.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
     p_batch = sub.add_parser("batch", help="render several projects (pending Phase 7)")
     p_batch.add_argument("projects", nargs="+")
@@ -236,19 +235,9 @@ def _cmd_render(args) -> int:
         print(f"invalid project: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
 
-    beat_info = None
-    if project.sync_to_bpm:
-        if not args.audio:
-            print("project has sync_to_bpm; pass --audio <file> to detect BPM",
-                  file=sys.stderr)
-            return EXIT_VALIDATION
-        try:
-            beat_info = detect_beat_info(args.audio)
-        except (FileNotFoundError, RuntimeError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return EXIT_VALIDATION
-
+    from .analysis import analyze_sources
     from .formats import load_profiles
+    from .mix_planner import plan_mix
 
     try:
         profiles = [profile_by_name(name, load_profiles()) for name in args.formats]
@@ -258,12 +247,21 @@ def _cmd_render(args) -> int:
 
     out_dir = args.output_dir or str(Path(args.project_json).parent)
     director = Director(project, profiles[0])
+    mix_plan = None
+    try:
+        # ADR-0008: N-track automix — the persisted MixPlan drives BOTH the
+        # timeline (cuts/fades/fps) and the phase-locked audio retiming.
+        analyses = analyze_sources(project, cache_dir=args.cache_dir)
+        mix_plan = plan_mix(project, analyses, fps=profiles[0].fps)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"error: cannot build N-track automix plan: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
 
     def _on_progress(event) -> None:
         if event.kind == "progress":
             print(f"\r  render {event.progress:5.1f}%", end="", flush=True)
 
-    result = director.render(out_dir, profiles=profiles, beat_info=beat_info,
+    result = director.render(out_dir, profiles=profiles, mix_plan=mix_plan,
                              on_progress=_on_progress)
     print()
     if result.status == "completed":

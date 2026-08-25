@@ -236,10 +236,26 @@ class TestCliRender(unittest.TestCase):
     def setUpClass(cls):
         if not shutil.which("ffmpeg"):
             raise unittest.SkipTest("ffmpeg required")
+        try:
+            from videoomatic.analysis import backend_signature
+        except ImportError:  # pragma: no cover
+            raise unittest.SkipTest("analysis unavailable")
+        if backend_signature()[0] == "none":
+            raise unittest.SkipTest("no BPM backend")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
-        make_source(cls.dir / "a.mp4", seconds=0.5)   # 0.5s -> 15 frames
-        proj = make_project(cls.dir / "a.mp4", td=0.0, duration=0.5)
+        # Two decodable clips WITH audio: analyze_sources requires >= 2
+        # sources with decodable audio (ADR-0008).
+        for name, color, freq in (("a.mp4", "red", 440),
+                                  ("b.mp4", "blue", 660)):
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", f"color=c={color}:s=640x360:r=30:d=0.5",
+                 "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=0.5",
+                 "-shortest", "-pix_fmt", "yuv420p",
+                 str(cls.dir / name)], check=True)
+        proj = make_project(cls.dir / "a.mp4", cls.dir / "b.mp4",
+                            td=0.2, duration=0.5)
         from videoomatic.persistence import project_to_dict
         (cls.dir / "project.json").write_text(
             json.dumps(project_to_dict(proj)))
@@ -255,7 +271,7 @@ class TestCliRender(unittest.TestCase):
             project_json = str(self.dir / "project.json")
             formats = ["youtube", "tiktok"]
             output_dir = str(self.dir / "cli-out")
-            audio = None
+            cache_dir = str(self.dir / "cache")
 
         result = _cmd_render(Args())
         self.assertEqual(result, EXIT_OK)

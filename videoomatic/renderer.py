@@ -463,6 +463,28 @@ class Director:
             frame, self.project, segment.time_sec,
             total_sec=plan.total_duration_sec)
 
+    def _plan_from_mix(self, mix_plan) -> Plan:
+        """Convert an N-track `MixPlan` (plan_mix) to the Director `Plan`.
+
+        The mix plan carries the exact cuts (renderer.Cut), transitions and
+        fades that preview walked (persisted plan, FR-E11); converting here
+        lets `render` walk the very same timeline frame by frame. `mix_plan`
+        is duck-typed so renderer stays free of a mix_planner import cycle.
+        """
+        notes = tuple(getattr(mix_plan, "notes", ()))
+        return Plan(
+            project_name=self.project.name,
+            cuts=tuple(mix_plan.cuts),
+            transition_kind=mix_plan.transition_kind,
+            transition_duration_sec=mix_plan.transition_duration_sec,
+            total_duration_sec=float(mix_plan.total_duration_sec),
+            bpm=getattr(mix_plan, "bpm", None),
+            notes=notes,
+            fade_in_sec=float(getattr(mix_plan, "fade_in_sec", 0.0)),
+            fade_out_sec=float(getattr(mix_plan, "fade_out_sec", 0.0)),
+            fps=int(getattr(mix_plan, "fps", self.profile.fps)),
+        )
+
     @staticmethod
     def _reframe(frame, profile: ExportProfile):
         """Fit a decoded frame to the profile's canvas (T034).
@@ -506,6 +528,7 @@ class Director:
         on_progress=None,
         workers: int | None = None,
         beat_info: BeatInfo | None = None,
+        mix_plan=None,
     ) -> RenderResult:
         """Render the project to one MP4 per profile (FR-E09) and publish.
 
@@ -518,6 +541,12 @@ class Director:
         checked between frames (`cancel_event: threading.Event`) and progress
         is reported 0..100 through `on_progress(RenderEvent)`.
 
+        `mix_plan` (an N-track `MixPlan` from `plan_mix`, ADR-0008) makes the
+        master audio retime the qualified incoming tracks (phase-locked
+        automix); when absent the mix falls back to the plain N-track bed
+        (no retiming). Its `cuts` ARE the render timeline — preview and render
+        reproduce the exact same cuts (persisted plan).
+
         Returns a RenderResult; a failed/cancelled job never leaves partial
         files and never truncates previous outputs.
         """
@@ -526,13 +555,25 @@ class Director:
         from .formats import default_profiles
         from .hardware import detect
 
+        if mix_plan is not None:
+            # ADR-0008: the persisted N-track plan is the single source of
+            # truth for the timeline (cuts, transitions, fades, fps) — the
+            # same one preview walked (FR-E11, persisted plan).
+            self._cached_plan = self._plan_from_mix(mix_plan)
+
         dest = Path(out_dir)
         profiles = list(profiles) if profiles is not None else default_profiles()
         if not profiles:
             raise ValueError("render requires at least one export profile")
-        plan = self.plan(beat_info)
+        if mix_plan is not None:
+            # The N-track plan carries the timeline; plan() would recompute it
+            # (snapping from raw beats) and could diverge from what preview
+            # showed. Use the plan's own fields directly.
+            plan = self._plan_from_mix(mix_plan)
+        else:
+            plan = self.plan(beat_info)
         total = plan.total_duration_sec
-        fps = self.profile.fps
+        fps = plan.fps
         n_frames = max(1, math.ceil(total * fps))
         master_profile = profiles[0]   # FR-E10: short formats crop the master
         if master_profile.reframing != "pillarbox":
@@ -556,7 +597,8 @@ class Director:
             # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).
             master_wav = workspace.root / "master.wav"
             mix_master_audio(self.project, str(master_wav),
-                             total_sec=total, target_lufs=-14.0, true_peak_dbtp=-1.0)
+                             total_sec=total, target_lufs=-14.0,
+                             true_peak_dbtp=-1.0, mix_plan=mix_plan)
 
             def _run_pass(active_codec: str) -> None:
                 nonlocal writers, outputs
