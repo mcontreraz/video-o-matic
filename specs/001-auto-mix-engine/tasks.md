@@ -187,6 +187,9 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T054 Abrir carpeta de salida: el botón "Open output folder" resuelve la ruta a
+  ABSOLUTA (el out dir por default era relativo al CWD → QUrl.fromLocalFile no
+  abría nada en macOS); crea la carpeta si falta y avisa si no puede abrirla
 - [x] T053 Salida única 16:9 (pedido del usuario: "no quiero tiktok, solo un video
   en formato 16:9"): el render por default genera UN solo MP4 1920×1080; se quita
   el perfil tiktok 9:16 del default (config/CLI/GUI); el perfil sigue disponible

@@ -1872,7 +1872,9 @@ class MainWindow(QMainWindow):
             return
         if not self._validate_or_warn(project, modal=True):
             return
-        out_dir = project.output_dir or str(Path(project.name + "-out"))
+        # T054: the default output dir is project-relative; resolve it to an
+        # absolute path so "Open output folder" works on macOS.
+        out_dir = project.output_dir or str(Path(project.name + "-out").resolve())
         if self._render_worker is not None and self._render_worker.isRunning():
             return                      # a render is already active
         self._render_worker = RenderWorker(project, out_dir=out_dir,
@@ -1922,12 +1924,23 @@ class MainWindow(QMainWindow):
     def _open_output_folder(self):
         target = getattr(self, "_last_output_dir", None)
         if target is None:
+            self.statusBar().showMessage("render first, then open the output",
+                                         5000)
             return
+        # T054: resolve to an ABSOLUTE path — QUrl.fromLocalFile with a
+        # relative path (the default out dir is project-relative) opens
+        # nothing on macOS.
+        folder = Path(target).resolve()
         try:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-        except Exception as exc:  # pragma: no cover - platform-dependent
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
             self.statusBar().showMessage(
-                f"cannot open output folder: {exc}", 5000)
+                f"cannot create output folder: {exc}", 5000)
+            return
+        opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        if not opened:
+            self.statusBar().showMessage(
+                f"cannot open output folder: {folder}", 5000)
 
     def _on_transition_changed(self, *_):
         self._transition_edited = True

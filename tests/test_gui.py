@@ -1069,6 +1069,24 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(worker._ranges[0].start_sec, 1.0)
         window._worker.shutdown()
 
+    def test_open_output_folder_resolves_absolute_path(self):
+        # T054: QUrl.fromLocalFile must receive an ABSOLUTE path — a relative
+        # out dir (the default) previously opened nothing on macOS.
+        import unittest.mock as mock
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        with mock.patch("videoomatic.gui_impl.QDesktopServices.openUrl",
+                        return_value=True) as open_url:
+            window._last_output_dir = Path("rel-out-dir")
+            window._open_output_folder()
+        url = open_url.call_args[0][0]
+        self.assertTrue(url.isLocalFile())
+        self.assertTrue(Path(url.toLocalFile()).is_absolute())
+        self.assertTrue(Path(url.toLocalFile()).exists())
+        window._worker.shutdown()
+
     def test_playback_delivers_fluid_frames(self):
         # T050 regression: playback must deliver continuous frames — never
         # stall behind heavy jobs (selection/analysis) or per-frame decodes.
