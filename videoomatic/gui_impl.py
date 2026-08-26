@@ -45,7 +45,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut,
 )
@@ -61,7 +61,7 @@ from .analysis import analyze_audio
 from .formats import profile_by_name
 from .gui_theme import QSS
 from .models import (
-    BeatInfo, ClipConfig, MigrationError, OverlayConfig, Project,
+    BeatInfo, ClipConfig, ImageOverlay, MigrationError, OverlayConfig, Project,
     TransitionConfig, ValidationError, VoiceOverConfig,
 )
 from .persistence import load_project, save_project
@@ -254,34 +254,170 @@ class TimelineWidget(QWidget):
             [QPointF(px - 4, 0), QPointF(px + 4, 0), QPointF(px, 8)])
 
 
-class MasterPreview(QLabel):
-    """16:9 WYSIWYG master frame preview (T040)."""
+class MasterPreview(QWidget):
+    """16:9 WYSIWYG master frame preview (T040) + overlay editing (T047).
+
+    Paints the composed frame (from `Director.preview_frame`) scaled to fit,
+    then draws GUI-only selection chrome over the overlay rects — the chrome
+    never enters `preview_frame()` nor the exported media (ADR-0006 §editor
+    chrome). Direct selection, drag-to-move and a bottom-right resize handle
+    (aspect kept by the model) write normalized rects back to the editor with
+    no modal dialogs.
+    """
+
+    overlay_selected = Signal(int)              # index or -1
+    overlay_moved = Signal(int, float, float)   # index, nx, ny
+    overlay_resized = Signal(int, float)        # index, new normalized width
+
+    _HANDLE_PX = 10
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("previewFrame")
         self.setMinimumHeight(180)
-        self.setAlignment(Qt.AlignCenter)
-        self.set_placeholder("master preview — click the timeline to scrub")
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.frame = None                  # last composed BGR frame
+        self._images: list = []            # mutable copy for chrome/live drag
+        self._png_wh: dict = {}            # path → (w, h)
+        self._selected = -1
+        self._drag = None
+        self._placeholder = "master preview — click the timeline to scrub"
 
+    # ---- public API -------------------------------------------------- #
     def set_placeholder(self, text: str):
-        self.clear()
-        self.setText(text)
-        self.setStyleSheet("color: #8c909f; font-size: 12px;")
+        self._placeholder = text
+        self.frame = None
+        self._images = []
+        self._selected = -1
+        self.update()
 
-    def set_frame(self, bgr):
+    def set_frame(self, bgr, images=()):
+        self.frame = bgr
+        self._images = [replace(o) for o in images]
+        self.update()
+
+    def set_selection(self, index: int):
+        self._selected = index
+        self.update()
+
+    # ---- geometry ---------------------------------------------------- #
+    def _display_rect(self) -> QRectF:
+        """Rect inside the widget where the frame is drawn (aspect kept)."""
+        if self.frame is None:
+            return QRectF()
+        h, w = self.frame.shape[:2]
+        scale = min(self.width() / w, self.height() / h)
+        dw, dh = w * scale, h * scale
+        return QRectF((self.width() - dw) / 2.0, (self.height() - dh) / 2.0,
+                      dw, dh)
+
+    def _png_size(self, path: str):
+        if path not in self._png_wh:
+            try:
+                from PIL import Image  # lazy: AGENTS.md import rule
+                with Image.open(path) as im:
+                    self._png_wh[path] = im.size
+            except Exception:
+                self._png_wh[path] = (1, 1)
+        return self._png_wh[path]
+
+    def _overlay_rect(self, overlay, rect: QRectF) -> QRectF:
+        """Pixel rect of `overlay` on the displayed frame (same mapping as
+        `overlays._composite_image`, so chrome hugs the rendered overlay)."""
+        png_w, png_h = self._png_size(overlay.path)
+        pw = overlay.width * rect.width()
+        ph = pw * png_h / png_w if png_w else pw
+        return QRectF(rect.x() + overlay.x * rect.width(),
+                      rect.y() + overlay.y * rect.height(), pw, ph)
+
+    # ---- painting ---------------------------------------------------- #
+    def paintEvent(self, event):  # noqa: N802 (Qt naming)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#14171c"))
+        if self.frame is None:
+            painter.setPen(QColor("#8c909f"))
+            painter.drawText(self.rect(), Qt.AlignCenter, self._placeholder)
+            return
         import numpy as np
         from PySide6.QtGui import QImage, QPixmap
 
-        height, width = bgr.shape[:2]
-        rgb = np.ascontiguousarray(bgr[..., ::-1])
-        image = QImage(rgb.data, width, height, rgb.strides[0],
-                       QImage.Format_RGB888)
-        pixmap = QPixmap.fromImage(image.copy())
-        self.setPixmap(pixmap.scaled(self.width(), max(1, self.height()),
-                                     Qt.KeepAspectRatio,
-                                     Qt.SmoothTransformation))
-        self.setStyleSheet("")
+        h, w = self.frame.shape[:2]
+        rgb = np.ascontiguousarray(self.frame[..., ::-1])
+        image = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888)
+        display = self._display_rect()
+        painter.drawPixmap(display.toRect(), QPixmap.fromImage(image.copy()))
+        # GUI-only selection chrome — never part of preview_frame / exports.
+        if 0 <= self._selected < len(self._images):
+            rect = self._overlay_rect(self._images[self._selected], display)
+            pen = QPen(QColor("#ffd24d"), 1, Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rect)
+            painter.setBrush(QColor("#ffd24d"))
+            painter.setPen(Qt.NoPen)
+            painter.drawRect(QRectF(rect.right() - self._HANDLE_PX,
+                                    rect.bottom() - self._HANDLE_PX,
+                                    self._HANDLE_PX, self._HANDLE_PX))
+
+    # ---- overlay interaction (T047) ---------------------------------- #
+    def _hit_test(self, pos: QPointF) -> int:
+        display = self._display_rect()
+        for index in range(len(self._images) - 1, -1, -1):   # topmost first
+            if self._overlay_rect(self._images[index], display) \
+                    .adjusted(-2, -2, 2, 2).contains(pos):
+                return index
+        return -1
+
+    def mousePressEvent(self, event):  # noqa: N802 (Qt naming)
+        if not self._images or self.frame is None:
+            return
+        display = self._display_rect()
+        # The resize handle of the current selection takes priority.
+        if 0 <= self._selected < len(self._images):
+            sel = self._overlay_rect(self._images[self._selected], display)
+            handle = QRectF(sel.right() - self._HANDLE_PX,
+                            sel.bottom() - self._HANDLE_PX,
+                            self._HANDLE_PX + 4, self._HANDLE_PX + 4)
+            if handle.contains(event.position()):
+                o = self._images[self._selected]
+                self._drag = ("resize", self._selected, event.position().x(),
+                              event.position().y(), o.x, o.y, o.width)
+                return
+        index = self._hit_test(event.position())
+        self.set_selection(index)
+        self.overlay_selected.emit(index)
+        if index >= 0:
+            o = self._images[index]
+            self._drag = ("move", index, event.position().x(),
+                          event.position().y(), o.x, o.y, o.width)
+        self.update()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 (Qt naming)
+        if self._drag is None:
+            return
+        mode, index, sx, sy, ox, oy, ow = self._drag
+        display = self._display_rect()
+        if display.width() <= 0 or display.height() <= 0:
+            return
+        if mode == "move":
+            dx = (event.position().x() - sx) / display.width()
+            dy = (event.position().y() - sy) / display.height()
+            overlay = replace(self._images[index],
+                              x=min(1.0, max(0.0, ox + dx)),
+                              y=min(1.0, max(0.0, oy + dy)))
+            self._images[index] = overlay
+            self.overlay_moved.emit(index, overlay.x, overlay.y)
+        else:                            # resize: bottom-right handle
+            sel = self._overlay_rect(self._images[index], display)
+            ratio = (event.position().x() - sx) / sel.width() \
+                if sel.width() > 0 else 0.0
+            width = min(1.0, max(0.02, ow * (1.0 + ratio)))
+            self._images[index] = replace(self._images[index], width=width)
+            self.overlay_resized.emit(index, width)
+        self.update()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802 (Qt naming)
+        self._drag = None
 
 
 class MediaWorker(QThread):
@@ -486,6 +622,7 @@ class MainWindow(QMainWindow):
         self._audio_player = None
         self._audio_ok = False
         self._audio_path: str | None = None
+        self._preview_images: tuple = ()    # T047: overlays for preview chrome
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
         self.resize(1280, 800)
         self._build_ui()
@@ -496,6 +633,10 @@ class MainWindow(QMainWindow):
         self._worker.frame_done.connect(self._on_frame_result)
         self._worker.finished.connect(self._finish_close)
         self._worker.start()
+        # T047: overlay editing on the preview writes normalized rects back.
+        self._preview.overlay_selected.connect(self._on_overlay_selected)
+        self._preview.overlay_moved.connect(self._on_overlay_moved)
+        self._preview.overlay_resized.connect(self._on_overlay_resized)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(DEBOUNCE_MS)
@@ -544,6 +685,8 @@ class MainWindow(QMainWindow):
         base = self.project
         kind = (self._transition_kind.currentText() if self._transition_edited
                 else self._preserved_kind or base.transition.kind)
+        images = tuple(self._images_list.item(i).data(Qt.UserRole)
+                       for i in range(self._images_list.count()))
         return replace(
             base,
             name=self._name_edit.text().strip() or "untitled",
@@ -552,7 +695,8 @@ class MainWindow(QMainWindow):
                                duration_sec=self._transition_dur.value()),
             overlays=replace(base.overlays,
                              text=self._text_edit.text() or None,
-                             text_position=self._text_pos.currentText()),
+                             text_position=self._text_pos.currentText(),
+                             images=images),
             sync_to_bpm=self._sync_check.isChecked(),
             fade_in_sec=self._fade_in.value(),
             fade_out_sec=self._fade_out.value(),
@@ -604,6 +748,7 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        self._preview_images = project.overlays.images   # T047: chrome overlays
         # A shorter/rebuilt plan must never leave the transport outside its
         # timeline.  If playback lands at the new end, pause there.
         if self._playhead > plan.total_duration_sec:
@@ -749,7 +894,7 @@ class MainWindow(QMainWindow):
         elif error:
             self._preview.set_placeholder(f"preview unavailable: {error}")
         else:
-            self._preview.set_frame(frame)
+            self._preview.set_frame(frame, images=self._preview_images)
         if (completed_active and self._frame_request_pending
                 and not self._closing):
             # Pause/Stop/end and all intervening ticks resolve to the exact
@@ -951,6 +1096,75 @@ class MainWindow(QMainWindow):
         self._on_change()
 
     # ------------------------------------------------------------------ #
+    # Image overlays (T047, ADR-0006) — list + direct preview editing
+    # ------------------------------------------------------------------ #
+    def _image_item_text(self, overlay) -> str:
+        return (f"{Path(overlay.path).name} — x {overlay.x:.2f} "
+                f"y {overlay.y:.2f} w {overlay.width:.2f}")
+
+    def _images_model_item(self, overlay) -> QListWidgetItem:
+        item = QListWidgetItem(self._image_item_text(overlay))
+        item.setData(Qt.UserRole, overlay)
+        return item
+
+    def _pick_image(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add PNG overlay", "", "PNG images (*.png)")
+        for path in paths:
+            self._add_image_path(path)
+
+    def _add_image_path(self, path: str):
+        # Default: centered, 25% of the frame width, aspect kept by the model.
+        width = 0.25
+        png_w, png_h = self._preview._png_size(path)
+        height = width * (png_h / png_w) if png_w else width
+        overlay = ImageOverlay(
+            path=path,
+            x=min(1.0, max(0.0, 0.5 - width / 2.0)),
+            y=min(1.0, max(0.0, 0.5 - height / 2.0)),
+            width=width,
+            opacity=1.0,
+            z_order=self._images_list.count(),
+        )
+        self._images_list.addItem(self._images_model_item(overlay))
+        self._images_list.setCurrentRow(self._images_list.count() - 1)
+        self._on_change()
+
+    def _remove_selected_image(self):
+        row = self._images_list.currentRow()
+        if row < 0:
+            return
+        self._images_list.takeItem(row)
+        self._preview.set_selection(-1)
+        self._on_change()
+
+    def _on_image_row_selected(self, row: int):
+        if not self._syncing:
+            self._preview.set_selection(row)
+
+    def _on_overlay_selected(self, index: int):
+        if self._syncing:
+            return
+        self._images_list.blockSignals(True)
+        self._images_list.setCurrentRow(index)
+        self._images_list.blockSignals(False)
+
+    def _on_overlay_moved(self, index: int, nx: float, ny: float):
+        self._update_image_overlay(index, x=nx, y=ny)
+
+    def _on_overlay_resized(self, index: int, width: float):
+        self._update_image_overlay(index, width=width)
+
+    def _update_image_overlay(self, index: int, **fields):
+        item = self._images_list.item(index)
+        if item is None:
+            return
+        overlay = replace(item.data(Qt.UserRole), **fields)
+        item.setData(Qt.UserRole, overlay)
+        item.setText(self._image_item_text(overlay))
+        self._on_change()
+
+    # ------------------------------------------------------------------ #
     # File ops — dirty confirmation + validation + surfaced errors
     # ------------------------------------------------------------------ #
     def _save_to(self, path: str) -> bool:
@@ -1065,6 +1279,9 @@ class MainWindow(QMainWindow):
         self._transition_dur.setValue(self.project.transition.duration_sec)
         self._text_edit.setText(self.project.overlays.text or "")
         self._text_pos.setCurrentText(self.project.overlays.text_position)
+        self._images_list.clear()
+        for overlay in self.project.overlays.images:
+            self._images_list.addItem(self._images_model_item(overlay))
         self._fade_in.setValue(self.project.fade_in_sec)
         self._fade_out.setValue(self.project.fade_out_sec)
         # Automix & Render needs at least one clip (T042).
@@ -1216,6 +1433,24 @@ class MainWindow(QMainWindow):
         self._text_pos.addItems(TEXT_POSITIONS)
         self._text_pos.currentIndexChanged.connect(self._on_change)
         right_layout.addLayout(self._field_row("Text position", self._text_pos))
+
+        # ---- floating PNG overlays (T047, ADR-0006) ------------------ #
+        right_layout.addWidget(self._label("Image overlays (PNG)"))
+        self._images_list = QListWidget()
+        self._images_list.setMaximumHeight(96)
+        self._images_list.setToolTip(
+            "Select an image to move it on the preview; drag its "
+            "bottom-right handle to resize (aspect kept)")
+        self._images_list.currentRowChanged.connect(self._on_image_row_selected)
+        right_layout.addWidget(self._images_list)
+        images_row = QHBoxLayout()
+        add_image_btn = QPushButton("+ Add image…")
+        add_image_btn.clicked.connect(self._pick_image)
+        remove_image_btn = QPushButton("− Remove image")
+        remove_image_btn.clicked.connect(self._remove_selected_image)
+        images_row.addWidget(add_image_btn)
+        images_row.addWidget(remove_image_btn)
+        right_layout.addLayout(images_row)
 
         fades = QHBoxLayout()
         self._fade_in = QDoubleSpinBox()

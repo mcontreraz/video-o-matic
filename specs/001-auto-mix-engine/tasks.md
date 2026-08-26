@@ -172,6 +172,13 @@ ruta Director que usará el render).
   source activo vía QMediaPlayer sobre el mismo reloj wall-clock (degradado a
   video-only sin Qt Multimedia); 1 lanzamiento de ffmpeg por fuente por
   reproducción, nunca por frame
+- [x] T047 Overlays PNG interactivos (enmienda ADR-0006): lista de imágenes en el
+  editor (añadir/remover con diálogo de archivo, z_order = orden de lista),
+  selección directa en el preview (hit-test topmost por z_order), arrastre para
+  mover y handle inferior-derecho para redimensionar (aspect-kept) escribiendo
+  rects normalizados x/y/width; chrome de selección GUI-only (nunca en
+  `preview_frame` ni en export); roundtrip de persistencia; el drag de texto
+  libre queda como tarea de migración de contrato separada (ADR-0006 §3)
 
 ## Dependencies & Execution Order
 
