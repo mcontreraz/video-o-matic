@@ -1,11 +1,17 @@
 # ADR-0002: PySide6 (Qt) desktop GUI
 
 - **Status**: Accepted
-- **Date**: 2026-08-21 (amended from the web-UI draft)
+- **Date**: 2026-08-21 (amended 2026-08-25 with the required product layout
+  and preview-performance contract)
 - **Supersedes**: the Tkinter GUI assumptions in the discovery document
   (sections 2, 3, 6 and constraint C5) and the earlier web-UI
   (React + FastAPI + pywebview) draft of this ADR
-- **Related**: ADR-0001 (core architecture)
+- **Related**: ADR-0001 (core architecture), ADR-0006 (interactive WYSIWYG
+  overlays)
+
+- **Implementation status**: the layout and continuous-preview requirements in
+  this amendment are an accepted future target. The current GUI shell does not
+  yet conform and must not be presented as the finished product UI.
 
 ## Context
 
@@ -38,6 +44,48 @@ a review/configure surface for generated cuts, not a manual NLE. Key constraints
 - **Worker model**: QThread + signals/slots replaces Tk's `root.after` polling.
 - The CLI (`cli.py`) remains the MVP entry point; GUI and CLI share the same
   pipeline modules.
+
+### Required product layout
+
+The desktop editor uses a stable two-column workspace; this is a product
+requirement, not optional visual polish:
+
+- **Left column — editor tabs**:
+  1. **Controls**: project settings, automix/BPM sync, transition kind and
+     duration, movable text/PNG overlay controls, fades and export/render
+     settings.
+  2. **Videos**: source-video list with add, remove, selection and explicit
+     ordering/reordering controls.
+- **Right column — preview workspace**: the large 16:9 master preview remains
+  visible while either left tab is used. Play/Pause/Stop, playhead/time and the
+  timeline live with this preview rather than competing with it in a vertical
+  stack.
+- The right preview column receives the majority of horizontal space and remains
+  usable at the minimum supported window size. Switching tabs must not resize,
+  hide or recreate the preview.
+- Render progress/cancel/open-output actions remain visible in the editor without
+  replacing the preview.
+
+The first implementation shell (vertically stacked panels and a mixed clip/control
+form) is explicitly non-conforming and must be replaced by this layout.
+
+### Continuous-preview performance contract
+
+Play must look like video, not a sequence of sporadically decoded still images:
+
+- Playback uses a **persistent FFmpeg decoder/session** (or an equivalent bounded
+  streaming decoder). Starting `ffprobe` and `ffmpeg` once per displayed frame is
+  prohibited.
+- Preview decoding stays off the Qt thread and uses a bounded latest-wins queue;
+  scrubbing may drop obsolete frames, while sequential playback reuses the active
+  decode stream.
+- The playhead is wall-clock driven, but displayed frames and preview audio follow
+  the same clock. Pause/Stop must resolve to the exact requested frame.
+- Preview and final render continue to share Director planning/composition and
+  overlay semantics. Reusing the Director does not require reusing an inefficient
+  per-frame process-launch mechanism.
+- Acceptance must include an interactive real-media playback test and measurements
+  of achieved preview FPS/process launches; timer-only tests are insufficient.
 
 ## Considered and rejected
 

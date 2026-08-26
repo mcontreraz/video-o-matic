@@ -3,15 +3,20 @@
 - **Date**: 2026-07-25
 - **Reference project**: chroma-tv (ADR-0001)
 - **Status**: Plan accepted, pending implementation
-- **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21); web UI and Tkinter recorded as rejected
+- **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21, amended
+  2026-08-25); required target is a two-column editor (left Controls/Videos tabs,
+  right persistent preview/transport/timeline) with a streaming decoder, not one
+  FFmpeg launch per frame. Web UI and Tkinter remain rejected.
 - **Audio decision**: ADR-0003 — sample-accurate, high-fidelity automix with
   deterministic analysis/planning and Pedalboard/Rubber Band DSP (2026-08-21)
 - **Clip-selection decision**: ADR-0004 — automatically choose usable source
   regions without adding mandatory controls (2026-08-21)
 - **Tempo-sync decision**: ADR-0005 — explicit BPM ratio, sample-accurate phase
   lock and beat-to-beat drift correction (2026-08-21)
-- **Overlay decision**: ADR-0006 — WYSIWYG floating PNG overlays with normalized
-  rects, preview == render (2026-08-21)
+- **Overlay decision**: ADR-0006 — WYSIWYG floating PNG and text overlays with
+  normalized placement, direct selection/drag (PNG resize), and preview == render
+  (2026-08-21, amended 2026-08-25). Interactive editing is required future product
+  behavior, not optional polish.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.
@@ -19,7 +24,9 @@
 ### Documents
 
 - [ADR-0001 — Core architecture](ADR-0001-core-architecture.md) (chroma-tv patterns without the chroma domain)
-- [ADR-0002 — PySide6 (Qt) desktop GUI](ADR-0002-gui-pyside6.md) (Tkinter and web UI rejected)
+- [ADR-0002 — PySide6 (Qt) desktop GUI](ADR-0002-gui-pyside6.md) (Tkinter and web
+  UI rejected; two-column Controls/Videos + preview workspace and persistent
+  streaming preview required)
 - [ADR-0003 — High-fidelity audio automix](ADR-0003-high-fidelity-audio-automix.md)
   (Mixxx-inspired analysis/planning, sample clock, Pedalboard/Rubber Band DSP,
   loudness and license gate)
@@ -28,8 +35,8 @@
 - [ADR-0005 — BPM ratio and phase lock](ADR-0005-bpm-phase-lock-and-tempo-ratio.md)
   (target/source ratio, downbeat anchors, variable-tempo mapping and safe fallback)
 - [ADR-0006 — WYSIWYG floating PNG overlays](ADR-0006-wysiwyg-floating-overlays.md)
-  (ImageOverlay list, normalized rects, opacity/timing/z-order, structural
-  preview == render)
+  (ImageOverlay list plus freely positioned text, interactive add/select/drag/
+  resize, normalized placement, and structural preview == render)
 - [ADR-0007 — MVP scope freeze](ADR-0007-mvp-scope-freeze.md)
   (historical single-BGM scope; superseded for audio/product contract)
 - [ADR-0008 — N-track musical automix MVP](ADR-0008-n-track-automix-mvp.md)
