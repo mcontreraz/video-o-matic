@@ -76,6 +76,11 @@
     interior fragment whose cue-in lands in silence is cleaned. A failed ffprobe
     or absent BPM backend degrades to a full-range low-confidence analysis
     (P3 / FR-E39) instead of raising. Schema bumped to `e-7`.
+- **Timeline navigation**: T060 (2026-08-26) keeps the automatic plan read-only
+  but makes its purpose explicit: V shows clip order/duration, A shows source
+  audio, ruler marks show beats, and the playhead line controls preview seek.
+  Its horizontal scrollbar is always visible, accepts wheel/trackpad input on
+  either axis, and follows playback so long sequences remain reachable.
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image

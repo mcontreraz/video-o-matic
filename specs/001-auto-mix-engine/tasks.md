@@ -223,6 +223,11 @@ ruta Director que usará el render).
   `crossfade` y 20 segundos, duración validada por el usuario como mezcla
   perceptible. Proyectos cargados conservan su valor persistido y fuentes más
   cortas siguen limitando automáticamente el control al máximo válido
+- [x] T060 Timeline comprensible y desplazable: la barra horizontal siempre
+  visible, rueda/trackpad sobre cualquier eje desplaza la secuencia, el viewport
+  sigue el playhead y el encabezado explica V (clips), A (audio), beats y línea
+  de posición. Sigue siendo navegación/visualización del plan automático, no
+  edición manual
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente
