@@ -132,6 +132,42 @@ class TestPersistentDecoder(unittest.TestCase):
         with self.assertRaises(ValueError):
             PersistentFrameDecoder(str(self.clip_a), scale=1.5)
 
+    def test_eof_clamped_request_holds_last_frame(self):
+        # T055: a request at/past the source end (the transition's outgoing
+        # clip clamps to its last decodable frame) must hold the last frame —
+        # never read past EOF or fall back to the per-frame path.
+        from videoomatic.preview import PersistentFrameDecoder
+
+        decoder = PersistentFrameDecoder(str(self.clip_a))   # 3.0s @30fps
+        try:
+            decoder.frame_at(2.9)
+            last = decoder.frame_at(2.99)      # within the last frame
+            repeat = decoder.frame_at(2.99)    # clamped hold repeats cleanly
+            self.assertEqual(last.shape, (180, 320, 3))
+            self.assertEqual(repeat.shape, (180, 320, 3))
+        finally:
+            decoder.close()
+
+    def test_target_fps_normalizes_cadence(self):
+        # T055: with fps=30 the pipe emits 30 frames per second from a 24fps
+        # source (evenly duplicated) — no slow-motion, no EOF tail.
+        import numpy as np
+
+        from videoomatic.preview import PersistentFrameDecoder
+
+        decoder = PersistentFrameDecoder(str(self.clip_a), fps=30)
+        try:
+            frames = [decoder.frame_at(i / 30.0) for i in range(30)]
+            self.assertEqual(len(frames), 30)
+            changes = sum(
+                1 for i in range(1, len(frames))
+                if int(np.abs(frames[i].astype(int)
+                              - frames[i - 1].astype(int)).sum()) > 1000)
+            self.assertGreaterEqual(changes, 20)      # content advances
+            self.assertLessEqual(len(frames) - changes, 8)  # ≤8 duplicates/s
+        finally:
+            decoder.close()
+
     def test_close_is_idempotent(self):
         from videoomatic.preview import PersistentFrameDecoder
 

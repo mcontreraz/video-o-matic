@@ -187,6 +187,13 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T055 Cadencia de frames fluida (preview y render): el decoder persistente
+  normaliza a la fps objetivo (`-vf fps=N`, FR-E01) — sin eso, una fuente 24fps
+  alimentando la timeline de 30fps reproducía en cámara lenta con tironeos y
+  golpeaba EOF al final. Además: hold del último frame cuando el request queda
+  en/atrás del pipe (el clip saliente de una transición se clampa a su último
+  frame decodificable) — nunca lee más allá del EOF ni cae al fallback por-frame.
+  Verificado: render de fuente 24fps → MP4 30fps con el conteo completo de frames
 - [x] T054 Abrir carpeta de salida: el botón "Open output folder" resuelve la ruta a
   ABSOLUTA (el out dir por default era relativo al CWD → QUrl.fromLocalFile no
   abría nada en macOS); crea la carpeta si falta y avisa si no puede abrirla

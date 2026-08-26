@@ -677,12 +677,17 @@ class Director:
         outputs: dict[str, Path] = {}
         # T052: the render decodes through the SAME persistent ffmpeg pipe as
         # the preview (one launch per source, sequential frames) instead of
+        # T052/T055: the render decodes through the SAME persistent ffmpeg pipe
+        # as the preview (one launch per source, sequential frames) instead of
         # spawning ffmpeg per frame — the per-frame launch path measured
         # ~427ms/frame; the pipe decodes ~60fps at 1080p. Full resolution
-        # (scale=None): the master must stay pixel-exact for the export.
+        # (scale=None): the master must stay pixel-exact for the export. The
+        # pipe normalizes to the plan fps (T055) so a 24fps source renders a
+        # smooth 30fps output (no slow-motion/jerky cadence, no EOF tail).
         from .preview import PreviewDecoderCache
 
-        decoder_cache = PreviewDecoderCache()
+        decoder_cache = PreviewDecoderCache(canvas=(
+            master_profile.width, master_profile.height), fps=fps)
         try:
             # Master audio: mixed once (lossless PCM in the workspace) and
             # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).

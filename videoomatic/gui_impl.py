@@ -619,8 +619,10 @@ class MediaWorker(QThread):
                         if not job.get("exact"):
                             if self._preview_decoders is None:
                                 from .preview import PreviewDecoderCache
+                                # T055: normalize to the plan fps so a 24fps
+                                # source plays smoothly on the 30fps timeline.
                                 self._preview_decoders = PreviewDecoderCache(
-                                    scale=PREVIEW_SCALE)
+                                    scale=PREVIEW_SCALE, fps=profile.fps)
                             decoder = self._preview_decoders
                         # T050: the preview composes at half resolution (with a
                         # matching font scale) so playback stays fluid; the
