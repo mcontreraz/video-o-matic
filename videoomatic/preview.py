@@ -43,7 +43,7 @@ class PersistentFrameDecoder:
     """Sequential BGR frame source over a single long-lived ffmpeg pipe."""
 
     def __init__(self, path, *, fps: int | None = None,
-                 scale: float | None = None):
+                 scale: float | None = None, canvas: tuple[int, int] | None = None):
         if scale is not None and not (math.isfinite(scale) and 0 < scale <= 1.0):
             raise ValueError("scale must be in (0, 1]")
         self._path = str(path)
@@ -51,30 +51,58 @@ class PersistentFrameDecoder:
         if info is None or info.width <= 0 or info.height <= 0:
             raise ValueError(
                 f"cannot probe source for persistent preview: {self._path}")
-        self._width = info.display_width
-        self._height = info.display_height
+        self._src_width = info.display_width
+        self._src_height = info.display_height
+        self._width = self._src_width
+        self._height = self._src_height
+        self._scale = scale
+        self._canvas = canvas
         if scale is not None:
             self._width = max(1, int(round(self._width * scale)))
             self._height = max(1, int(round(self._height * scale)))
-        self._scale = scale
+        if canvas is not None:
+            cw, ch = canvas
+            if cw <= 0 or ch <= 0 or cw % 2 or ch % 2:
+                raise ValueError("canvas must be positive even dimensions")
+            self._width, self._height = cw, ch
         self._frame_bytes = self._width * self._height * 3
         self._shape = (self._height, self._width, 3)
+        # T055: a target `fps` normalizes the pipe with `-vf fps=N` (FR-E01) —
+        # the old per-frame path did this, and without it a 24fps source
+        # feeding a 30fps render/preview plays slow + jerky and hits EOF.
+        self._target_fps = float(fps) if fps else None
         self._src_fps = (float(info.fps) if info.fps > 0
-                         else (float(fps) if fps else 30.0))
-        self._step = 1.0 / self._src_fps
+                         else (self._target_fps or 30.0))
+        self._step = 1.0 / (self._target_fps or self._src_fps)
         self._proc: subprocess.Popen | None = None
         self._errf = None
         self._emitted_to = 0.0     # media sec of the last frame handed out
         self._frames_this_process = 0
+        self._last_frame = None    # T055: hold for behind-the-pipe requests
 
     # ------------------------------------------------------------------ #
     # process lifecycle
     # ------------------------------------------------------------------ #
     def _build_cmd(self, seek_sec: float) -> list[str]:
+        filters: list[str] = []
+        if self._target_fps is not None:
+            filters.append(f"fps={int(round(self._target_fps))}")
+        if self._canvas is not None:
+            from .geometry import contain_scale
+            cw, ch = self._canvas
+            _, off_x, off_y = contain_scale(
+                self._src_width, self._src_height, cw, ch)
+            scale = min(cw / self._src_width, ch / self._src_height)
+            out_w = max(1, int(self._src_width * scale))
+            out_h = max(1, int(self._src_height * scale))
+            filters.append(f"scale={out_w}:{out_h}")
+            filters.append(f"pad={cw}:{ch}:{off_x}:{off_y}")
+        elif self._scale is not None:
+            filters.append(f"scale={self._width}:{self._height}")
         cmd = ["ffmpeg", "-v", "error",
                "-ss", f"{seek_sec:.6f}", "-i", self._path]
-        if self._scale is not None:
-            cmd += ["-vf", f"scale={self._width}:{self._height}"]
+        if filters:
+            cmd += ["-vf", ",".join(filters)]
         cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         return cmd
 
@@ -167,12 +195,20 @@ class PersistentFrameDecoder:
 
         Sequential requests reuse the open pipe; a backward jump (scrub) or a
         far-forward jump relaunches with an input `-ss` seek. Returns the raw
-        frame at the source's own rate — media time maps 1:1 to the plan
-        timeline (the N-track automix does not retime video, ADR-0008).
+        frame at the pipe's cadence (normalized to the target fps when given).
+        A request that lands BEHIND the pipe (e.g. the transition's outgoing
+        clip clamps to its last decodable frame) reuses the most recent frame
+        — a hold, never a read past EOF.
         """
         if not (math.isfinite(media_sec) and media_sec >= 0.0):
             raise ValueError("media_sec must be finite and >= 0")
         if self._proc is None:
+            # A clean EOF already reaped the pipe: a request at/behind the
+            # last emitted frame is a hold; a genuinely new position relaunches
+            # with an input seek (backward jump or a later source section).
+            if (self._last_frame is not None
+                    and media_sec >= self._emitted_to - self._step - 1e-9):
+                return self._last_frame
             self._launch(media_sec)
             return self._emit_first(media_sec)
         if media_sec < self._emitted_to - RELAUNCH_BACKWARD_SEC:
@@ -181,13 +217,25 @@ class PersistentFrameDecoder:
         if media_sec > self._emitted_to + RELAUNCH_FORWARD_SEC:
             self._launch(media_sec)
             return self._emit_first(media_sec)
+        # The request is at or behind the pipe's position (within tolerance):
+        # the closest frame is the last one handed out — hold semantics (T055).
+        # This includes the exact-equality case (the transition's outgoing clip
+        # clamps to its last decodable frame and repeats that timestamp).
+        if media_sec < self._emitted_to + 1e-9:
+            if self._last_frame is None:
+                raise RuntimeError(f"no frame decoded at {media_sec:.3f}s")
+            return self._last_frame
         # Sequential: drain frames until we have passed the request, then hand
-        # out the frame whose timestamp is closest to it.
+        # out the frame whose timestamp is closest to it. A clean EOF means the
+        # request is at/past the source end (e.g. the transition's outgoing
+        # clamps to its last decodable frame) — hold the most recent frame.
         last = None
         while self._emitted_to < media_sec - 1e-9:
             last = self._read_next()
             self._frames_this_process += 1
             if last is None:
+                if self._last_frame is not None:
+                    return self._last_frame
                 raise RuntimeError(
                     f"source ended at {self._emitted_to:.3f}s "
                     f"before {media_sec:.3f}s")
@@ -196,9 +244,12 @@ class PersistentFrameDecoder:
             last = self._read_next()
             self._frames_this_process += 1
             if last is None:
+                if self._last_frame is not None:
+                    return self._last_frame
                 raise RuntimeError(
                     f"source ended at {self._emitted_to:.3f}s")
             self._emitted_to += self._step
+        self._last_frame = last
         return last
 
     def _emit_first(self, media_sec: float) -> "np.ndarray":
@@ -207,6 +258,7 @@ class PersistentFrameDecoder:
         if frame is None:
             raise RuntimeError(f"no frame decoded at {media_sec:.3f}s")
         self._emitted_to = media_sec
+        self._last_frame = frame
         return frame
 
     @property
@@ -223,11 +275,15 @@ class PreviewDecoderCache:
     least-recently-used decoder closes when the cache is full.
     """
 
-    def __init__(self, max_open: int = 2, scale: float | None = None):
+    def __init__(self, max_open: int = 2, scale: float | None = None,
+                 canvas: tuple[int, int] | None = None,
+                 fps: int | None = None):
         self._decoders: dict[str, PersistentFrameDecoder] = {}
         self._order: list[str] = []
         self._max_open = max(1, max_open)
         self._scale = scale
+        self._canvas = canvas
+        self._fps = fps
 
     def frame_at(self, path: str, media_sec: float) -> "np.ndarray":
         decoder = self._decoders.get(path)
@@ -235,7 +291,8 @@ class PreviewDecoderCache:
             if len(self._order) >= self._max_open:
                 oldest = self._order.pop(0)
                 self._decoders.pop(oldest, None).close()
-            decoder = PersistentFrameDecoder(path, scale=self._scale)
+            decoder = PersistentFrameDecoder(
+                path, scale=self._scale, canvas=self._canvas, fps=self._fps)
             self._decoders[path] = decoder
             self._order.append(path)
         else:

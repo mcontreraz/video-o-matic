@@ -132,6 +132,25 @@ class TestRender(unittest.TestCase):
         stream = json.loads(proc.stdout)["streams"][0]
         return stream
 
+    def test_render_24fps_source_produces_smooth_30fps(self):
+        # T055: a 24fps source renders a 30fps output with the FULL frame
+        # count (no slow-motion cadence, no EOF tail) via pipe fps
+        # normalization.
+        source = self.dir / "c24.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=1:r=24:size=640x360",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)],
+            check=True)
+        proj = make_project(source, duration=1.0)
+        out = self.dir / "out24"
+        result = Director(proj, YOUTUBE_SMALL).render(out, [YOUTUBE_SMALL])
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.frames, 30)      # 1s @ 30fps, full count
+        stream = self._probe(Path(result.outputs[0]))
+        self.assertEqual((int(stream["width"]), int(stream["height"])),
+                         (320, 180))
+
     def test_render_publishes_one_mp4_per_format(self):
         proj = make_project(self.dir / "a.mp4", self.dir / "b.mp4", td=0.2, duration=0.5)
         out = self.dir / "out"
