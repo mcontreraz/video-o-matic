@@ -889,8 +889,8 @@ def select_all_ranges(project, analyses: Sequence[ClipAnalysis], *,
     indices = tuple(candidate_indices or ())
     ranges: list = []
     for i, clip in enumerate(project.sources):
-        if i >= len(analyses):
-            continue
+        if i >= len(analyses) or analyses[i] is None:
+            continue                        # unprobeable/undecodable source
         audio = None
         if audio_analyses is not None and i < len(audio_analyses):
             audio = audio_analyses[i]

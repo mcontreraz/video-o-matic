@@ -214,8 +214,12 @@ declararse aplicado.
   `select_clip_range(candidate_index=…)` → “otro momento” (más allá del ranking →
   vuelve al mejor con razón), `select_all_ranges` (fixed/auto + candidate_indices
   + audio), `Director.plan(ranges=…)` para timeline WYSIWYG con el render
-- [ ] P001b UX “otro momento” en el GUI: worker de selección, ranges en preview/render,
-  botón que avanza el highlight
+- [x] P001b UX “otro momento” en el GUI: worker de selección (sample_clip visual
+  cacheado + analyze_audio + select_all_ranges con audio_weight=0.35, off-thread),
+  ranges en el plan del preview (`Director.plan(ranges=…)`) y en los frame jobs,
+  RenderWorker recibe ranges para `plan_mix`, botón **Otro momento** (tab Videos)
+  que avanza el candidate_index de cada clip; degradación limpia si una fuente no
+  es muestreable
 - [x] P002 Fade-to-black, wipe y slide
 - [x] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
 - [x] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —

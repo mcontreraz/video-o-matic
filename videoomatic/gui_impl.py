@@ -504,6 +504,7 @@ class MediaWorker(QThread):
     analysis_done = Signal(object)   # (generation, beats, bpm, error)
     probe_done = Signal(object)      # (generation, path, media_duration | None)
     frame_done = Signal(object)      # (generation, bgr_frame | None, error)
+    selection_done = Signal(object)  # (generation, ranges, indices, error)
 
     def __init__(self):
         super().__init__()
@@ -518,14 +519,23 @@ class MediaWorker(QThread):
         self._jobs.put({"kind": "probe", "generation": generation,
                         "path": path})
 
+    def submit_select(self, generation: int, project_dict: dict,
+                      candidate_indices: tuple):
+        # P001b: ADR-0004 auto selection (audio-scored highlights) off-thread.
+        self._jobs.put({"kind": "select", "generation": generation,
+                        "project_dict": project_dict,
+                        "candidate_indices": tuple(candidate_indices)})
+
     def submit_frame(self, generation: int, project_dict: dict,
                      playhead: float, beats: tuple, bpm: float | None,
-                     exact: bool = False):
+                     exact: bool = False, ranges: tuple = ()):
         # T046: `exact` decodes (scrub/pause/stop) use the accurate per-frame
         # path; playback ticks use the persistent ffmpeg pipe (ADR-0002).
+        # P001b: `ranges` keep the preview plan == the selected highlights.
         self._jobs.put({"kind": "frame", "generation": generation,
                         "project_dict": project_dict, "playhead": playhead,
-                        "beats": beats, "bpm": bpm, "exact": exact})
+                        "beats": beats, "bpm": bpm, "exact": exact,
+                        "ranges": tuple(ranges)})
 
     def request_shutdown(self):
         self._stop.set()
@@ -585,7 +595,8 @@ class MediaWorker(QThread):
                         beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
                                               downbeats_sec=())
                                      if beats else None)
-                        plan = director.plan(beat_info)
+                        plan = director.plan(beat_info,
+                                             ranges=job.get("ranges", ()))
                         director._cached_plan = plan
                         decoder = None
                         if not job.get("exact"):
@@ -598,6 +609,44 @@ class MediaWorker(QThread):
                         self.frame_done.emit((generation, frame, None))
                     except Exception as exc:  # worker boundary: always report
                         self.frame_done.emit((generation, None, str(exc)))
+                elif job["kind"] == "select":
+                    # P001b: ADR-0004 auto selection with audio-scored
+                    # highlights, off the Qt thread (visual sampling spawns
+                    # ffmpeg; the persistent cache makes repeats cheap).
+                    generation = job["generation"]
+                    try:
+                        from .clip_analysis import (
+                            SelectionConfig, sample_clip, select_all_ranges,
+                        )
+                        from .persistence import project_from_dict
+
+                        project = project_from_dict(job["project_dict"])
+                        analyses: list = []
+                        audio_analyses: list = []
+                        for clip in project.sources:
+                            try:
+                                analyses.append(sample_clip(
+                                    clip.source_path, cache_dir=CACHE_DIR))
+                                audio_analyses.append(analyze_audio(
+                                    clip.source_path, cache_dir=CACHE_DIR))
+                            except Exception:
+                                # unprobeable/undecodable source → skip it
+                                analyses.append(None)
+                                audio_analyses.append(None)
+                        if not any(a is not None for a in analyses):
+                            raise RuntimeError(
+                                "no source could be sampled for selection")
+                        ranges = select_all_ranges(
+                            project, analyses, audio_analyses=audio_analyses,
+                            candidate_indices=job["candidate_indices"],
+                            config=SelectionConfig(audio_weight=0.35))
+                        self.selection_done.emit(
+                            (generation, ranges,
+                             job["candidate_indices"], None))
+                    except Exception as exc:  # worker boundary: always report
+                        self.selection_done.emit(
+                            (generation, (), job["candidate_indices"],
+                             str(exc)))
         finally:
             if self._preview_decoders is not None:
                 self._preview_decoders.close()
@@ -618,11 +667,12 @@ class RenderWorker(QThread):
     cancelled = Signal()
 
     def __init__(self, project: Project, profiles: list | None = None,
-                 out_dir: str | None = None):
+                 out_dir: str | None = None, ranges: tuple = ()):
         super().__init__()
         self._project = project
         self._profiles = profiles
         self._out_dir = out_dir
+        self._ranges = tuple(ranges)        # P001b: selected highlights
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -643,6 +693,7 @@ class RenderWorker(QThread):
 
             analyses = analyze_sources(self._project)
             mix_plan = plan_mix(self._project, analyses,
+                                ranges=self._ranges,   # P001b: highlights
                                 fps=profiles[0].fps)
             result = director.render(
                 out_dir, profiles=profiles, mix_plan=mix_plan,
@@ -696,6 +747,10 @@ class MainWindow(QMainWindow):
         self._audio_ok = False
         self._audio_path: str | None = None
         self._preview_images: tuple = ()    # T047: overlays for preview chrome
+        self._selected_ranges: tuple = ()   # P001b: ADR-0004 highlights
+        self._candidate_indices: list[int] = []
+        self._selection_generation = 0
+        self._selection_dirty = False
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
         self.resize(1280, 800)
         self._build_ui()
@@ -704,6 +759,7 @@ class MainWindow(QMainWindow):
         self._worker.analysis_done.connect(self._on_analysis_result)
         self._worker.probe_done.connect(self._on_probe_result)
         self._worker.frame_done.connect(self._on_frame_result)
+        self._worker.selection_done.connect(self._on_selection_result)
         self._worker.finished.connect(self._finish_close)
         self._worker.start()
         # T047/T048: overlay/text editing on the preview writes normalized
@@ -745,6 +801,7 @@ class MainWindow(QMainWindow):
             return                     # programmatic sync, not user edits
         self._mark_dirty()
         self._frame_generation += 1    # pending frame results are now stale
+        self._selection_dirty = True   # P001b: re-select highlights on change
         self._debounce.start()
 
     def _mark_dirty(self):
@@ -811,6 +868,11 @@ class MainWindow(QMainWindow):
         # The empty editor has a useful zero-length plan. Once it contains
         # media, never paint a stale or semantically invalid plan.
         self._maybe_run_analysis(project)
+        # P001b: refresh the auto selection when clips/selection changed. The
+        # visual sampling runs off-thread; the plan first shows without ranges
+        # and updates when `selection_done` lands.
+        if self._selection_dirty and project.sources:
+            self._submit_selection()
         wanted = (project.sources[0].source_path
                   if project.sync_to_bpm and project.sources else None)
         analysis_current = self._analysis_path == wanted
@@ -821,7 +883,8 @@ class MainWindow(QMainWindow):
             plan = Director(project, profile).plan(
                 BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
                          downbeats_sec=())
-                if (project.sync_to_bpm and beats) else None)
+                if (project.sync_to_bpm and beats) else None,
+                ranges=self._selected_ranges)
         except (ValidationError, ValueError) as exc:
             message = f"cannot build sequence plan: {exc}"
             self.statusBar().showMessage(message, 8000)
@@ -830,6 +893,7 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        self._moment_btn.setEnabled(bool(project.sources))
         self._preview_images = project.overlays.images   # T047: chrome overlays
         # T048: text chrome follows the editor's free placement.
         self._preview.set_text_placement(
@@ -929,11 +993,63 @@ class MainWindow(QMainWindow):
             return
         clip = ClipConfig(source_path=path, duration_sec=shot_duration(media))
         self._clips.addItem(self._clips_model_item(clip))
+        self._selected_ranges = ()           # P001b: clips changed → reselect
         if media is None:
             self.statusBar().showMessage(
                 f"could not probe {Path(path).name}; shot set to "
                 f"{shot_duration(None):.1f}s", 5000)
         self._refresh_plan()
+
+    # ------------------------------------------------------------------ #
+    # Auto selection (P001b, ADR-0004) — audio-scored highlights off-thread
+    # ------------------------------------------------------------------ #
+    def _submit_selection(self):
+        """Re-select the highlights for the current clips (visual + audio)."""
+        project = self._build_project()
+        if not project.sources:
+            return
+        self._selection_generation += 1
+        self._selection_dirty = False
+        indices = list(self._candidate_indices)
+        while len(indices) < len(project.sources):
+            indices.append(0)
+        self._candidate_indices = indices[:len(project.sources)]
+        from .persistence import project_to_dict
+
+        self._worker.submit_select(
+            self._selection_generation, project_to_dict(project),
+            tuple(self._candidate_indices))
+
+    def _on_selection_result(self, payload):
+        generation, ranges, indices, error = payload
+        if generation != self._selection_generation or self._closing:
+            return                       # stale result — a newer request wins
+        if error:
+            self._selected_ranges = ()
+            self.statusBar().showMessage(
+                f"auto selection unavailable: {error}", 5000)
+            return
+        self._selected_ranges = tuple(ranges)
+        self._candidate_indices = list(indices)
+        self.statusBar().showMessage(
+            f"auto selection: {len(ranges)} highlight(s) · "
+            f"{' · '.join(f'#{i}' for i in self._candidate_indices)}", 5000)
+        self._refresh_plan()             # re-plan with the new ranges
+
+    def _another_moment(self):
+        """UX 'otro momento' (P001): advance each clip to its next highlight."""
+        if not self._clips.count():
+            self.statusBar().showMessage("add videos first", 5000)
+            return
+        indices = list(self._candidate_indices)
+        while len(indices) < self._clips.count():
+            indices.append(0)
+        self._candidate_indices = [i + 1 for i in indices]
+        self._selection_dirty = True
+        self._submit_selection()
+        n = max(self._candidate_indices) if self._candidate_indices else 0
+        self.statusBar().showMessage(
+            f"otro momento… highlight #{n + 1}", 0)
 
     # ------------------------------------------------------------------ #
     # Master frame preview (T040) — decode off the Qt thread
@@ -968,7 +1084,8 @@ class MainWindow(QMainWindow):
 
         self._worker.submit_frame(
             self._frame_generation, project_to_dict(project),
-            self._playhead, self._beats, self._bpm, exact=exact)
+            self._playhead, self._beats, self._bpm, exact=exact,
+            ranges=self._selected_ranges)
 
     def _on_frame_result(self, payload):
         generation, frame, error = payload
@@ -1170,6 +1287,7 @@ class MainWindow(QMainWindow):
     def _remove_selected(self):
         for item in self._clips.selectedItems():
             self._clips.takeItem(self._clips.row(item))
+        self._selected_ranges = ()           # P001b: clips changed → reselect
         self._on_change()
 
     def _move_selected(self, delta: int):
@@ -1180,6 +1298,7 @@ class MainWindow(QMainWindow):
         item = self._clips.takeItem(row)
         self._clips.insertItem(target, item)
         self._clips.setCurrentRow(target)
+        self._selected_ranges = ()           # P001b: order changed → reselect
         self._on_change()
 
     # ------------------------------------------------------------------ #
@@ -1386,6 +1505,12 @@ class MainWindow(QMainWindow):
             self._images_list.addItem(self._images_model_item(overlay))
         self._fade_in.setValue(self.project.fade_in_sec)
         self._fade_out.setValue(self.project.fade_out_sec)
+        # P001b: fresh selection state for the loaded project.
+        self._selected_ranges = ()
+        self._candidate_indices = []
+        self._selection_generation += 1
+        self._selection_dirty = True
+        self._moment_btn.setEnabled(bool(self._clips.count()))
         # Automix & Render needs at least one clip (T042).
         self._render_btn.setEnabled(bool(self._clips.count())
                                     and not (self._render_worker
@@ -1470,6 +1595,12 @@ class MainWindow(QMainWindow):
         down_btn.clicked.connect(lambda: self._move_selected(1))
         row.addWidget(down_btn)
         videos_layout.addLayout(row)
+        self._moment_btn = QPushButton("Otro momento")
+        self._moment_btn.setEnabled(False)
+        self._moment_btn.setToolTip(
+            "Re-roll the automix: pick the next-ranked highlight for every clip")
+        self._moment_btn.clicked.connect(self._another_moment)
+        videos_layout.addWidget(self._moment_btn)
         tabs.addTab(videos, "Videos")
 
         # ---- Controls tab ---------------------------------------------- #
@@ -1626,7 +1757,8 @@ class MainWindow(QMainWindow):
         out_dir = project.output_dir or str(Path(project.name + "-out"))
         if self._render_worker is not None and self._render_worker.isRunning():
             return                      # a render is already active
-        self._render_worker = RenderWorker(project, out_dir=out_dir)
+        self._render_worker = RenderWorker(project, out_dir=out_dir,
+                                           ranges=self._selected_ranges)
         self._render_worker.progress.connect(self._on_render_progress)
         self._render_worker.finished_ok.connect(self._on_render_done)
         self._render_worker.failed.connect(self._on_render_failed)
