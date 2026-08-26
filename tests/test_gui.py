@@ -545,6 +545,139 @@ class TestGuiShell(unittest.TestCase):
         self.assertAlmostEqual(window.timeline.playhead_sec, total)
         window._worker.shutdown()
 
+    def test_frame_requests_are_bounded_and_coalesce_to_latest_playhead(self):
+        import numpy as np
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tq.mp4"))
+        window._frame_debounce.stop()
+        submitted = []
+        window._worker.submit_frame = lambda *args, **kw: submitted.append(args)
+
+        window._playhead = 0.5
+        window._refresh_frame()
+        first_generation = submitted[0][0]
+        window._playhead = 1.0
+        window._refresh_frame()
+        window._playhead = 2.0
+        window._refresh_frame()
+
+        self.assertEqual(len(submitted), 1)  # never queue behind active decode
+        self.assertTrue(window._frame_request_pending)
+        window._on_frame_result(
+            (first_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(submitted[1][2], 2.0)  # latest request wins
+        self.assertTrue(window._frame_in_flight)
+
+        # Stop during that second decode must similarly replace any pending
+        # transport frame with the exact rewind position.
+        second_generation = submitted[1][0]
+        window._stop()
+        self.assertTrue(window._frame_request_pending)
+        window._on_frame_result(
+            (second_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 3)
+        self.assertEqual(submitted[2][2], 0.0)
+
+    def test_pause_while_decoding_requests_exact_frozen_frame(self):
+        import numpy as np
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tf.mp4"))
+        window._frame_debounce.stop()
+        submitted = []
+        window._worker.submit_frame = lambda *args, **kw: submitted.append(args)
+
+        window._playhead = 0.25
+        window._refresh_frame()
+        first_generation = submitted[0][0]
+        window._playhead = 2.25
+        window._playing = True
+        window._pause()
+        self.assertTrue(window._frame_request_pending)
+
+        window._on_frame_result(
+            (first_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(submitted[1][2], 2.25)
+
+    def test_shorter_plan_clamps_playhead_and_pauses(self):
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tc1.mp4"))
+        self._add_sync(window, make_dummy_media(self.dir, "tc2.mp4"))
+        window._frame_debounce.stop()
+        window._playhead = 9.0
+        window.timeline.set_playhead(9.0)
+        window._playing = True
+        window._playback_timer.start()
+
+        window._clips.takeItem(1)
+        window._refresh_plan()
+
+        self.assertEqual(window._playhead, 5.0)
+        self.assertEqual(window.timeline.playhead_sec, 5.0)
+        self.assertFalse(window._playing)
+        self.assertFalse(window._playback_timer.isActive())
+        self.assertEqual(window._transport_time.text(), "5.0 / 5.0 s")
+
+    def test_playback_reuses_persistent_pipe_not_per_frame_launches(self):
+        # T046 (ADR-0002): several playback frames must not launch ffmpeg per
+        # frame — one persistent pipe instance serves the whole run, while
+        # pause/stop keep the accurate per-frame path.
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        import unittest.mock as mock
+
+        from videoomatic import preview as preview_mod
+
+        clip = self.dir / "t046.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=3:r=30:size=320x180", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", str(clip)],
+            check=True)
+        window = self._window()
+        window._on_probe_result((window._project_generation, str(clip), 3.0))
+
+        instances = {"n": 0}
+        pops = {"n": 0}
+        real_cls = preview_mod.PersistentFrameDecoder
+        real_popen = preview_mod.subprocess.Popen
+
+        def counting_cls(*args, **kwargs):
+            instances["n"] += 1
+            return real_cls(*args, **kwargs)
+
+        def counting_popen(*args, **kwargs):
+            argv = args[0] if args else []
+            if (isinstance(argv, (list, tuple)) and argv
+                    and str(argv[0]).endswith("ffmpeg")):
+                pops["n"] += 1
+            return real_popen(*args, **kwargs)
+
+        # Patches stay installed until teardown: the worker decodes asynchronously.
+        patcher = mock.patch.object(preview_mod, "PersistentFrameDecoder",
+                                    side_effect=counting_cls)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher2 = mock.patch.object(preview_mod.subprocess, "Popen",
+                                     side_effect=counting_popen)
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
+
+        window._playhead = 0.5
+        window._play()
+        ok = wait_for(lambda: window._playhead > 1.0, timeout=5.0)
+        window._pause()                      # exact per-frame decode
+        self.assertTrue(ok, "playhead never advanced during playback")
+        self.assertEqual(instances["n"], 1)  # one pipe for one source
+        self.assertLessEqual(pops["n"], 2)   # NOT one launch per displayed frame
+        window._worker.shutdown()
+
     def test_toggle_play_ignored_while_typing_in_line_edit(self):
         # Space must not steal typing: the toggle is a no-op while a text
         # input owns the focus.

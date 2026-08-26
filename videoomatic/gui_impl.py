@@ -29,6 +29,12 @@ Review-driven guarantees (PR #16):
 - Preview transport (T045): Play/Pause/Stop animate the playhead over the real
   plan; frames decode off-thread at most one-in-flight so the queue never backs
   up with stale decodes. Space toggles play (never while typing in a field).
+- Continuous preview (T046, ADR-0002): playback frames come from a persistent
+  ffmpeg pipe (one launch per source, `preview.PersistentFrameDecoder`) while
+  the composition stays in `Director.preview_frame` (FR-E11); scrub/pause/stop
+  keep the accurate per-frame path. Preview audio plays the active source's
+  original track on the wall-clock playhead via QMediaPlayer (video-only when
+  Qt Multimedia is unavailable).
 """
 
 from __future__ import annotations
@@ -294,6 +300,7 @@ class MediaWorker(QThread):
         super().__init__()
         self._jobs: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        self._preview_decoders = None       # T046: persistent-preview pipes
 
     def submit_analysis(self, generation: int, path: str):
         self._jobs.put({"kind": "analyze", "generation": generation, "path": path})
@@ -303,10 +310,13 @@ class MediaWorker(QThread):
                         "path": path})
 
     def submit_frame(self, generation: int, project_dict: dict,
-                     playhead: float, beats: tuple, bpm: float | None):
+                     playhead: float, beats: tuple, bpm: float | None,
+                     exact: bool = False):
+        # T046: `exact` decodes (scrub/pause/stop) use the accurate per-frame
+        # path; playback ticks use the persistent ffmpeg pipe (ADR-0002).
         self._jobs.put({"kind": "frame", "generation": generation,
                         "project_dict": project_dict, "playhead": playhead,
-                        "beats": beats, "bpm": bpm})
+                        "beats": beats, "bpm": bpm, "exact": exact})
 
     def request_shutdown(self):
         self._stop.set()
@@ -318,56 +328,71 @@ class MediaWorker(QThread):
         self.wait()       # never return while QThread is still alive
 
     def run(self):
-        while not self._stop.is_set():
-            try:
-                job = self._jobs.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if job["kind"] == "stop":
-                break
-            if job["kind"] == "analyze":
-                generation = job["generation"]
+        try:
+            while not self._stop.is_set():
                 try:
-                    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                    analysis = analyze_audio(job["path"], cache_dir=CACHE_DIR)
-                    if analysis.bpm and len(analysis.beats_sec) >= 2:
-                        self.analysis_done.emit(
-                            (generation, analysis.beats_sec, analysis.bpm, None))
-                    else:
-                        self.analysis_done.emit((generation, (), None, None))
-                except Exception as exc:  # worker boundary: always report to Qt
-                    self.analysis_done.emit((generation, (), None, str(exc)))
-            elif job["kind"] == "probe":
-                try:
-                    info = probe(job["path"])
-                    media = info.duration_sec if info is not None else None
-                except Exception:  # worker boundary: unprobeable → fallback shot
-                    media = None
-                self.probe_done.emit(
-                    (job["generation"], job["path"], media))
-            elif job["kind"] == "frame":
-                # Master frame preview (T040/T042): the SAME composition path
-                # the render uses — Director.preview_frame (resolve_segment →
-                # trimmer decode → composer.compose → overlays, FR-E11).
-                generation = job["generation"]
-                try:
-                    from .formats import profile_by_name
-                    from .persistence import project_from_dict
-                    from .renderer import Director
+                    job = self._jobs.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if job["kind"] == "stop":
+                    break
+                if job["kind"] == "analyze":
+                    generation = job["generation"]
+                    try:
+                        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                        analysis = analyze_audio(job["path"], cache_dir=CACHE_DIR)
+                        if analysis.bpm and len(analysis.beats_sec) >= 2:
+                            self.analysis_done.emit(
+                                (generation, analysis.beats_sec, analysis.bpm, None))
+                        else:
+                            self.analysis_done.emit((generation, (), None, None))
+                    except Exception as exc:  # worker boundary: always report to Qt
+                        self.analysis_done.emit((generation, (), None, str(exc)))
+                elif job["kind"] == "probe":
+                    try:
+                        info = probe(job["path"])
+                        media = info.duration_sec if info is not None else None
+                    except Exception:  # worker boundary: unprobeable → fallback shot
+                        media = None
+                    self.probe_done.emit(
+                        (job["generation"], job["path"], media))
+                elif job["kind"] == "frame":
+                    # Master frame preview (T040/T042/T046): the SAME composition
+                    # path the render uses — Director.preview_frame (resolve_segment
+                    # → decode → composer.compose → overlays, FR-E11). Playback
+                    # ticks feed it a persistent decoder (one ffmpeg pipe per
+                    # source, ADR-0002); exact decodes (scrub/pause/stop) use the
+                    # accurate per-frame extraction.
+                    generation = job["generation"]
+                    try:
+                        from .formats import profile_by_name
+                        from .persistence import project_from_dict
+                        from .renderer import Director
 
-                    project = project_from_dict(job["project_dict"])
-                    profile = profile_by_name(DEFAULT_PROFILE)
-                    director = Director(project, profile)
-                    beats, bpm = job["beats"], job["bpm"]
-                    beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
-                                          downbeats_sec=())
-                                 if beats else None)
-                    plan = director.plan(beat_info)
-                    director._cached_plan = plan
-                    frame = director.preview_frame(job["playhead"])
-                    self.frame_done.emit((generation, frame, None))
-                except Exception as exc:  # worker boundary: always report to Qt
-                    self.frame_done.emit((generation, None, str(exc)))
+                        project = project_from_dict(job["project_dict"])
+                        profile = profile_by_name(DEFAULT_PROFILE)
+                        director = Director(project, profile)
+                        beats, bpm = job["beats"], job["bpm"]
+                        beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
+                                              downbeats_sec=())
+                                     if beats else None)
+                        plan = director.plan(beat_info)
+                        director._cached_plan = plan
+                        decoder = None
+                        if not job.get("exact"):
+                            if self._preview_decoders is None:
+                                from .preview import PreviewDecoderCache
+                                self._preview_decoders = PreviewDecoderCache()
+                            decoder = self._preview_decoders
+                        frame = director.preview_frame(
+                            job["playhead"], decoder=decoder)
+                        self.frame_done.emit((generation, frame, None))
+                    except Exception as exc:  # worker boundary: always report
+                        self.frame_done.emit((generation, None, str(exc)))
+        finally:
+            if self._preview_decoders is not None:
+                self._preview_decoders.close()
+                self._preview_decoders = None
 
 
 class RenderWorker(QThread):
@@ -449,12 +474,22 @@ class MainWindow(QMainWindow):
         self._playing = False               # preview transport (T045)
         self._last_tick_mono = 0.0
         self._frame_in_flight = False       # ≤1 frame decode in the worker
+        self._frame_in_flight_generation: int | None = None
+        self._frame_request_pending = False  # coalesced latest-wins request
+        self._frame_pending_exact = False   # T046: pending decode wants accuracy
         self._transport_enabled = False
         self._render_worker: RenderWorker | None = None   # Automix & Render
         self._last_output_dir = None
+        # T046: preview audio plays the active source's original track on the
+        # wall-clock playhead (QMediaPlayer); degrades cleanly when Qt
+        # Multimedia is unavailable.
+        self._audio_player = None
+        self._audio_ok = False
+        self._audio_path: str | None = None
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
         self.resize(1280, 800)
         self._build_ui()
+        self._init_preview_audio()
         self._worker = MediaWorker()
         self._worker.analysis_done.connect(self._on_analysis_result)
         self._worker.probe_done.connect(self._on_probe_result)
@@ -468,7 +503,7 @@ class MainWindow(QMainWindow):
         self._frame_debounce = QTimer(self)
         self._frame_debounce.setSingleShot(True)
         self._frame_debounce.setInterval(120)
-        self._frame_debounce.timeout.connect(self._refresh_frame)
+        self._frame_debounce.timeout.connect(self._on_frame_debounce)
         self.timeline.playhead_changed.connect(self._on_playhead)
         # Preview transport (T045): the playhead animates on a wall-clock
         # timer; frames are requested at most one-in-flight so the worker
@@ -569,6 +604,14 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        # A shorter/rebuilt plan must never leave the transport outside its
+        # timeline.  If playback lands at the new end, pause there.
+        if self._playhead > plan.total_duration_sec:
+            self._playhead = plan.total_duration_sec
+            self.timeline.set_playhead(self._playhead)
+            if self._playing:
+                self._playing = False
+                self._playback_timer.stop()
         # The plan changed → the master frame preview at the playhead is stale.
         self._frame_debounce.start()
         self._set_transport_enabled(bool(project.sources))
@@ -668,28 +711,55 @@ class MainWindow(QMainWindow):
         self._update_transport_time()
         self._frame_debounce.start()
 
-    def _refresh_frame(self):
+    def _on_frame_debounce(self):
+        # While playing, transport ticks already advance the preview through
+        # the persistent pipe; the debounce only needs the accurate per-frame
+        # path when the transport is idle (scrub/edit refresh).
+        self._refresh_frame(exact=not self._playing)
+
+    def _refresh_frame(self, *, exact: bool = False):
         project = self._build_project()
         if not project.sources:
+            self._frame_request_pending = False
             self._preview.set_placeholder("no clips — add videos to preview")
+            return
+        if self._frame_in_flight:
+            # Scrubs, edits and transport ticks collapse into one request for
+            # the newest playhead/project state.  Never grow the worker queue.
+            self._frame_request_pending = True
+            self._frame_pending_exact = exact
             return
         self._frame_generation += 1
         self._frame_in_flight = True      # T045: one decode in flight at most
+        self._frame_in_flight_generation = self._frame_generation
         from .persistence import project_to_dict
 
         self._worker.submit_frame(
             self._frame_generation, project_to_dict(project),
-            self._playhead, self._beats, self._bpm)
+            self._playhead, self._beats, self._bpm, exact=exact)
 
     def _on_frame_result(self, payload):
         generation, frame, error = payload
-        self._frame_in_flight = False     # decode done — transport may re-request
+        completed_active = generation == self._frame_in_flight_generation
+        if completed_active:
+            self._frame_in_flight = False
+            self._frame_in_flight_generation = None
         if generation != self._frame_generation or self._closing:
-            return                       # stale result — a newer request wins
-        if error:
+            pass                         # stale result — a newer request wins
+        elif error:
             self._preview.set_placeholder(f"preview unavailable: {error}")
-            return
-        self._preview.set_frame(frame)
+        else:
+            self._preview.set_frame(frame)
+        if (completed_active and self._frame_request_pending
+                and not self._closing):
+            # Pause/Stop/end and all intervening ticks resolve to the exact
+            # latest state immediately after the active decode completes.
+            # T046: the re-request keeps the mode of the latest request —
+            # pause/stop demand accuracy (per-frame path), ticks want the
+            # persistent pipe.
+            self._frame_request_pending = False
+            exact, self._frame_pending_exact = self._frame_pending_exact, False
+            self._refresh_frame(exact=exact)
 
     # ------------------------------------------------------------------ #
     # Preview transport (T045) — play/pause/stop over the real plan
@@ -703,6 +773,9 @@ class MainWindow(QMainWindow):
         if not enabled and self._playing:
             self._playing = False
             self._playback_timer.stop()
+        if not enabled:
+            self._frame_request_pending = False
+            self._stop_preview_audio()
         self._update_transport_buttons()
 
     def _update_transport_buttons(self):
@@ -714,6 +787,67 @@ class MainWindow(QMainWindow):
     def _update_transport_time(self):
         self._transport_time.setText(
             f"{self._playhead:.1f} / {self._transport_total():.1f} s")
+
+    # ------------------------------------------------------------------ #
+    # T046: preview audio — the active source's original track follows the
+    # wall-clock playhead (the retimed N-track mix stays render-only, ADR-0008)
+    # ------------------------------------------------------------------ #
+    def _init_preview_audio(self):
+        """QMediaPlayer on the active source; degraded to video-only when Qt
+        Multimedia is unavailable."""
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            self._audio_player = QMediaPlayer(self)
+            self._audio_output = QAudioOutput(self)
+            self._audio_output.setVolume(0.5)
+            self._audio_player.setAudioOutput(self._audio_output)
+            self._audio_ok = True
+        except Exception:
+            self._audio_player = None     # degraded: video-only preview
+
+    def _active_source_at(self, sec: float):
+        """(source_path, media_sec) of the clip under plan time `sec`."""
+        plan = self.timeline.plan
+        if plan is None:
+            return None, 0.0
+        for cut in plan.cuts:
+            if cut.start_sec <= sec < cut.start_sec + cut.duration_sec:
+                if 0 <= cut.index < self._clips.count():
+                    clip = self._clips.item(cut.index).data(Qt.UserRole)
+                    local = sec - cut.start_sec
+                    offset = getattr(cut, "media_start_sec", 0.0) or 0.0
+                    return clip.source_path, offset + local
+        return None, 0.0
+
+    def _sync_audio_playback(self):
+        """Drive QMediaPlayer from the playhead on the same wall clock."""
+        if not (self._audio_ok and self._audio_player is not None
+                and self._playing):
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+            path, pos_sec = self._active_source_at(self._playhead)
+            if path is None:
+                return
+            if path != self._audio_path:
+                self._audio_path = path
+                self._audio_player.setSource(QUrl.fromLocalFile(path))
+            if (self._audio_player.playbackState()
+                    != QMediaPlayer.PlaybackState.PlayingState):
+                self._audio_player.play()
+            target_ms = int(pos_sec * 1000)
+            if abs(self._audio_player.position() - target_ms) > 250:
+                self._audio_player.setPosition(target_ms)
+        except Exception:
+            pass                           # audio is best-effort in preview
+
+    def _stop_preview_audio(self):
+        if self._audio_player is not None:
+            try:
+                self._audio_player.stop()
+            except Exception:
+                pass
+        self._audio_path = None
 
     def _play(self):
         plan = self.timeline.plan
@@ -734,8 +868,8 @@ class MainWindow(QMainWindow):
         self._last_tick_mono = time.monotonic()
         self._playback_timer.start()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+        self._refresh_frame()
+        self._sync_audio_playback()
 
     def _pause(self):
         if not self._playing:
@@ -743,8 +877,12 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._playback_timer.stop()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()   # catch the frame up to the paused playhead
+        if self._audio_player is not None:
+            try:
+                self._audio_player.pause()
+            except Exception:
+                pass
+        self._refresh_frame(exact=True)  # catch up to the exact paused playhead
 
     def _stop(self):
         self._playing = False
@@ -753,8 +891,8 @@ class MainWindow(QMainWindow):
         self.timeline.set_playhead(0.0)
         self._update_transport_time()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+        self._stop_preview_audio()
+        self._refresh_frame(exact=True)
 
     def _toggle_play(self):
         """Space-key handler — never steals typing from text inputs."""
@@ -783,12 +921,13 @@ class MainWindow(QMainWindow):
             self._playing = False   # pause at the end, keep the final frame
             self._playback_timer.stop()
             self._update_transport_buttons()
+            self._stop_preview_audio()
         else:
             self._playhead = nxt
             self.timeline.set_playhead(nxt)
             self._update_transport_time()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+            self._sync_audio_playback()
+        self._refresh_frame(exact=(not self._playing))
 
     def _pick_clips(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -875,6 +1014,8 @@ class MainWindow(QMainWindow):
             self._invalidate_analysis()
             self._debounce.stop()
             self._playback_timer.stop()
+            self._frame_request_pending = False
+            self._stop_preview_audio()
             self.setEnabled(False)
             self.statusBar().showMessage("closing after media worker finishes…")
             if self._render_worker is not None:

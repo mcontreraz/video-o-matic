@@ -1,12 +1,14 @@
 # ADR-0006: WYSIWYG floating PNG overlays
 
 - **Status**: Accepted
-- **Date**: 2026-08-21
+- **Date**: 2026-08-21 (amended 2026-08-25: interactive PNG **and text** editing
+  is a required future product capability)
 - **Related**: ADR-0001 (shared Director ⇒ preview == render), ADR-0002
   (PySide6 preview GUI)
-- **MVP applicability (ADR-0007)**: normalized-rect persistence + preview==render
-  parity (SC-E25/E26) are MVP; interactive drag/resize on the preview canvas is
-  post-MVP GUI polish
+- **Delivery applicability**: normalized-rect persistence + preview==render parity
+  (SC-E25/E26) exist in the engine. Interactive add/select/drag/resize for PNGs
+  and free positioning for text are required future product behavior, not optional
+  GUI polish. The current GUI is non-conforming until that editor exists.
 - **Supersedes**: the single-logo, fixed-anchor model (`OverlayConfig.logo_path /
   logo_position / logo_scale`) in favor of a list of normalized-rectangle
   `ImageOverlay` entries; the legacy fields remain as a load-compatible view
@@ -74,9 +76,20 @@ class OverlayConfig:
 
 - Overlays are composed in `Director.preview_frame` (Phase C) — the same frame path
   feeds preview and render (ADR-0001 Pattern A) ⇒ pixel parity (SC-E20).
-- The GUI (ADR-0002) lets the user **drag/resize each image on the preview canvas**
-  and persists the normalized rect to the project JSON (atomic write) on release;
-  numeric fields remain available under details for advanced users.
+- The GUI (ADR-0002) lets the user add multiple alpha PNGs, select/remove them and
+  **drag/resize each image directly on the preview canvas**. It persists the
+  normalized rect to the project JSON (atomic write) on release; numeric fields
+  remain available under details for advanced users.
+- Text is also a selectable visual overlay. The user edits its content and style,
+  then drags it freely on the preview. Fixed values such as `top-left` and
+  `bottom-center` are convenience presets only; they must not be the sole
+  positioning mechanism.
+- The future persisted text contract must therefore carry normalized placement
+  (at minimum `x`/`y`, with its rendered bounds derived deterministically from
+  text/font/style). Existing `text_position` projects migrate to the equivalent
+  normalized preset without changing their rendered output.
+- Selection outlines, resize handles and other editor chrome are GUI-only and must
+  never appear in `Director.preview_frame()` or the exported media.
 - No modal positioning dialogs, no mandatory editing step — the default automix
   places nothing extra.
 
@@ -101,7 +114,8 @@ class OverlayConfig:
    aspect-kept resize, opacity, timing, z-order; pure function tests on synthetic
    RGBA frames (16:9 and 9:16).
 4. Extend Phase C overlay tests to assert preview-frame parity (SC-E20).
-5. GUI (ADR-0002 phase): drag/resize interaction writing normalized rects.
+5. GUI (ADR-0002 phase): add/list/select/remove PNGs; drag/resize PNGs; select and
+   freely drag text; write normalized placement for both asset types.
 
 Do not combine contract migration and GUI drag implementation in one task.
 
@@ -118,6 +132,10 @@ Do not combine contract migration and GUI drag implementation in one task.
 - 16:9 and 9:16 masters both render the overlay without distortion (the 9:16
   center-crop may cut it, by design).
 - Preview and render consume the same persisted `images` tuple.
+- A user can add at least two PNGs from the GUI, order/select/remove them and place
+  each without editing JSON.
+- A user can drag both a PNG and the text overlay to arbitrary positions; saving,
+  reopening and rendering preserves those positions within pixel-rounding error.
 
 ## Consequences
 
@@ -131,7 +149,8 @@ Do not combine contract migration and GUI drag implementation in one task.
 ### Trade-offs
 
 - Contract growth: `images` tuple + migration path.
-- GUI drag/resize is a new interaction surface (ADR-0002 phase).
+- GUI drag/resize and selection are a required interaction surface (ADR-0002
+  phase) and require focused Qt event/geometry tests.
 - Per-format overlay placement (different Shorts position) is not yet supported.
 
 ## Revisit when
