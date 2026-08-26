@@ -416,13 +416,19 @@ class Director:
     # Render / preview (Phase 7 — T033/T034, FR-E09..E12)
     # ------------------------------------------------------------------ #
     def _decode_frame(self, clip_index: int, local_sec: float,
-                      media_start_sec: float = 0.0):
+                      media_start_sec: float = 0.0, decoder=None):
         """One BGR frame at media time `local_sec` of `clip_index` (T033).
 
         `media_start_sec` is the ADR-0004 range offset INSIDE the source (the
         automatic selection can start a clip past t=0); the video is decoded
         from `media_start_sec + local_sec` so A/V share the same moment as the
         audio mix (FR-E26/SC-E24).
+
+        `decoder` (T046) is an optional persistent-preview facade with
+        `frame_at(path, media_sec)`: when given, the raw frame comes from the
+        long-lived ffmpeg pipe instead of a per-frame `extract_segment`
+        launch (ADR-0002 continuous-preview contract). Any decoder failure
+        falls back to the per-frame path, so preview never hard-depends on it.
 
         The trimmer's output-seek (`-ss` after `-i`) can return zero frames
         when `-t` ends exactly on a frame boundary and the requested time is
@@ -442,6 +448,11 @@ class Director:
         step = 1.0 / fps
         media = self.project.sources[clip_index].duration_sec
         offset = media_start_sec + local_sec
+        if decoder is not None:
+            try:
+                return decoder.frame_at(source, offset)
+            except Exception:
+                pass                     # fall back to the per-frame path
         duration = min(2.0 * step, max(step, media - offset))
         frames = list(extract_segment(source, offset, duration, fps=fps))
         if not frames:
@@ -449,7 +460,7 @@ class Director:
                 f"no frame decoded from {source} at {offset:.4f}s")
         return frames[0]
 
-    def preview_frame(self, time_sec: float):
+    def preview_frame(self, time_sec: float, decoder=None):
         """Compose the frame at `time_sec` — shared by GUI preview and render.
 
         Segment resolution (T012) runs here first; the pixel composition is
@@ -458,6 +469,10 @@ class Director:
         SC-E14) — and `render_overlay_frame` draws the WYSIWYG overlays
         (ADR-0006). This is the EXACT path the render loop walks frame by
         frame (ADR-0001 Pattern A / FR-E11): preview == render.
+
+        `decoder` (T046) is the optional persistent-preview facade forwarded
+        to `_decode_frame`; when omitted (render, exact scrub/pause/stop
+        decodes) every frame uses the per-frame `extract_segment` path.
         """
         segment = self.resolve_segment(time_sec)
         if (segment.blend_kind is not None and segment.outgoing_index is not None
@@ -466,15 +481,15 @@ class Director:
 
             outgoing = self._decode_frame(
                 segment.outgoing_index, segment.outgoing_local_sec,
-                self._media_start_for(segment.outgoing_index))
+                self._media_start_for(segment.outgoing_index), decoder)
             incoming = self._decode_frame(
                 segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index))
+                self._media_start_for(segment.clip_index), decoder)
             frame = compose(segment, outgoing, incoming)
         else:
             frame = self._decode_frame(
                 segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index))
+                self._media_start_for(segment.clip_index), decoder)
         from .overlays import render_overlay_frame
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()

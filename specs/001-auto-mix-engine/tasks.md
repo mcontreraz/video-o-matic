@@ -164,6 +164,14 @@ ruta Director que usará el render).
   off-thread a lo sumo uno en vuelo (generation guard), pause congela el frame,
   stop rebobina a 0:00, fin de plan pausa automático, Espacio alterna play/pause
   (sin robar tecleo en campos de texto)
+- [x] T046 Preview continuo (enmienda ADR-0002): decoder FFmpeg persistente
+  (`preview.PersistentFrameDecoder`, un pipe por fuente, software-only, seek con
+  `-ss` en saltos, LRU de 2 pipes para transiciones) servido a
+  `Director.preview_frame(decoder=...)` — composición idéntica al render
+  (FR-E11); scrub/pause/stop usan la ruta por-frame exacta; audio de preview del
+  source activo vía QMediaPlayer sobre el mismo reloj wall-clock (degradado a
+  video-only sin Qt Multimedia); 1 lanzamiento de ffmpeg por fuente por
+  reproducción, nunca por frame
 
 ## Dependencies & Execution Order
 

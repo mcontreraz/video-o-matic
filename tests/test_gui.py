@@ -552,7 +552,7 @@ class TestGuiShell(unittest.TestCase):
         self._add_sync(window, make_dummy_media(self.dir, "tq.mp4"))
         window._frame_debounce.stop()
         submitted = []
-        window._worker.submit_frame = lambda *args: submitted.append(args)
+        window._worker.submit_frame = lambda *args, **kw: submitted.append(args)
 
         window._playhead = 0.5
         window._refresh_frame()
@@ -587,7 +587,7 @@ class TestGuiShell(unittest.TestCase):
         self._add_sync(window, make_dummy_media(self.dir, "tf.mp4"))
         window._frame_debounce.stop()
         submitted = []
-        window._worker.submit_frame = lambda *args: submitted.append(args)
+        window._worker.submit_frame = lambda *args, **kw: submitted.append(args)
 
         window._playhead = 0.25
         window._refresh_frame()
@@ -620,6 +620,63 @@ class TestGuiShell(unittest.TestCase):
         self.assertFalse(window._playing)
         self.assertFalse(window._playback_timer.isActive())
         self.assertEqual(window._transport_time.text(), "5.0 / 5.0 s")
+
+    def test_playback_reuses_persistent_pipe_not_per_frame_launches(self):
+        # T046 (ADR-0002): several playback frames must not launch ffmpeg per
+        # frame — one persistent pipe instance serves the whole run, while
+        # pause/stop keep the accurate per-frame path.
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        import unittest.mock as mock
+
+        from videoomatic import preview as preview_mod
+
+        clip = self.dir / "t046.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=3:r=30:size=320x180", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", str(clip)],
+            check=True)
+        window = self._window()
+        window._on_probe_result((window._project_generation, str(clip), 3.0))
+
+        instances = {"n": 0}
+        pops = {"n": 0}
+        real_cls = preview_mod.PersistentFrameDecoder
+        real_popen = preview_mod.subprocess.Popen
+
+        def counting_cls(*args, **kwargs):
+            instances["n"] += 1
+            return real_cls(*args, **kwargs)
+
+        def counting_popen(*args, **kwargs):
+            argv = args[0] if args else []
+            if (isinstance(argv, (list, tuple)) and argv
+                    and str(argv[0]).endswith("ffmpeg")):
+                pops["n"] += 1
+            return real_popen(*args, **kwargs)
+
+        # Patches stay installed until teardown: the worker decodes asynchronously.
+        patcher = mock.patch.object(preview_mod, "PersistentFrameDecoder",
+                                    side_effect=counting_cls)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher2 = mock.patch.object(preview_mod.subprocess, "Popen",
+                                     side_effect=counting_popen)
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
+
+        window._playhead = 0.5
+        window._play()
+        ok = wait_for(lambda: window._playhead > 1.0, timeout=5.0)
+        window._pause()                      # exact per-frame decode
+        self.assertTrue(ok, "playhead never advanced during playback")
+        self.assertEqual(instances["n"], 1)  # one pipe for one source
+        self.assertLessEqual(pops["n"], 2)   # NOT one launch per displayed frame
+        window._worker.shutdown()
 
     def test_toggle_play_ignored_while_typing_in_line_edit(self):
         # Space must not steal typing: the toggle is a no-op while a text

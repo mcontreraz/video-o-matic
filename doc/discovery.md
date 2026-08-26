@@ -6,7 +6,11 @@
 - **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21, amended
   2026-08-25); required target is a two-column editor (left Controls/Videos tabs,
   right persistent preview/transport/timeline) with a streaming decoder, not one
-  FFmpeg launch per frame. Web UI and Tkinter remain rejected.
+  FFmpeg launch per frame. T046 (2026-08-25) implements the streaming preview:
+  `preview.PersistentFrameDecoder` (one ffmpeg pipe per source, software-only,
+  LRU of 2 for transitions) served through `Director.preview_frame`, with
+  preview audio from the active source on the wall-clock playhead; the two-column
+  editor layout remains a future target. Web UI and Tkinter remain rejected.
 - **Audio decision**: ADR-0003 — sample-accurate, high-fidelity automix with
   deterministic analysis/planning and Pedalboard/Rubber Band DSP (2026-08-21)
 - **Clip-selection decision**: ADR-0004 — automatically choose usable source
