@@ -133,6 +133,16 @@ class TestGuiShell(unittest.TestCase):
         self.assertIsNone(left.findChild(type(window._preview)))
         window._worker.shutdown()
 
+    def test_smooth_motion_control_is_removed(self):
+        # T058: the CPU-heavy optical-flow mode is no longer exposed or used.
+        from PySide6.QtWidgets import QCheckBox
+
+        window = self._window()
+        labels = [box.text() for box in window.findChildren(QCheckBox)]
+        self.assertNotIn("Smooth motion (60 fps)", labels)
+        self.assertFalse(hasattr(window, "_smooth_check"))
+        window._worker.shutdown()
+
     def test_empty_project_plan_preview(self):
         window = self._window(None)
         self.assertIsNotNone(window.timeline.plan)
@@ -214,16 +224,6 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(effective_fps(proj(a, b)), 30)
         # the real 24fps fixture (created on demand in the fluidity test) is
         # covered end-to-end by test_render_worker_cadence below.
-
-    def test_smooth_output_fps_interpolates_low_sources(self):
-        # T057: low-fps sources interpolate to the 60fps smooth target;
-        # already-fast sources keep their rate.
-        from videoomatic.gui_impl import smooth_output_fps
-
-        self.assertEqual(smooth_output_fps(24), 60)
-        self.assertEqual(smooth_output_fps(30), 60)
-        self.assertEqual(smooth_output_fps(60), 60)
-        self.assertEqual(smooth_output_fps(120), 120)
 
     def test_probe_result_carries_fps_and_plan_uses_it(self):
         # T056: the probe reports the source fps; the editor plan runs at it.

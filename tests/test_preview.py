@@ -168,17 +168,38 @@ class TestPersistentDecoder(unittest.TestCase):
         finally:
             decoder.close()
 
-    def test_smooth_fps_interpolates_to_target(self):
-        # T057: minterpolate raises the pipe cadence (30fps source -> 60).
+    def test_explicit_hwaccel_is_added_before_input(self):
+        # T058: final render opts into detected hardware decode; GUI preview
+        # omits this argument and therefore remains software-only.
         from videoomatic.preview import PersistentFrameDecoder
 
-        decoder = PersistentFrameDecoder(str(self.clip_a), smooth_fps=60)
-        try:
-            frames = [decoder.frame_at(i / 60.0) for i in range(60)]
-            self.assertEqual(len(frames), 60)   # 1s of 60fps interpolated
-            self.assertIn("minterpolate", " ".join(decoder._build_cmd(0.0)))
-        finally:
-            decoder.close()
+        decoder = PersistentFrameDecoder(
+            str(self.clip_a), fps=30, hwaccel="videotoolbox")
+        cmd = decoder._build_cmd(0.0)
+        self.assertEqual(cmd[cmd.index("-hwaccel") + 1], "videotoolbox")
+        self.assertLess(cmd.index("-hwaccel"), cmd.index("-i"))
+        self.assertNotIn("minterpolate", " ".join(cmd))
+
+    def test_hwaccel_init_failure_retries_first_frame_in_software(self):
+        # Hardware capability is advisory: an unsupported source codec must
+        # retry before the persistent decoder exposes any frame.
+        from unittest import mock
+
+        import numpy as np
+
+        from videoomatic.preview import PersistentFrameDecoder
+
+        expected = np.zeros((180, 320, 3), dtype=np.uint8)
+        decoder = PersistentFrameDecoder(
+            str(self.clip_a), fps=30, hwaccel="videotoolbox")
+        with mock.patch.object(
+                decoder, "_read_next",
+                side_effect=[RuntimeError("hw init failed"), expected]), \
+                mock.patch.object(decoder, "_launch") as launch:
+            actual = decoder._emit_first(0.5)
+        self.assertIs(actual, expected)
+        self.assertIsNone(decoder._active_hwaccel)
+        launch.assert_called_once_with(0.5)
 
     def test_close_is_idempotent(self):
         from videoomatic.preview import PersistentFrameDecoder

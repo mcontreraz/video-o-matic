@@ -7,11 +7,9 @@ ONE long-lived ffmpeg process streaming BGR rawvideo per source file:
 - sequential frames are read straight from the pipe (no relaunch);
 - a backward jump or a far-forward jump re-seeks by relaunching with input
   `-ss` (fast keyframe seek, matching what media players do on scrub);
-- decode is intentionally software-only: hardware decoders (videotoolbox)
-  both fail sporadically on rawvideo pipes (forcing a fallback relaunch) and
-  ignore SIGTERM, turning every mid-stream `close()` into a ~10s wait —
-  neither is acceptable for a persistent preview pipe. 30 fps software decode
-  is well within reach for a preview.
+- GUI preview remains software-only for predictable interactive teardown.
+  Final render may explicitly request the platform hwaccel; initialization
+  failure before the first frame transparently retries in software.
 
 The worker holds a tiny LRU of decoders (`PreviewDecoderCache`): during a
 transition both the outgoing and incoming clips may be decoded for one
@@ -44,7 +42,7 @@ class PersistentFrameDecoder:
 
     def __init__(self, path, *, fps: int | None = None,
                  scale: float | None = None, canvas: tuple[int, int] | None = None,
-                 smooth_fps: int | None = None):
+                 hwaccel: str | None = None):
         if scale is not None and not (math.isfinite(scale) and 0 < scale <= 1.0):
             raise ValueError("scale must be in (0, 1]")
         self._path = str(path)
@@ -71,15 +69,8 @@ class PersistentFrameDecoder:
         # T055: a target `fps` normalizes the pipe with `-vf fps=N` (FR-E01) —
         # the old per-frame path did this, and without it a 24fps source
         # feeding a 30fps render/preview plays slow + jerky and hits EOF.
-        # T057: `smooth_fps` (render) interpolates low-fps sources up to the
-        # target with ffmpeg's motion-compensated minterpolate — a 24fps
-        # source becomes genuinely fluid at 60fps.
-        if smooth_fps is not None:
-            self._smooth_fps = int(smooth_fps)
-            self._target_fps = float(self._smooth_fps)
-        else:
-            self._smooth_fps = None
-            self._target_fps = float(fps) if fps else None
+        self._target_fps = float(fps) if fps else None
+        self._active_hwaccel = hwaccel
         self._src_fps = (float(info.fps) if info.fps > 0
                          else (self._target_fps or 30.0))
         self._step = 1.0 / (self._target_fps or self._src_fps)
@@ -94,14 +85,7 @@ class PersistentFrameDecoder:
     # ------------------------------------------------------------------ #
     def _build_cmd(self, seek_sec: float) -> list[str]:
         filters: list[str] = []
-        if self._smooth_fps is not None:
-            # T057: motion-compensated interpolation FIRST (at source res,
-            # cheapest), then scale/pad to the canvas. 24fps → genuinely
-            # fluid 60fps output.
-            filters.append(
-                f"minterpolate=fps={self._smooth_fps}:mi_mode=mci:"
-                f"mc_mode=aobmc:me_mode=bidir:vsbmc=1")
-        elif self._target_fps is not None:
+        if self._target_fps is not None:
             filters.append(f"fps={int(round(self._target_fps))}")
         if self._canvas is not None:
             from .geometry import contain_scale
@@ -115,8 +99,10 @@ class PersistentFrameDecoder:
             filters.append(f"pad={cw}:{ch}:{off_x}:{off_y}")
         elif self._scale is not None:
             filters.append(f"scale={self._width}:{self._height}")
-        cmd = ["ffmpeg", "-v", "error",
-               "-ss", f"{seek_sec:.6f}", "-i", self._path]
+        cmd = ["ffmpeg", "-v", "error"]
+        if self._active_hwaccel is not None:
+            cmd += ["-hwaccel", self._active_hwaccel]
+        cmd += ["-ss", f"{seek_sec:.6f}", "-i", self._path]
         if filters:
             cmd += ["-vf", ",".join(filters)]
         cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
@@ -269,7 +255,18 @@ class PersistentFrameDecoder:
         return last
 
     def _emit_first(self, media_sec: float) -> "np.ndarray":
-        frame = self._read_next()
+        try:
+            frame = self._read_next()
+        except RuntimeError:
+            # Hardware presence in `ffmpeg -hwaccels` does not guarantee that
+            # the decoder can initialize for every codec. Retry once before
+            # yielding any frame; after output starts, changing decoder would
+            # violate the streaming timeline.
+            if self._active_hwaccel is None or self._frames_this_process:
+                raise
+            self._active_hwaccel = None
+            self._launch(media_sec)
+            frame = self._read_next()
         self._frames_this_process += 1
         if frame is None:
             raise RuntimeError(f"no frame decoded at {media_sec:.3f}s")
@@ -293,14 +290,14 @@ class PreviewDecoderCache:
 
     def __init__(self, max_open: int = 2, scale: float | None = None,
                  canvas: tuple[int, int] | None = None,
-                 fps: int | None = None, smooth_fps: int | None = None):
+                 fps: int | None = None, hwaccel: str | None = None):
         self._decoders: dict[str, PersistentFrameDecoder] = {}
         self._order: list[str] = []
         self._max_open = max(1, max_open)
         self._scale = scale
         self._canvas = canvas
         self._fps = fps
-        self._smooth_fps = smooth_fps
+        self._hwaccel = hwaccel
 
     def frame_at(self, path: str, media_sec: float) -> "np.ndarray":
         decoder = self._decoders.get(path)
@@ -310,7 +307,7 @@ class PreviewDecoderCache:
                 self._decoders.pop(oldest, None).close()
             decoder = PersistentFrameDecoder(
                 path, scale=self._scale, canvas=self._canvas, fps=self._fps,
-                smooth_fps=self._smooth_fps)
+                hwaccel=self._hwaccel)
             self._decoders[path] = decoder
             self._order.append(path)
         else:
