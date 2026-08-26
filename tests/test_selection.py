@@ -9,7 +9,13 @@ from videoomatic.clip_analysis import (
     select_clip_range,
     select_clip_range_for_config,
 )
-from videoomatic.models import ClipAnalysis, ClipConfig, ClipRegion, ValidationError
+from videoomatic.models import (
+    ClipAnalysis,
+    ClipConfig,
+    ClipRegion,
+    OverlayConfig,
+    ValidationError,
+)
 
 try:  # T003 sampler — merged into main
     from videoomatic.clip_analysis import sample_clip
@@ -439,6 +445,112 @@ class TestPr5ReviewFixes(unittest.TestCase):
                 make_analysis(duration=10.0),
                 self._clip(selection_mode="fixed"), clip_index=-1)
 
+
+# --------------------------------------------------------------------------- #
+# P001a — audio scoring + multiple highlights ("otro momento")
+# --------------------------------------------------------------------------- #
+def make_audio(*, duration=10.0, onsets=(), phrases=()) -> "AudioAnalysis":
+    from videoomatic.models import AudioAnalysis
+
+    return AudioAnalysis(
+        duration_sec=duration, sample_rate=48000, bpm=120.0,
+        tempo_confidence=0.9, onsets_sec=tuple(onsets),
+        phrase_boundaries_sec=tuple(phrases),
+        audible_start_sec=0.0, audible_end_sec=duration,
+        backend="test", analysis_version="test", source_fingerprint="fp-audio",
+    )
+
+
+class TestP001aAudioScoring(unittest.TestCase):
+    def test_audio_interest_ranks_onset_dense_window_first(self):
+        # Flat visuals everywhere → with audio_weight the window holding most
+        # onsets (4–7s) must win the ranking.
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        audio = make_audio(
+            duration=10.0,
+            onsets=(4.1, 4.3, 4.6, 4.9, 5.2, 5.5, 5.8, 6.1, 6.4, 6.7),
+            phrases=(5.0,),
+        )
+        cfg = SelectionConfig(audio_weight=1.0)
+        regions = generate_candidates(analysis, 3.0, config=cfg, audio=audio)
+        self.assertTrue(regions)
+        top = regions[0]
+        self.assertGreater(top.audio_score, 0.0)
+        self.assertGreaterEqual(top.start_sec, 2.0)   # onset-dense, not 0.0
+        # Without audio the ranking is unchanged (flat visuals → earliest grid).
+        base = generate_candidates(analysis, 3.0, config=SelectionConfig())
+        self.assertLessEqual(base[0].start_sec, 1.0)
+        self.assertEqual(base[0].audio_score, 0.0)
+
+    def test_audio_score_reported_on_selected_range(self):
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        audio = make_audio(duration=10.0, onsets=(5.0, 5.2, 5.4, 5.6, 5.8))
+        rng = select_clip_range(
+            analysis, 3.0, config=SelectionConfig(audio_weight=1.0), audio=audio)
+        self.assertGreater(rng.score, 0.0)
+
+    def test_audio_weight_validation(self):
+        with self.assertRaises(ValidationError):
+            SelectionConfig(audio_weight=-0.1)
+        with self.assertRaises(ValidationError):
+            SelectionConfig(audio_weight=float("nan"))
+
+    def test_candidate_index_selects_next_highlight(self):
+        # "otro momento": candidate_index picks the N-th ranked region.
+        analysis = make_analysis(duration=10.0, motion=0.05,
+                                 scene=(0.5, 3.0, 6.0))
+        first = select_clip_range(analysis, 3.0)
+        second = select_clip_range(analysis, 3.0, candidate_index=1)
+        self.assertNotEqual(first.start_sec, second.start_sec)
+        self.assertEqual(second.candidate_index, 1)
+        self.assertTrue(any("candidate #1" in r for r in second.reasons))
+        # candidate_index beyond the ranking falls back to the best, honest.
+        beyond = select_clip_range(analysis, 3.0, candidate_index=99)
+        self.assertEqual(beyond.start_sec, first.start_sec)
+        self.assertEqual(beyond.candidate_index, 0)
+        self.assertTrue(any("beyond ranking" in r for r in beyond.reasons))
+
+    def test_select_all_ranges_honors_fixed_and_auto(self):
+        from videoomatic.models import Project, TransitionConfig, VoiceOverConfig
+        from videoomatic.clip_analysis import select_all_ranges
+
+        analysis = make_analysis(duration=10.0, motion=0.05)
+        audio = make_audio(duration=10.0, onsets=(5.0, 5.2, 5.4, 5.6, 5.8))
+        project = Project(
+            name="p001",
+            sources=[
+                ClipConfig(source_path="a.mp4", duration_sec=3.0,
+                           selection_mode="auto"),
+                ClipConfig(source_path="b.mp4", duration_sec=3.0,
+                           selection_mode="fixed", start_offset_sec=4.5),
+            ],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+        ranges = select_all_ranges(
+            project, (analysis, analysis), audio_analyses=(audio, audio),
+            config=SelectionConfig(audio_weight=1.0),
+            candidate_indices=(0, 0))
+        self.assertEqual(len(ranges), 2)
+        self.assertTrue(ranges[0].automatic)
+        self.assertGreaterEqual(ranges[0].start_sec, 3.0)   # onset-dense
+        self.assertFalse(ranges[1].automatic)               # fixed honored
+        self.assertEqual(ranges[1].start_sec, 4.5)
+        self.assertEqual(ranges[1].duration_sec, 3.0)
+
+    def test_candidate_indices_forwarded(self):
+        from videoomatic.models import Project, TransitionConfig, VoiceOverConfig
+        from videoomatic.clip_analysis import select_all_ranges
+
+        analysis = make_analysis(duration=10.0, motion=0.05, scene=(0.5, 3.0, 6.0))
+        project = Project(
+            name="p001b",
+            sources=[ClipConfig(source_path="a.mp4", duration_sec=3.0,
+                                selection_mode="auto")],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+        r0 = select_all_ranges(project, (analysis,), candidate_indices=(0,))
+        r1 = select_all_ranges(project, (analysis,), candidate_indices=(1,))
+        self.assertNotEqual(r0[0].start_sec, r1[0].start_sec)
 
 if __name__ == "__main__":
     unittest.main()
