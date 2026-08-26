@@ -199,6 +199,10 @@ class Director:
         durations = [by_index[i].duration_sec if i in by_index
                      else c.duration_sec
                      for i, c in enumerate(project.sources)]
+        # Decodable media window per clip: the range/source duration, NOT the
+        # snap-adjusted plan duration — beats may extend a cut beyond the
+        # source end, and `media_duration_sec` is the EOF clamp for decoders.
+        media_durations = list(durations)
         media_starts = [by_index[i].start_sec if i in by_index
                         else c.start_offset_sec
                         for i, c in enumerate(project.sources)]
@@ -214,7 +218,7 @@ class Director:
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=durations[i],
                 snapped=snapped_flags[i],
-                media_duration_sec=durations[i],
+                media_duration_sec=media_durations[i],
                 media_start_sec=media_starts[i])
             for i in range(len(starts))
         )
@@ -429,7 +433,8 @@ class Director:
     # Render / preview (Phase 7 — T033/T034, FR-E09..E12)
     # ------------------------------------------------------------------ #
     def _decode_frame(self, clip_index: int, local_sec: float,
-                      media_start_sec: float = 0.0, decoder=None):
+                      media_start_sec: float = 0.0, decoder=None,
+                      scale: float | None = None):
         """One BGR frame at media time `local_sec` of `clip_index` (T033).
 
         `media_start_sec` is the ADR-0004 range offset INSIDE the source (the
@@ -442,6 +447,10 @@ class Director:
         long-lived ffmpeg pipe instead of a per-frame `extract_segment`
         launch (ADR-0002 continuous-preview contract). Any decoder failure
         falls back to the per-frame path, so preview never hard-depends on it.
+
+        `scale` (T050) is a preview-resolution fraction (0..1): the preview
+        decodes small frames so playback stays fluid; the render passes None
+        and keeps full resolution.
 
         The trimmer's output-seek (`-ss` after `-i`) can return zero frames
         when `-t` ends exactly on a frame boundary and the requested time is
@@ -467,13 +476,15 @@ class Director:
             except Exception:
                 pass                     # fall back to the per-frame path
         duration = min(2.0 * step, max(step, media - offset))
-        frames = list(extract_segment(source, offset, duration, fps=fps))
+        frames = list(extract_segment(source, offset, duration, fps=fps,
+                                      scale=scale))
         if not frames:
             raise RuntimeError(
                 f"no frame decoded from {source} at {offset:.4f}s")
         return frames[0]
 
-    def preview_frame(self, time_sec: float, decoder=None):
+    def preview_frame(self, time_sec: float, decoder=None,
+                      preview_scale: float | None = None):
         """Compose the frame at `time_sec` — shared by GUI preview and render.
 
         Segment resolution (T012) runs here first; the pixel composition is
@@ -486,6 +497,12 @@ class Director:
         `decoder` (T046) is the optional persistent-preview facade forwarded
         to `_decode_frame`; when omitted (render, exact scrub/pause/stop
         decodes) every frame uses the per-frame `extract_segment` path.
+
+        `preview_scale` (T050): a preview-resolution fraction (0..1) — the
+        frame is decoded and composed at that scale and the text font is
+        scaled by the same factor (`font_scale`), so the small composed frame
+        is WYSIWYG with the full-res render when displayed scaled to fit.
+        The render loop passes None and stays at full resolution.
         """
         segment = self.resolve_segment(time_sec)
         if (segment.blend_kind is not None and segment.outgoing_index is not None
@@ -494,21 +511,25 @@ class Director:
 
             outgoing = self._decode_frame(
                 segment.outgoing_index, segment.outgoing_local_sec,
-                self._media_start_for(segment.outgoing_index), decoder)
+                self._media_start_for(segment.outgoing_index), decoder,
+                scale=preview_scale)
             incoming = self._decode_frame(
                 segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index), decoder)
+                self._media_start_for(segment.clip_index), decoder,
+                scale=preview_scale)
             frame = compose(segment, outgoing, incoming)
         else:
             frame = self._decode_frame(
                 segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index), decoder)
+                self._media_start_for(segment.clip_index), decoder,
+                scale=preview_scale)
         from .overlays import render_overlay_frame
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()
         return render_overlay_frame(
             frame, self.project, segment.time_sec,
-            total_sec=plan.total_duration_sec)
+            total_sec=plan.total_duration_sec,
+            font_scale=preview_scale or 1.0)
 
     def _media_start_for(self, clip_index: int) -> float:
         """ADR-0004 offset inside the source for `clip_index` (0 = start).

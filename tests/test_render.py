@@ -76,6 +76,17 @@ class TestPreviewFrame(unittest.TestCase):
         # red source: R (index 2 in BGR) is dominant
         self.assertGreater(float(frame[100, 100, 2]), 150.0)
 
+    def test_preview_frame_preview_scale_halves_resolution(self):
+        # T050: the preview composes at a reduced resolution (0.5 → 320x180)
+        # for fluid playback; without the scale it stays full resolution.
+        director = Director(make_project(self.dir / "a.mp4"), YOUTUBE)
+        small = director.preview_frame(0.5, preview_scale=0.5)
+        self.assertEqual(small.shape, (180, 320, 3))
+        # the red hue survives the scale (WYSIWYG content preserved)
+        self.assertGreater(float(small[50, 50, 2]), 150.0)
+        full = director.preview_frame(0.5)
+        self.assertEqual(full.shape, (360, 640, 3))
+
     def test_preview_frame_during_blend_uses_both_sources(self):
         director = Director(make_project(self.dir / "a.mp4",
                                          self.dir / "b.mp4"), YOUTUBE)
