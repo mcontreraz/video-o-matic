@@ -617,6 +617,7 @@ class Director:
         workers: int | None = None,
         beat_info: BeatInfo | None = None,
         mix_plan=None,
+        smooth_fps: int | None = None,
     ) -> RenderResult:
         """Render the project to one MP4 per profile (FR-E09) and publish.
 
@@ -691,8 +692,12 @@ class Director:
         # smooth 30fps output (no slow-motion/jerky cadence, no EOF tail).
         from .preview import PreviewDecoderCache
 
-        decoder_cache = PreviewDecoderCache(canvas=(
-            master_profile.width, master_profile.height), fps=fps)
+        # T057: `smooth_fps` interpolates low-fps sources up to the target
+        # (minterpolate) so the output is genuinely fluid; the pipe emits at
+        # the interpolated cadence and the plan/render walk it 1:1.
+        decoder_cache = PreviewDecoderCache(
+            canvas=(master_profile.width, master_profile.height),
+            fps=fps, smooth_fps=smooth_fps)
         try:
             # Master audio: mixed once (lossless PCM in the workspace) and
             # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).
