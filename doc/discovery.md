@@ -19,10 +19,11 @@
   lock and beat-to-beat drift correction (2026-08-21)
 - **Overlay decision**: ADR-0006 — WYSIWYG floating PNG and text overlays with
   normalized placement, direct selection/drag (PNG resize), and preview == render
-  (2026-08-21, amended 2026-08-25). T047 (2026-08-25) implements interactive PNG
-  overlays in the editor (add/list/remove, direct drag + resize handle on the
-  preview, GUI-only selection chrome); free text dragging still requires the
-  normalized-placement contract migration (ADR-0006 §3).
+  (2026-08-21, amended 2026-08-25). T047/T048 (2026-08-25) implement interactive
+  editing of both PNGs (add/list/remove, drag + resize handle) and text (free
+  drag via `text_anchor`/`text_x`/`text_y`, legacy `text_position` presets
+  migrated to the equivalent free placement) directly on the preview, with
+  GUI-only selection chrome; preview == render holds for both asset types.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

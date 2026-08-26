@@ -179,6 +179,14 @@ ruta Director que usará el render).
   rects normalizados x/y/width; chrome de selección GUI-only (nunca en
   `preview_frame` ni en export); roundtrip de persistencia; el drag de texto
   libre queda como tarea de migración de contrato separada (ADR-0006 §3)
+- [x] T048 Texto WYSIWYG (ADR-0006 §3, migración de contrato + drag): modelo
+  `text_anchor`/`text_x`/`text_y` (colocación libre normalizada; `text_position`
+  legacy migra a free con el margen del master 1920×1080 embebido → output
+  idéntico en el render), `render_text_layer` con ruta free + `text_bbox`
+  compartido (el chrome abraza el texto renderizado), persistencia canónica
+  (save escribe free, load migra presets), GUI sin combo de posición — el texto
+  se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
+  en hit-test porque se renderizan encima)
 
 ## Dependencies & Execution Order
 

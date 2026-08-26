@@ -30,6 +30,7 @@ from videoomatic.overlays import (
     render_image_overlays,
     render_overlay_frame,
     render_text_layer,
+    text_bbox,
     text_visible,
 )
 from videoomatic.persistence import project_from_dict
@@ -110,6 +111,49 @@ class TestTextOverlay(unittest.TestCase):
         cfg = OverlayConfig(text="MIX", text_duration_sec=1.0)
         self.assertTrue(text_visible(cfg, 0.5, 10.0))
         self.assertFalse(text_visible(cfg, 1.5, 10.0))     # window closed
+
+    # ---- free placement (T048, ADR-0006 §3) -------------------------- #
+    def test_free_placement_center(self):
+        layer = render_text_layer("MIX", frame_size=(200, 100), font_size=24,
+                                  position=None, anchor="center",
+                                  x=0.5, y=0.5)
+        alpha = layer[..., 3]
+        self.assertGreater(int(alpha[35:65, 80:120].max()), 0)   # center band
+        self.assertEqual(int(alpha[:10, :20].max()), 0)          # corners empty
+
+    def test_free_placement_top_left_corner(self):
+        layer = render_text_layer("MIX", frame_size=(200, 100), font_size=24,
+                                  position=None, anchor="top-left",
+                                  x=0.0, y=0.0)
+        alpha = layer[..., 3]
+        self.assertGreater(int(alpha[:20, :40].max()), 0)        # near origin
+        self.assertEqual(int(alpha[60:, 150:].max()), 0)         # far corner empty
+
+    def test_free_placement_bottom_right_anchor(self):
+        # anchor bottom-right at (1, 1) → box flush to the bottom-right.
+        layer = render_text_layer("MIX", frame_size=(200, 100), font_size=24,
+                                  position=None, anchor="bottom-right",
+                                  x=1.0, y=1.0)
+        alpha = layer[..., 3]
+        self.assertGreater(int(alpha[80:, 160:].max()), 0)
+        self.assertEqual(int(alpha[:30, :60].max()), 0)
+
+    def test_text_bbox_deterministic(self):
+        self.assertEqual(text_bbox("MIX\nTWO", 24), text_bbox("MIX\nTWO", 24))
+        w1, h1 = text_bbox("SHORT", 16)
+        w2, h2 = text_bbox("MUCH LONGER TEXT", 24)
+        self.assertGreater(w2, w1)
+        self.assertGreater(h2, h1)
+
+    def test_render_overlay_frame_free_text(self):
+        config = OverlayConfig(text="MIX", text_position=None,
+                               text_anchor="center", text_x=0.5, text_y=0.5)
+        project = Project(
+            name="p", sources=(), transition=TransitionConfig(kind="cut"),
+            overlays=config, voice_over=VoiceOverConfig())
+        out = render_overlay_frame(frame(100, 200), project, 0.5,
+                                   total_sec=10.0)
+        self.assertGreater(int(out[35:65, 80:120].max()), 0)    # text centered
 
 
 class TestImageOverlayRendering(unittest.TestCase):

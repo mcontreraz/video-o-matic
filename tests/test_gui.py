@@ -879,6 +879,78 @@ class TestGuiShell(unittest.TestCase):
         self.assertAlmostEqual(reloaded.overlays.images[0].width, 0.35)
         window._worker.shutdown()
 
+    # ------------------------------------------------------------------ #
+    # Free text placement (T048, ADR-0006 §3) — WYSIWYG drag
+    # ------------------------------------------------------------------ #
+    def test_text_drag_updates_normalized_placement(self):
+        import numpy as np
+
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        window._text_anchor, window._text_x, window._text_y = "center", 0.5, 0.5
+        window._preview.resize(400, 225)
+        window._preview.set_frame(np.zeros((225, 400, 3), dtype=np.uint8))
+        window._preview.set_text_placement("MIX", 24, "center", 0.5, 0.5)
+        moved = []
+        window._preview.text_moved.connect(lambda *a: moved.append(a))
+
+        display = window._preview._display_rect()
+        rect = window._preview._text_rect(display)
+        self.assertIsNotNone(rect)
+        cx, cy = rect.center().x(), rect.center().y()
+
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                            QPointF(cx, cy), QPointF(cx, cy),
+                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        window._preview.mousePressEvent(press)
+        move = QMouseEvent(QMouseEvent.Type.MouseMove,
+                           QPointF(cx + 80.0, cy + 40.0),
+                           QPointF(cx + 80.0, cy + 40.0),
+                           Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        window._preview.mouseMoveEvent(move)
+        release = QMouseEvent(QMouseEvent.Type.MouseButtonRelease,
+                              QPointF(cx + 80.0, cy + 40.0),
+                              QPointF(cx + 80.0, cy + 40.0),
+                              Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+                              Qt.KeyboardModifier.NoModifier)
+        window._preview.mouseReleaseEvent(release)
+
+        self.assertTrue(moved, "text_moved never emitted")
+        nx, ny = moved[-1]
+        self.assertAlmostEqual(nx, 0.5 + 80.0 / 400.0, places=3)
+        self.assertAlmostEqual(ny, 0.5 + 40.0 / 225.0, places=3)
+        self.assertAlmostEqual(window._text_x, nx, places=3)
+        self.assertAlmostEqual(window._text_y, ny, places=3)
+        project = window._build_project()
+        self.assertIsNone(project.overlays.text_position)
+        self.assertEqual(project.overlays.text_anchor, "center")
+        self.assertAlmostEqual(project.overlays.text_x, nx, places=3)
+        window._worker.shutdown()
+
+    def test_text_placement_roundtrip(self):
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.persistence import load_project
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tc.mp4"))
+        window._text_edit.setText("TITLE")
+        window._text_anchor, window._text_x, window._text_y = "center", 0.3, 0.7
+        out = self.dir / "text.json"
+        self.assertTrue(window._save_to(str(out)))
+        reloaded = load_project(out)
+        self.assertEqual(reloaded.overlays.text, "TITLE")
+        self.assertIsNone(reloaded.overlays.text_position)
+        self.assertEqual(reloaded.overlays.text_anchor, "center")
+        self.assertAlmostEqual(reloaded.overlays.text_x, 0.3)
+        self.assertAlmostEqual(reloaded.overlays.text_y, 0.7)
+        window._worker.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
