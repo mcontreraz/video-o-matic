@@ -187,6 +187,11 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T051 Video completo por default + duración por clip: al agregar un video el
+  clip usa la DURACIÓN COMPLETA de la fuente (cambio de producto sobre el tope de
+  5s de ADR-0007 — pedido del usuario "toma el video completo"); nuevo control
+  "Clip duration (s)" en el tab Videos para ajustar la longitud de cada clip
+  (fuentes no probeables siguen con el default de 5s)
 - [x] T050 Preview fluido: pipeline de preview a media resolución
   (`PREVIEW_SCALE=0.5` — decode y compose a ~540p con `font_scale` para texto,
   WYSIWYG intacto porque el widget muestra el frame compuesto; el render sigue

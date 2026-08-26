@@ -25,6 +25,10 @@
   drag via `text_anchor`/`text_x`/`text_y`, legacy `text_position` presets
   migrated to the equivalent free placement) directly on the preview, with
   GUI-only selection chrome; preview == render holds for both asset types.
+- **Clip duration**: ADR-0007's 5s shot cap is superseded in the editor (T051,
+  2026-08-26): clips default to the FULL source duration and each clip has a
+  per-clip duration control; the `shot_duration` helper keeps the historical
+  ADR-0007 policy for unprobeable fallbacks.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

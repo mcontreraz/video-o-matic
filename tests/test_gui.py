@@ -193,6 +193,35 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(shot_duration(None), 5.0)
         self.assertEqual(shot_duration(0.0), 5.0)
 
+    def test_full_video_default_and_per_clip_duration(self):
+        # T051: the editor defaults to the FULL source duration (the user asked
+        # for the whole video, not the ADR-0007 5s sample), and each clip's
+        # length is adjustable with the per-clip duration control.
+        from PySide6.QtCore import Qt
+
+        from videoomatic.gui_impl import MainWindow, initial_clip_duration
+
+        self.assertAlmostEqual(initial_clip_duration(57.64), 57.64)
+        self.assertAlmostEqual(initial_clip_duration(3.0), 3.0)
+        self.assertEqual(initial_clip_duration(None), 5.0)
+
+        window = self._window()
+        window._on_probe_result((window._project_generation,
+                                 str(make_dummy_media(self.dir, "full.mp4")),
+                                 57.64))
+        clip = window._clips.item(0).data(Qt.UserRole)
+        self.assertAlmostEqual(clip.duration_sec, 57.64)   # full video
+        # per-clip duration control edits the selected clip
+        window._clips.setCurrentRow(0)
+        self.assertTrue(window._clip_dur.isEnabled())
+        window._clip_dur.setValue(12.5)
+        clip = window._clips.item(0).data(Qt.UserRole)
+        self.assertAlmostEqual(clip.duration_sec, 12.5)
+        self.assertIn("12.5s", window._clips.item(0).text())
+        self.assertAlmostEqual(
+            window._build_project().sources[0].duration_sec, 12.5)
+        window._worker.shutdown()
+
     def test_roundtrip_preserves_unedited_fields(self):
         # PR #16 review: images/VO/output_dir/etc. survive a UI save.
         from videoomatic.gui_impl import MainWindow

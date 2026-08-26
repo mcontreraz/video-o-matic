@@ -92,10 +92,22 @@ def new_project() -> Project:
 
 
 def shot_duration(media_duration: float | None) -> float:
-    """ADR-0007: a shot is at most the 5 s default (media caps it when shorter)."""
+    """ADR-0007 (historical): a shot is at most the 5 s default."""
     if media_duration is None or media_duration <= 0:
         return DEFAULT_SHOT_SEC
     return min(DEFAULT_SHOT_SEC, media_duration)
+
+
+def initial_clip_duration(media_duration: float | None) -> float:
+    """Default clip length when adding a video (T051, product change).
+
+    The editor defaults to the FULL source duration — the user asked for the
+    whole video, not a 5s sample (ADR-0007's cap is replaced by the per-clip
+    duration control). Unprobeable sources keep the 5s default.
+    """
+    if media_duration is None or media_duration <= 0:
+        return DEFAULT_SHOT_SEC
+    return float(media_duration)
 
 
 class TimelineWidget(QWidget):
@@ -1030,8 +1042,8 @@ class MainWindow(QMainWindow):
     # Clip list — probing off the Qt thread (PR #16 review)
     # ------------------------------------------------------------------ #
     def _add_clip_path(self, path: str):
-        # Shot duration per ADR-0007 (`min(5, media)`); the media length comes
-        # from the worker so the UI never blocks on ffprobe.
+        # T051: default clip length is the FULL source duration (the media
+        # length comes from the worker so the UI never blocks on ffprobe).
         self._worker.submit_probe(self._project_generation, path)
         self._mark_dirty()
 
@@ -1039,7 +1051,8 @@ class MainWindow(QMainWindow):
         generation, path, media = payload
         if generation != self._project_generation or self._closing:
             return
-        clip = ClipConfig(source_path=path, duration_sec=shot_duration(media))
+        clip = ClipConfig(source_path=path,
+                          duration_sec=initial_clip_duration(media))
         self._clips.addItem(self._clips_model_item(clip))
         self._selected_ranges = ()           # P001b: clips changed → reselect
         if media is None:
@@ -1346,6 +1359,32 @@ class MainWindow(QMainWindow):
         self._selected_ranges = ()           # P001b: clips changed → reselect
         self._on_change()
 
+    # T051: per-clip duration — the selected clip's length in the automix.
+    def _on_clip_row_changed(self, row: int):
+        if self._syncing:
+            return
+        if 0 <= row < self._clips.count():
+            clip = self._clips.item(row).data(Qt.UserRole)
+            self._clip_dur.blockSignals(True)
+            self._clip_dur.setValue(clip.duration_sec)
+            self._clip_dur.blockSignals(False)
+            self._clip_dur.setEnabled(True)
+        else:
+            self._clip_dur.setEnabled(False)
+
+    def _on_clip_duration_changed(self, value: float):
+        if self._syncing:
+            return
+        row = self._clips.currentRow()
+        if row < 0:
+            return
+        item = self._clips.item(row)
+        clip = replace(item.data(Qt.UserRole), duration_sec=value)
+        item.setData(Qt.UserRole, clip)
+        item.setText(self._clip_text(clip))
+        self._selected_ranges = ()           # durations changed → reselect
+        self._on_change()
+
     def _move_selected(self, delta: int):
         row = self._clips.currentRow()
         target = row + delta
@@ -1530,6 +1569,11 @@ class MainWindow(QMainWindow):
         self._clips.clear()
         for clip in self.project.sources:
             self._clips.addItem(self._clips_model_item(clip))
+        if self._clips.count():
+            self._clips.setCurrentRow(0)
+            self._clip_dur.setEnabled(True)
+        else:
+            self._clip_dur.setEnabled(False)
         self._sync_check.setChecked(self.project.sync_to_bpm)
         kind = self.project.transition.kind
         self._transition_edited = False
@@ -1577,9 +1621,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # UI construction
     # ------------------------------------------------------------------ #
+    def _clip_text(self, clip: ClipConfig) -> str:
+        return f"{Path(clip.source_path).name} — {clip.duration_sec:.1f}s"
+
     def _clips_model_item(self, clip: ClipConfig) -> QListWidgetItem:
-        item = QListWidgetItem(f"{Path(clip.source_path).name} — "
-                               f"{clip.duration_sec:.1f}s")
+        item = QListWidgetItem(self._clip_text(clip))
         item.setData(Qt.UserRole, clip)
         return item
 
@@ -1638,6 +1684,7 @@ class MainWindow(QMainWindow):
         videos_layout.setContentsMargins(8, 8, 8, 8)
         self._clips = QListWidget()
         self._clips.setSelectionMode(QListWidget.SingleSelection)
+        self._clips.currentRowChanged.connect(self._on_clip_row_changed)
         videos_layout.addWidget(self._clips, 1)
         row = QHBoxLayout()
         add_btn = QPushButton("+ Add videos…")
@@ -1653,6 +1700,19 @@ class MainWindow(QMainWindow):
         down_btn.clicked.connect(lambda: self._move_selected(1))
         row.addWidget(down_btn)
         videos_layout.addLayout(row)
+        # T051: per-clip duration — defaults to the full source video.
+        dur_row = QHBoxLayout()
+        dur_row.addWidget(self._label("Clip duration (s)"))
+        self._clip_dur = QDoubleSpinBox()
+        self._clip_dur.setRange(0.1, 3600.0)
+        self._clip_dur.setSingleStep(0.5)
+        self._clip_dur.setEnabled(False)
+        self._clip_dur.setToolTip(
+            "Length of the selected clip in the automix (defaults to the "
+            "full video)")
+        self._clip_dur.valueChanged.connect(self._on_clip_duration_changed)
+        dur_row.addWidget(self._clip_dur, 1)
+        videos_layout.addLayout(dur_row)
         self._moment_btn = QPushButton("Otro momento")
         self._moment_btn.setEnabled(False)
         self._moment_btn.setToolTip(
