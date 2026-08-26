@@ -91,17 +91,17 @@ def _probe_wav(path: Path) -> float | None:
 def _exact_segment(src: str, span_start: float, span_len: float, label: str) -> str:
     """Extract a source audio segment of EXACTLY `span_len` seconds.
 
-    `atrim` (source window, caps a longer source) → `apad=whole_dur` (fills a
-    source whose audio is shorter than the segment) — the output is exactly
-    `span_len` either way, so following clips keep their timeline positions
-    (PR #14 review: short-audio repro). A trailing `atrim=0:span_len` would be
-    wrong: it matches on PTS, which still starts at the segment offset.
+    The source window is rebased before padding. This matters for Opus/AAC
+    priming: decoded audio may start tens of samples late even though its media
+    duration is exact. Padding after `asetpts` and a final trim produce exactly
+    `span_len` on the 48 kHz output clock.
     """
+    samples = max(1, int(round(span_len * SAMPLE_RATE)))
     return (
         f"{src}atrim=start={span_start:.6f}:end={span_start + span_len:.6f},"
-        f"apad=whole_dur={span_len:.6f},"
         f"asetpts=PTS-STARTPTS,aresample={SAMPLE_RATE},"
-        f"aformat=channel_layouts=stereo[{label}]")
+        f"aformat=channel_layouts=stereo,"
+        f"apad,atrim=end_sample={samples}[{label}]")
 
 
 def _silence(duration_sec: float, label: str) -> str:
@@ -338,13 +338,20 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     filters.append(f"[bedp]volume='{_duck_volume_expr(vo_windows, duck)}':eval=frame[music]")
 
     mix_inputs = "[music]" + "".join(vo_inputs)
-    filters.append(f"{mix_inputs}amix=inputs={1 + len(vo_inputs)}:normalize=0[mix]")
+    # T059: compressed inputs can carry priming/discard padding (the observed
+    # Opus source was 48 samples short). Rebase, pad and trim the final master
+    # on the output sample clock so validation and A/V muxing are exact.
+    total_samples = max(1, int(round(total_sec * SAMPLE_RATE)))
+    filters.append(
+        f"{mix_inputs}amix=inputs={1 + len(vo_inputs)}:normalize=0,"
+        f"asetpts=PTS-STARTPTS,apad,"
+        f"atrim=end_sample={total_samples}[mix]")
 
     cmd = ["ffmpeg", "-y", "-v", "error", "-hide_banner"]
     for path in inputs:
         cmd += ["-i", str(path)]
     cmd += ["-filter_complex", ";".join(filters),
-            "-map", "[mix]", "-t", f"{total_sec:.6f}",
+            "-map", "[mix]",
             "-c:a", "pcm_f32le", "-ar", str(SAMPLE_RATE), str(out_raw)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0 or not out_raw.is_file():
