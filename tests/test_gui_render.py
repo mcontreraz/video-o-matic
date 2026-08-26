@@ -116,8 +116,9 @@ class TestGuiRenderWiring(unittest.TestCase):
         self.assertTrue(window._render_btn.isEnabled())
         window._worker.shutdown()
 
-    def test_render_worker_produces_dual_mp4(self):
-        # T044 product acceptance: ingesta → Automix & Render → 2 MP4s.
+    def test_render_worker_produces_single_16_9_mp4(self):
+        # T044/T053 product acceptance: ingesta → Automix & Render → ONE 16:9
+        # MP4 (the tiktok 9:16 output was removed per product request).
         from videoomatic.gui_impl import RenderWorker
 
         proj = _project(self.c124, self.c128)
@@ -129,15 +130,15 @@ class TestGuiRenderWiring(unittest.TestCase):
         worker.finished_ok.connect(lambda r: result_holder.setdefault("r", r))
         worker.failed.connect(lambda e: result_holder.setdefault("e", e))
         worker.start()
-        # Full 1080p dual-format render with N-track retiming takes ~65s on
-        # a fast host; allow generous headroom for slower CI runners.
+        # Full 1080p render with N-track retiming takes ~65s on a fast host;
+        # allow generous headroom for slower CI runners.
         ok = wait_for(lambda: "r" in result_holder or "e" in result_holder,
                       timeout=180)
         worker.wait()
         self.assertTrue(ok, f"render never finished: {result_holder}")
         self.assertNotIn("e", result_holder)
         result = result_holder["r"]
-        self.assertEqual(len(result.outputs), 2)
+        self.assertEqual(len(result.outputs), 1)          # single 16:9
         for mp4 in result.outputs:
             self.assertGreater(Path(mp4).stat().st_size, 0)
             probe = subprocess.run(
@@ -146,6 +147,12 @@ class TestGuiRenderWiring(unittest.TestCase):
                 capture_output=True, text=True)
             self.assertIn("h264", probe.stdout)
             self.assertIn("aac", probe.stdout)
+        dims = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=width,height", "-of", "csv=p=0", result.outputs[0]],
+            capture_output=True, text=True)
+        self.assertIn("1920", dims.stdout)
+        self.assertIn("1080", dims.stdout)
         self.assertTrue(progress)
         self.assertAlmostEqual(progress[-1], 100.0, delta=0.5)
 

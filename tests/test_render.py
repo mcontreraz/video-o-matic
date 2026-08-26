@@ -287,14 +287,14 @@ class TestCliRender(unittest.TestCase):
 
         class Args:
             project_json = str(self.dir / "project.json")
-            formats = ["youtube", "tiktok"]
+            formats = ["youtube"]
             output_dir = str(self.dir / "cli-out")
             cache_dir = str(self.dir / "cache")
 
         result = _cmd_render(Args())
         self.assertEqual(result, EXIT_OK)
         outs = list((self.dir / "cli-out").glob("*.mp4"))
-        self.assertEqual(len(outs), 2)
+        self.assertEqual(len(outs), 1)                # T053: single 16:9
         self.assertTrue(all(p.stat().st_size > 0 for p in outs))
 
 

@@ -19,7 +19,7 @@ Engine work follows SDD (Spec-Driven Development): see
 ## Status
 
 Engine gate reached: ingest → automatic selection (ADR-0004) → N-track automix
-plan (ADR-0008) → preview == render → dual-format MP4 (16:9 + 9:16).
+plan (ADR-0008) → preview == render → one 16:9 MP4 (T053).
 
 | Module | Phase | Status |
 |---|---|---|
@@ -48,7 +48,7 @@ python -m videoomatic doctor                       # hardware / render capabilit
 python -m videoomatic validate project.json      # semantics + ffprobe sources
 python -m videoomatic analyze video/scene1.mp4   # inspect one source track (BPM, beats, loudness)
 python -m videoomatic plan project.json          # analyze N tracks + automix plan
-python -m videoomatic render project.json        # N-track automix → youtube + tiktok MP4
+python -m videoomatic render project.json        # N-track automix → 16:9 MP4
 python -m videoomatic gui                        # PySide6 desktop (Phase I)
 ```
 

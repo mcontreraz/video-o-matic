@@ -56,15 +56,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("project_json")
     p_plan.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
-    p_render = sub.add_parser("render", help="render a project to MP4 (youtube 16:9 + tiktok 9:16)")
+    p_render = sub.add_parser("render", help="render a project to a 16:9 MP4")
     p_render.add_argument("project_json")
-    p_render.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+    p_render.add_argument("--formats", nargs="+", default=["youtube"])
     p_render.add_argument("--output-dir", help="destination directory (default: project dir)")
     p_render.add_argument("--cache-dir", help="directory for per-source analysis cache")
 
     p_batch = sub.add_parser("batch", help="render several projects (pending Phase 7)")
     p_batch.add_argument("projects", nargs="+")
-    p_batch.add_argument("--formats", nargs="+", default=["youtube", "tiktok"])
+    p_batch.add_argument("--formats", nargs="+", default=["youtube"])
     p_batch.add_argument("--output-dir")
 
     sub.add_parser("gui", help="launch the PySide6 desktop GUI (Phase 2, ADR-0002)")

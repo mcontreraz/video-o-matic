@@ -158,7 +158,7 @@ ruta Director que usará el render).
 - [x] T043 [MVP] RenderWorker con progreso/cancelación responsiva, estado de error y
   acción abrir carpeta de salida; cola acotada según ADR-0001/0002 (necesita T033)
 - [x] T044 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
-  ingesta→preview→render dual (SC-E27)
+  ingesta→preview→render (SC-E27; T053: salida única 16:9)
 - [x] T045 Preview transport: Play/Pause/Stop sobre el plan real (T040/T042) —
   playhead animado por wall-clock (QTimer ≈30 Hz), frames decodificados
   off-thread a lo sumo uno en vuelo (generation guard), pause congela el frame,
@@ -187,6 +187,10 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T053 Salida única 16:9 (pedido del usuario: "no quiero tiktok, solo un video
+  en formato 16:9"): el render por default genera UN solo MP4 1920×1080; se quita
+  el perfil tiktok 9:16 del default (config/CLI/GUI); el perfil sigue disponible
+  solo vía lista explícita de profiles
 - [x] T051 Video completo por default + duración por clip: al agregar un video el
   clip usa la DURACIÓN COMPLETA de la fuente (cambio de producto sobre el tope de
   5s de ADR-0007 — pedido del usuario "toma el video completo"); nuevo control
