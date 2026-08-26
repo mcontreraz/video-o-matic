@@ -29,6 +29,12 @@
   2026-08-26): clips default to the FULL source duration and each clip has a
   per-clip duration control; the `shot_duration` helper keeps the historical
   ADR-0007 policy for unprobeable fallbacks.
+- **Render cadence/performance**: T058 (2026-08-26) removes the CPU-heavy
+  optical-flow “Smooth motion (60 fps)” mode. Export preserves the uniform
+  source cadence from T056 and the persistent final-render decoder requests
+  the platform hwaccel (VideoToolbox on macOS), retrying in software if
+  initialization fails before the first frame. Interactive preview remains
+  software-decoded for predictable scrub and teardown.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

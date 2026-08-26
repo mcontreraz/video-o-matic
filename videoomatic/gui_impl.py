@@ -131,18 +131,6 @@ def effective_fps(project, fallback: int = 30) -> int:
     return int(fallback)
 
 
-SMOOTH_MOTION_FPS = 60   # T057: interpolate low-fps sources up to this
-
-
-def smooth_output_fps(source_fps: int, target: int = SMOOTH_MOTION_FPS) -> int:
-    """T057: output cadence with motion interpolation (minterpolate).
-
-    Low-fps sources (e.g. 24) are interpolated up to `target` so the rendered
-    video is genuinely fluid; already-fast sources keep their rate.
-    """
-    return max(int(source_fps), int(target))
-
-
 class TimelineWidget(QWidget):
     """Sequence preview painted from the real `Plan` (T039).
 
@@ -760,14 +748,12 @@ class RenderWorker(QThread):
     cancelled = Signal()
 
     def __init__(self, project: Project, profiles: list | None = None,
-                 out_dir: str | None = None, ranges: tuple = (),
-                 smooth: bool = True):
+                 out_dir: str | None = None, ranges: tuple = ()):
         super().__init__()
         self._project = project
         self._profiles = profiles
         self._out_dir = out_dir
         self._ranges = tuple(ranges)        # P001b: selected highlights
-        self._smooth = smooth               # T057: interpolate low-fps
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -792,22 +778,14 @@ class RenderWorker(QThread):
                 # ADR-0008 requires ≥2 musical sources for the tempo grid; a
                 # single-source render still works (time-based, no retiming).
                 analyses = ()
-            # T056/T057: render cadence — uniform at the source fps, or
-            # interpolated up to 60fps (minterpolate) for genuinely fluid
-            # motion when smooth motion is enabled.
-            src_fps = effective_fps(self._project, profiles[0].fps)
-            if self._smooth:
-                render_fps = smooth_output_fps(src_fps)
-                smooth_fps = render_fps if src_fps < render_fps else None
-            else:
-                render_fps = src_fps
-                smooth_fps = None
+            # T058: preserve the source cadence. Artificial 60fps optical-flow
+            # interpolation was CPU-bound and made 1080p renders impractical.
+            render_fps = effective_fps(self._project, profiles[0].fps)
             mix_plan = plan_mix(self._project, analyses,
                                 ranges=self._ranges,   # P001b: highlights
                                 fps=render_fps)
             result = director.render(
                 out_dir, profiles=profiles, mix_plan=mix_plan,
-                smooth_fps=smooth_fps,
                 cancel_event=self._cancel,
                 on_progress=lambda ev: self.progress.emit(
                     ev.progress if ev.progress is not None else 0.0))
@@ -1809,14 +1787,6 @@ class MainWindow(QMainWindow):
         self._sync_check.toggled.connect(self._on_change)
         controls_layout.addWidget(self._sync_check)
 
-        # T057: interpolate low-fps sources to 60fps (slower render, fluid).
-        self._smooth_check = QCheckBox("Smooth motion (60 fps)")
-        self._smooth_check.setChecked(True)
-        self._smooth_check.setToolTip(
-            "Interpolate low-fps sources (e.g. 24fps) to 60fps for genuinely "
-            "fluid motion — the render takes longer")
-        controls_layout.addWidget(self._smooth_check)
-
         self._transition_kind = QComboBox()
         self._transition_kind.addItems(MVP_TRANSITIONS)
         self._transition_kind.currentIndexChanged.connect(
@@ -1961,8 +1931,7 @@ class MainWindow(QMainWindow):
         if self._render_worker is not None and self._render_worker.isRunning():
             return                      # a render is already active
         self._render_worker = RenderWorker(project, out_dir=out_dir,
-                                           ranges=self._selected_ranges,
-                                           smooth=self._smooth_check.isChecked())
+                                           ranges=self._selected_ranges)
         self._render_worker.progress.connect(self._on_render_progress)
         self._render_worker.finished_ok.connect(self._on_render_done)
         self._render_worker.failed.connect(self._on_render_failed)

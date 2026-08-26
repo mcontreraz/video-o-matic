@@ -192,6 +192,11 @@ ruta Director que usará el render).
   `minterpolate` (mi_mode=mci, motion-compensated) → frames intermedios reales
   → 24fps se ve genuinamente fluido a 60fps (0.4× real-time aprox; OFF vuelve a
   cadencia uniforme rápida). El preview sigue a la fps nativa (interactivo)
+- [x] T058 Retirar Smooth motion y acelerar render en Mac: se elimina el control
+  y `minterpolate`; el output conserva la cadencia nativa uniforme de T056. El
+  decoder persistente del render usa el hwaccel detectado (`videotoolbox` en
+  macOS) con fallback a software si falla antes del primer frame; el preview
+  interactivo permanece software-only para cierre y scrub predecibles
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente
