@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenuBar, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-    QSplitter, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -1430,30 +1430,32 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(2)
-        split = QSplitter(Qt.Vertical)
-        split.addWidget(self._build_editor_panel())
-        split.addWidget(self._build_timeline_panel())
-        split.setSizes([300, 500])
-        root.addWidget(split)
+        # ADR-0002 (amendment, 2026-08-25): stable two-column workspace — left
+        # editor tabs (Controls/Videos), right persistent preview with
+        # transport + timeline. The preview must stay visible while either tab
+        # is used and switching tabs never resizes/recreates it.
+        self._main_split = QSplitter(Qt.Horizontal)
+        self._main_split.addWidget(self._build_left_tabs())
+        self._main_split.addWidget(self._build_preview_workspace())
+        self._main_split.setSizes([360, 900])
+        self._main_split.setStretchFactor(0, 0)
+        self._main_split.setStretchFactor(1, 1)
+        root.addWidget(self._main_split)
         self.setCentralWidget(central)
 
-    def _build_editor_panel(self) -> QWidget:
-        container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+    def _build_left_tabs(self) -> QWidget:
+        """ADR-0002 left column: Controls / Videos tabs."""
+        tabs = QTabWidget()
+        tabs.setObjectName("panel")
+        self._tabs = tabs
 
-        # ---- project info + clips -------------------------------------- #
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        self._name_edit = QLineEdit("untitled")
-        self._name_edit.textChanged.connect(self._on_change)
-        left_layout.addLayout(self._field_row("Project name", self._name_edit))
-
+        # ---- Videos tab ------------------------------------------------ #
+        videos = QWidget()
+        videos_layout = QVBoxLayout(videos)
+        videos_layout.setContentsMargins(8, 8, 8, 8)
         self._clips = QListWidget()
         self._clips.setSelectionMode(QListWidget.SingleSelection)
-        left_layout.addWidget(self._clips, 1)
+        videos_layout.addWidget(self._clips, 1)
         row = QHBoxLayout()
         add_btn = QPushButton("+ Add videos…")
         add_btn.clicked.connect(self._pick_clips)
@@ -1467,20 +1469,120 @@ class MainWindow(QMainWindow):
         down_btn = QPushButton("↓")
         down_btn.clicked.connect(lambda: self._move_selected(1))
         row.addWidget(down_btn)
-        left_layout.addLayout(row)
-        layout.addWidget(left, 2)
+        videos_layout.addLayout(row)
+        tabs.addTab(videos, "Videos")
 
-        # ---- transition + overlay --------------------------------------- #
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 4, 8, 4)
+        # ---- Controls tab ---------------------------------------------- #
+        controls = QWidget()
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(8, 8, 8, 8)
+        self._name_edit = QLineEdit("untitled")
+        self._name_edit.textChanged.connect(self._on_change)
+        controls_layout.addLayout(
+            self._field_row("Project name", self._name_edit))
+
+        self._sync_check = QCheckBox("automix using source beats")
+        self._sync_check.toggled.connect(self._on_change)
+        controls_layout.addWidget(self._sync_check)
+
+        self._transition_kind = QComboBox()
+        self._transition_kind.addItems(MVP_TRANSITIONS)
+        self._transition_kind.currentIndexChanged.connect(
+            self._on_transition_changed)
+        controls_layout.addLayout(
+            self._field_row("Transition", self._transition_kind))
+        self._post_mvp_note = QLabel("")
+        self._post_mvp_note.setWordWrap(True)
+        self._post_mvp_note.setStyleSheet("color: #ffb786;")
+        controls_layout.addWidget(self._post_mvp_note)
+        self._transition_dur = QDoubleSpinBox()
+        self._transition_dur.setRange(0.0, 30.0)
+        self._transition_dur.setSingleStep(0.1)
+        self._transition_dur.setValue(0.5)
+        self._transition_dur.valueChanged.connect(self._on_change)
+        controls_layout.addLayout(
+            self._field_row("Transition duration (s)", self._transition_dur))
+
+        self._text_edit = QLineEdit()
+        self._text_edit.setPlaceholderText("title / text overlay (optional)")
+        self._text_edit.textChanged.connect(self._on_change)
+        controls_layout.addLayout(
+            self._field_row("Text overlay", self._text_edit))
+        controls_layout.addWidget(self._label(
+            "Drag the text directly on the preview to position it (WYSIWYG)"))
+
+        # ---- floating PNG overlays (T047, ADR-0006) ------------------ #
+        controls_layout.addWidget(self._label("Image overlays (PNG)"))
+        self._images_list = QListWidget()
+        self._images_list.setMaximumHeight(96)
+        self._images_list.setToolTip(
+            "Select an image to move it on the preview; drag its "
+            "bottom-right handle to resize (aspect kept)")
+        self._images_list.currentRowChanged.connect(self._on_image_row_selected)
+        controls_layout.addWidget(self._images_list)
+        images_row = QHBoxLayout()
+        add_image_btn = QPushButton("+ Add image…")
+        add_image_btn.clicked.connect(self._pick_image)
+        remove_image_btn = QPushButton("− Remove image")
+        remove_image_btn.clicked.connect(self._remove_selected_image)
+        images_row.addWidget(add_image_btn)
+        images_row.addWidget(remove_image_btn)
+        controls_layout.addLayout(images_row)
+
+        fades = QHBoxLayout()
+        self._fade_in = QDoubleSpinBox()
+        self._fade_in.setRange(0.0, 60.0)
+        self._fade_in.setSingleStep(0.1)
+        self._fade_in.valueChanged.connect(self._on_change)
+        fades.addWidget(self._label("fade-in"))
+        fades.addWidget(self._fade_in)
+        self._fade_out = QDoubleSpinBox()
+        self._fade_out.setRange(0.0, 60.0)
+        self._fade_out.setSingleStep(0.1)
+        self._fade_out.valueChanged.connect(self._on_change)
+        fades.addWidget(self._label("fade-out"))
+        fades.addWidget(self._fade_out)
+        controls_layout.addLayout(fades)
+
+        self._render_btn = QPushButton("Automix & Render")
+        self._render_btn.setEnabled(False)
+        self._render_btn.setToolTip(
+            "Render the N-track automix to youtube + tiktok MP4")
+        self._render_btn.clicked.connect(self._start_render)
+        controls_layout.addWidget(self._render_btn)
+
+        self._render_progress = QProgressBar()
+        self._render_progress.setVisible(False)
+        self._render_progress.setRange(0, 100)
+        controls_layout.addWidget(self._render_progress)
+
+        self._render_cancel_btn = QPushButton("Cancel render")
+        self._render_cancel_btn.setEnabled(False)
+        self._render_cancel_btn.clicked.connect(self._cancel_render)
+        controls_layout.addWidget(self._render_cancel_btn)
+
+        self._render_open_btn = QPushButton("Open output folder")
+        self._render_open_btn.setEnabled(False)
+        self._render_open_btn.clicked.connect(self._open_output_folder)
+        controls_layout.addWidget(self._render_open_btn)
+
+        controls_layout.addStretch(1)
+        tabs.addTab(controls, "Controls")
+        return tabs
+
+    def _build_preview_workspace(self) -> QWidget:
+        """ADR-0002 right column: preview + transport + timeline together."""
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
 
         # ---- master frame preview (T040) ------------------------------ #
         preview_header = QLabel("Master preview (16:9, WYSIWYG)")
         preview_header.setObjectName("trackHeader")
-        right_layout.addWidget(preview_header)
+        layout.addWidget(preview_header)
         self._preview = MasterPreview()
-        right_layout.addWidget(self._preview, 1)
+        layout.addWidget(self._preview, 2)
 
         # ---- preview transport (T045) -------------------------------- #
         transport = QHBoxLayout()
@@ -1503,94 +1605,10 @@ class MainWindow(QMainWindow):
         transport.addWidget(self._stop_btn)
         transport.addStretch(1)
         transport.addWidget(self._transport_time)
-        right_layout.addLayout(transport)
+        layout.addLayout(transport)
 
-        self._sync_check = QCheckBox("automix using source beats")
-        self._sync_check.toggled.connect(self._on_change)
-        right_layout.addWidget(self._sync_check)
-
-        self._transition_kind = QComboBox()
-        self._transition_kind.addItems(MVP_TRANSITIONS)
-        self._transition_kind.currentIndexChanged.connect(
-            self._on_transition_changed)
-        right_layout.addLayout(
-            self._field_row("Transition", self._transition_kind))
-        self._post_mvp_note = QLabel("")
-        self._post_mvp_note.setWordWrap(True)
-        self._post_mvp_note.setStyleSheet("color: #ffb786;")
-        right_layout.addWidget(self._post_mvp_note)
-        self._transition_dur = QDoubleSpinBox()
-        self._transition_dur.setRange(0.0, 30.0)
-        self._transition_dur.setSingleStep(0.1)
-        self._transition_dur.setValue(0.5)
-        self._transition_dur.valueChanged.connect(self._on_change)
-        right_layout.addLayout(
-            self._field_row("Transition duration (s)", self._transition_dur))
-
-        self._text_edit = QLineEdit()
-        self._text_edit.setPlaceholderText("title / text overlay (optional)")
-        self._text_edit.textChanged.connect(self._on_change)
-        right_layout.addLayout(self._field_row("Text overlay", self._text_edit))
-        right_layout.addWidget(self._label(
-            "Drag the text directly on the preview to position it (WYSIWYG)"))
-
-        # ---- floating PNG overlays (T047, ADR-0006) ------------------ #
-        right_layout.addWidget(self._label("Image overlays (PNG)"))
-        self._images_list = QListWidget()
-        self._images_list.setMaximumHeight(96)
-        self._images_list.setToolTip(
-            "Select an image to move it on the preview; drag its "
-            "bottom-right handle to resize (aspect kept)")
-        self._images_list.currentRowChanged.connect(self._on_image_row_selected)
-        right_layout.addWidget(self._images_list)
-        images_row = QHBoxLayout()
-        add_image_btn = QPushButton("+ Add image…")
-        add_image_btn.clicked.connect(self._pick_image)
-        remove_image_btn = QPushButton("− Remove image")
-        remove_image_btn.clicked.connect(self._remove_selected_image)
-        images_row.addWidget(add_image_btn)
-        images_row.addWidget(remove_image_btn)
-        right_layout.addLayout(images_row)
-
-        fades = QHBoxLayout()
-        self._fade_in = QDoubleSpinBox()
-        self._fade_in.setRange(0.0, 60.0)
-        self._fade_in.setSingleStep(0.1)
-        self._fade_in.valueChanged.connect(self._on_change)
-        fades.addWidget(self._label("fade-in"))
-        fades.addWidget(self._fade_in)
-        self._fade_out = QDoubleSpinBox()
-        self._fade_out.setRange(0.0, 60.0)
-        self._fade_out.setSingleStep(0.1)
-        self._fade_out.valueChanged.connect(self._on_change)
-        fades.addWidget(self._label("fade-out"))
-        fades.addWidget(self._fade_out)
-        right_layout.addLayout(fades)
-
-        self._render_btn = QPushButton("Automix & Render")
-        self._render_btn.setEnabled(False)
-        self._render_btn.setToolTip(
-            "Render the N-track automix to youtube + tiktok MP4")
-        self._render_btn.clicked.connect(self._start_render)
-        right_layout.addWidget(self._render_btn)
-
-        self._render_progress = QProgressBar()
-        self._render_progress.setVisible(False)
-        self._render_progress.setRange(0, 100)
-        right_layout.addWidget(self._render_progress)
-
-        self._render_cancel_btn = QPushButton("Cancel render")
-        self._render_cancel_btn.setEnabled(False)
-        self._render_cancel_btn.clicked.connect(self._cancel_render)
-        right_layout.addWidget(self._render_cancel_btn)
-
-        self._render_open_btn = QPushButton("Open output folder")
-        self._render_open_btn.setEnabled(False)
-        self._render_open_btn.clicked.connect(self._open_output_folder)
-        right_layout.addWidget(self._render_open_btn)
-
-        right_layout.addStretch(1)
-        layout.addWidget(right, 3)
+        # Timeline lives with the preview (ADR-0002 amendment).
+        layout.addWidget(self._build_timeline_panel(), 1)
         return container
 
     # ------------------------------------------------------------------ #

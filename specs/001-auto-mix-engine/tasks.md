@@ -187,6 +187,12 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T049 Layout de dos columnas (enmienda ADR-0002): splitter horizontal —
+  izquierda con tabs **Controls** (nombre, sync BPM, transición, texto,
+  imágenes PNG, fades, render/progreso/cancelar/abrir) y **Videos** (lista +
+  add/remove/reorder); derecha con el **master preview persistente + transporte
+  + timeline juntos** (el preview no se mueve al cambiar de tab); el shell
+  apilado vertical anterior queda reemplazado
 
 ## Dependencies & Execution Order
 

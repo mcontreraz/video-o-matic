@@ -108,6 +108,30 @@ class TestGuiShell(unittest.TestCase):
             cwd=Path(__file__).resolve().parent.parent)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_two_column_layout_adr0002(self):
+        # ADR-0002 (amendment, 2026-08-25): stable two-column workspace —
+        # left Controls/Videos tabs, right persistent preview + transport +
+        # timeline; switching tabs must not move the preview.
+        from PySide6.QtCore import Qt
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self.assertEqual(window._main_split.orientation(),
+                         Qt.Orientation.Horizontal)
+        tabs = window._tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["Videos", "Controls"])
+        right = window._main_split.widget(1)
+        self.assertIs(right.findChild(type(window._preview)), window._preview)
+        self.assertIs(right.findChild(type(window.timeline)), window.timeline)
+        left = window._main_split.widget(0)
+        lists = left.findChildren(type(window._clips))
+        self.assertIn(window._clips, lists)          # Videos tab
+        self.assertIn(window._images_list, lists)    # Controls tab
+        self.assertIsNone(left.findChild(type(window._preview)))
+        window._worker.shutdown()
+
     def test_empty_project_plan_preview(self):
         window = self._window(None)
         self.assertIsNotNone(window.timeline.plan)
