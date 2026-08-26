@@ -176,8 +176,8 @@ declararse aplicado.
 
 - [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
 - [ ] P002 Fade-to-black, wipe y slide
-- [ ] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
-- [ ] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —
+- [x] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
+- [x] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —
   extraído del viejo T019, asignado a P003
 - [ ] P004 Mejoras de backend/quality sobre el beatmatch constante ya obligatorio
 - [ ] P005 Tempo variable con `TempoMatchPlan` y Pedalboard/Rubber Band license-gated

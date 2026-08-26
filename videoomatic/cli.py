@@ -183,6 +183,13 @@ def _cmd_analyze(args) -> int:
         print(f"loudness: {lufs} integrated / {peak} true peak")
         print(f"audible: {analysis.audible_start_sec:.2f}s → {analysis.audible_end_sec:.2f}s")
         print(f"waveform: {len(analysis.waveform)} points")
+        key = (f"{analysis.key.tonic} {analysis.key.mode}"
+               f" (conf {analysis.key.confidence:.2f})"
+               if analysis.key.tonic else "n/a")
+        print(f"key: {key}")
+        print(f"onsets: {len(analysis.onsets_sec)}  "
+              f"phrases: {len(analysis.phrase_boundaries_sec)}  "
+              f"downbeats: {len(analysis.downbeats_sec)}")
         print(f"backend: {analysis.backend} {analysis.backend_version}")
     return EXIT_OK
 
