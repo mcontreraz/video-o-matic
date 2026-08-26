@@ -178,8 +178,13 @@ class Director:
     # Planning (implemented)
     # ------------------------------------------------------------------ #
     def plan(self, beat_info: BeatInfo | None = None,
-             ranges: Sequence | None = None) -> Plan:
+             ranges: Sequence | None = None,
+             fps: int | None = None) -> Plan:
         """Compute the cut timeline, snapping to beats when configured.
+
+        `fps` (T056): the output cadence — defaults to the profile's fps; the
+        GUI/RenderWorker pass the source fps (e.g. 24) so a 24fps source plays
+        with a uniform cadence instead of a 3:2 pulldown into 30fps.
 
         Sequential timeline (FR-E04, hallazgo #1): cuts abut and **total always
         equals the sum of the source durations**. BPM snapping may move a cut
@@ -237,7 +242,7 @@ class Director:
             fade_out_sec=project.fade_out_sec,
             wipe_direction=getattr(project.transition, "wipe_direction",
                                    "left-right"),
-            fps=self.profile.fps,
+            fps=int(fps or self.profile.fps),
         )
         self._cached_plan = plan
         return plan

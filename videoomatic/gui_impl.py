@@ -110,6 +110,27 @@ def initial_clip_duration(media_duration: float | None) -> float:
     return float(media_duration)
 
 
+def effective_fps(project, fallback: int = 30) -> int:
+    """T056: the output cadence follows the source fps when consistent.
+
+    A 24fps source rendered into a 30fps container gets a 3:2 pulldown with
+    irregular hold times — perceived as micro-freezes. When every source
+    shares one frame rate, plan/render/preview use it so each frame is held
+    uniformly (absolute smoothness); mixed or unknown sources fall back to the
+    profile cadence.
+    """
+    from .trimmer import probe  # lazy: AGENTS.md import rule
+
+    rates = set()
+    for clip in getattr(project, "sources", ()) or ():
+        info = probe(clip.source_path)
+        if info is not None and info.fps > 0:
+            rates.add(round(info.fps))
+    if len(rates) == 1:
+        return int(rates.pop())
+    return int(fallback)
+
+
 class TimelineWidget(QWidget):
     """Sequence preview painted from the real `Plan` (T039).
 
@@ -534,7 +555,8 @@ class MediaWorker(QThread):
 
     def submit_frame(self, generation: int, project_dict: dict,
                      playhead: float, beats: tuple, bpm: float | None,
-                     exact: bool = False, ranges: tuple = ()):
+                     exact: bool = False, ranges: tuple = (),
+                     fps: int | None = None):
         # T046: `exact` decodes (scrub/pause/stop) use the accurate per-frame
         # path; playback ticks use the persistent ffmpeg pipe (ADR-0002).
         # P001b: `ranges` keep the preview plan == the selected highlights.
@@ -543,7 +565,7 @@ class MediaWorker(QThread):
         self._frame_jobs.put({"kind": "frame", "generation": generation,
                               "project_dict": project_dict, "playhead": playhead,
                               "beats": beats, "bpm": bpm, "exact": exact,
-                              "ranges": tuple(ranges)})
+                              "ranges": tuple(ranges), "fps": fps})
 
     def request_shutdown(self):
         self._stop.set()
@@ -588,10 +610,12 @@ class MediaWorker(QThread):
                     try:
                         info = probe(job["path"])
                         media = info.duration_sec if info is not None else None
+                        fps = info.fps if info is not None else None
                     except Exception:  # worker boundary: unprobeable → fallback shot
                         media = None
+                        fps = None
                     self.probe_done.emit(
-                        (job["generation"], job["path"], media))
+                        (job["generation"], job["path"], media, fps))
                 elif job["kind"] == "frame":
                     # Master frame preview (T040/T042/T046): the SAME composition
                     # path the render uses — Director.preview_frame (resolve_segment
@@ -612,17 +636,19 @@ class MediaWorker(QThread):
                         beat_info = (BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
                                               downbeats_sec=())
                                      if beats else None)
+                        plan_fps = int(job.get("fps") or profile.fps)
                         plan = director.plan(beat_info,
-                                             ranges=job.get("ranges", ()))
+                                             ranges=job.get("ranges", ()),
+                                             fps=plan_fps)
                         director._cached_plan = plan
                         decoder = None
                         if not job.get("exact"):
                             if self._preview_decoders is None:
                                 from .preview import PreviewDecoderCache
-                                # T055: normalize to the plan fps so a 24fps
-                                # source plays smoothly on the 30fps timeline.
+                                # T055/T056: normalize to the plan fps so a
+                                # 24fps source plays with a uniform cadence.
                                 self._preview_decoders = PreviewDecoderCache(
-                                    scale=PREVIEW_SCALE, fps=profile.fps)
+                                    scale=PREVIEW_SCALE, fps=plan_fps)
                             decoder = self._preview_decoders
                         # T050: the preview composes at half resolution (with a
                         # matching font scale) so playback stays fluid; the
@@ -746,10 +772,18 @@ class RenderWorker(QThread):
             from .analysis import analyze_sources
             from .mix_planner import plan_mix
 
-            analyses = analyze_sources(self._project)
+            try:
+                analyses = analyze_sources(self._project)
+            except ValueError:
+                # ADR-0008 requires ≥2 musical sources for the tempo grid; a
+                # single-source render still works (time-based, no retiming).
+                analyses = ()
+            # T056: render at the source cadence when consistent (24fps
+            # source → uniform 24fps output, no 3:2 pulldown judder).
+            fps = effective_fps(self._project, profiles[0].fps)
             mix_plan = plan_mix(self._project, analyses,
                                 ranges=self._ranges,   # P001b: highlights
-                                fps=profiles[0].fps)
+                                fps=fps)
             result = director.render(
                 out_dir, profiles=profiles, mix_plan=mix_plan,
                 cancel_event=self._cancel,
@@ -802,6 +836,8 @@ class MainWindow(QMainWindow):
         self._audio_ok = False
         self._audio_path: str | None = None
         self._preview_images: tuple = ()    # T047: overlays for preview chrome
+        self._source_fps: dict = {}         # path -> fps (T056)
+        self._plan_fps = 30                 # output cadence (source fps)
         self._selected_ranges: tuple = ()   # P001b: ADR-0004 highlights
         self._candidate_indices: list[int] = []
         self._selection_generation = 0
@@ -939,12 +975,16 @@ class MainWindow(QMainWindow):
         beats = self._beats if analysis_current else ()
         bpm = self._bpm if analysis_current else None
         profile = profile_by_name(DEFAULT_PROFILE)
+        # T056: output cadence follows the source fps when consistent (24fps
+        # source → uniform 24fps timeline, no 3:2 pulldown judder).
+        rates = {round(f) for f in self._source_fps.values() if f and f > 0}
+        self._plan_fps = int(rates.pop()) if len(rates) == 1 else profile.fps
         try:
             plan = Director(project, profile).plan(
                 BeatInfo(bpm=bpm or 0.0, beats_sec=beats,
                          downbeats_sec=())
                 if (project.sync_to_bpm and beats) else None,
-                ranges=self._selected_ranges)
+                ranges=self._selected_ranges, fps=self._plan_fps)
         except (ValidationError, ValueError) as exc:
             message = f"cannot build sequence plan: {exc}"
             self.statusBar().showMessage(message, 8000)
@@ -1050,9 +1090,14 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     def _on_probe_result(self, payload):
-        generation, path, media = payload
+        generation, path, media, *extra = payload   # T056: extra[0] = fps
         if generation != self._project_generation or self._closing:
             return
+        fps = extra[0] if extra else None
+        if fps and fps > 0:
+            self._source_fps[path] = float(fps)
+        else:
+            self._source_fps.pop(path, None)
         clip = ClipConfig(source_path=path,
                           duration_sec=initial_clip_duration(media))
         self._clips.addItem(self._clips_model_item(clip))
@@ -1148,7 +1193,7 @@ class MainWindow(QMainWindow):
         self._worker.submit_frame(
             self._frame_generation, project_to_dict(project),
             self._playhead, self._beats, self._bpm, exact=exact,
-            ranges=self._selected_ranges)
+            ranges=self._selected_ranges, fps=self._plan_fps)
 
     def _on_frame_result(self, payload):
         generation, frame, error = payload
@@ -1278,6 +1323,10 @@ class MainWindow(QMainWindow):
             return
         self._playing = True
         self._last_tick_mono = time.monotonic()
+        # T056: the tick cadence follows the plan fps (24fps plan → 42ms),
+        # so requests and pipe frames stay 1:1 with a uniform hold time.
+        self._playback_timer.setInterval(
+            max(10, int(round(1000.0 / max(1, self._plan_fps)))))
         self._playback_timer.start()
         self._update_transport_buttons()
         self._refresh_frame()
@@ -1613,6 +1662,8 @@ class MainWindow(QMainWindow):
         self._selected_ranges = ()
         self._candidate_indices = []
         self._selection_generation += 1
+        self._source_fps = {}            # T056: re-probed for the new project
+        self._plan_fps = 30
         self._selection_dirty = True
         self._moment_btn.setEnabled(bool(self._clips.count()))
         # Automix & Render needs at least one clip (T042).

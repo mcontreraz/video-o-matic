@@ -187,6 +187,12 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
+  rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
+  preview y render usan la fps de la fuente cuando es consistente
+  (effective_fps): 24fps -> output 24fps con cadencia uniforme. El timer de
+  playback sigue la fps del plan; el probe reporta la fps; RenderWorker acepta
+  fuente única (antes ADR-0008 exigía >=2 y un video solo fallaba)
 - [x] T055 Cadencia de frames fluida (preview y render): el decoder persistente
   normaliza a la fps objetivo (`-vf fps=N`, FR-E01) — sin eso, una fuente 24fps
   alimentando la timeline de 30fps reproducía en cámara lenta con tironeos y

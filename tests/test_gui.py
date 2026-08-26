@@ -193,6 +193,45 @@ class TestGuiShell(unittest.TestCase):
         self.assertEqual(shot_duration(None), 5.0)
         self.assertEqual(shot_duration(0.0), 5.0)
 
+    def test_effective_fps_follows_source_cadence(self):
+        # T056: consistent source fps drives the output cadence (24fps source
+        # → 24fps, no 3:2 pulldown); mixed/unknown fall back to the profile.
+        from videoomatic.gui_impl import effective_fps
+        from videoomatic.models import Project, TransitionConfig
+
+        def proj(*paths):
+            return Project(name="f", sources=[ClipConfig(source_path=str(p),
+                                                         duration_sec=5.0)
+                                              for p in paths],
+                           transition=TransitionConfig(kind="cut"),
+                           overlays=OverlayConfig(),
+                           voice_over=VoiceOverConfig())
+
+        a = make_dummy_media(self.dir, "fpsa.mp4")
+        b = make_dummy_media(self.dir, "fpsb.mp4")
+        # dummy files are unprobeable → fallback to the profile cadence
+        self.assertEqual(effective_fps(proj(a)), 30)
+        self.assertEqual(effective_fps(proj(a, b)), 30)
+        # the real 24fps fixture (created on demand in the fluidity test) is
+        # covered end-to-end by test_render_worker_cadence below.
+
+    def test_probe_result_carries_fps_and_plan_uses_it(self):
+        # T056: the probe reports the source fps; the editor plan runs at it.
+        from PySide6.QtCore import Qt
+
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        window._on_probe_result(
+            (window._project_generation, str(make_dummy_media(self.dir, "pf.mp4")),
+             10.0, 24.0))
+        self.assertEqual(window._source_fps.get(window._clips.item(0)
+                                                .data(Qt.UserRole).source_path),
+                         24.0)
+        self.assertEqual(window._plan_fps, 24)
+        self.assertEqual(window.timeline.plan.fps, 24)
+        window._worker.shutdown()
+
     def test_full_video_default_and_per_clip_duration(self):
         # T051: the editor defaults to the FULL source duration (the user asked
         # for the whole video, not the ADR-0007 5s sample), and each clip's
