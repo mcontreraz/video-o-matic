@@ -26,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from .models import ClipAnalysis, ClipConfig, ClipRegion, SelectedClipRange, ValidationError
 from .persistence import (
@@ -527,7 +527,7 @@ SELECTION_VERSION = "t004-2"
 W_VISUAL_ACTIVITY = 0.35
 W_SHARPNESS_EXPOSURE = 0.20
 W_SCENE_BOUNDARY = 0.15
-W_AUDIO_ACTIVITY = 0.15   # redistributed to visual activity (no audio envelope in MVP)
+W_AUDIO_ACTIVITY = 0.15   # P001a: fed by the musical-audio onset density (× audio_weight)
 W_TEMPORAL_STABILITY = 0.15
 
 EXCLUSION_DARK_RATIO = 0.9       # mean dark_ratio above this → hard exclusion
@@ -537,20 +537,29 @@ SHARPNESS_REF = 0.1              # laplacian variance considered sharp
 LOW_CONFIDENCE_RATIO = 0.25      # best confidence below this → fallback
 GRID_STEP_SEC = 1.0              # regular fallback grid step
 BOUNDARY_TOLERANCE_SEC = 0.3     # scene boundary within this of start → bonus
+ONSET_DENSITY_REF = 2.0          # onsets/sec considered fully musical (P001a)
+PHRASE_BOUNDARY_BONUS = 0.15     # phrase boundary inside the window (P001a)
 
 
 @dataclass(frozen=True)
 class SelectionConfig:
     """Candidate/scoring parameters (versioned). `duration_sec` is NOT part of
-    the config — the function argument is the single source of truth (P1 #1)."""
+    the config — the function argument is the single source of truth (P1 #1).
+
+    `audio_weight` (P001a): how much the musical-audio interest (onset density
+    from `AudioAnalysis.onsets_sec`, with a phrase-boundary bonus) contributes
+    to the candidate ranking. 0.0 = visual-only (legacy behavior).
+    """
 
     grid_step_sec: float = GRID_STEP_SEC
     boundary_tolerance_sec: float = BOUNDARY_TOLERANCE_SEC
+    audio_weight: float = 0.0
 
     def __post_init__(self) -> None:
         # P1 #3: an invalid config must never hang the automix.
         for name, value in (("grid_step_sec", self.grid_step_sec),
-                            ("boundary_tolerance_sec", self.boundary_tolerance_sec)):
+                            ("boundary_tolerance_sec", self.boundary_tolerance_sec),
+                            ("audio_weight", self.audio_weight)):
             if not math.isfinite(value) or value < 0:
                 raise ValidationError(f"SelectionConfig.{name} must be finite and >= 0")
         if self.grid_step_sec <= 0:
@@ -583,22 +592,25 @@ def _std(values: tuple[float, ...]) -> float:
 
 
 def _score_range(analysis: ClipAnalysis, config: SelectionConfig,
-                 start_sec: float, duration_sec: float
-                 ) -> tuple[float, float, float, float, float, tuple[str, ...]]:
+                 start_sec: float, duration_sec: float,
+                 audio=None
+                 ) -> tuple[float, float, float, float, float, float,
+                            tuple[str, ...]]:
     """Score one candidate range → normalized components (P1 review #6).
 
-    Returns (visual, sharp_expo, scene, stability, confidence, reasons) — the
-    weighted total is computed by the caller for ranking/score, so the
-    `ClipRegion` components keep their real semantics (P1 #2). Hard exclusions
-    are recorded in `reasons` and make the candidate ineligible in
-    `generate_candidates`, never just cheaper (P1 #4 PR #4).
+    Returns (visual, sharp_expo, scene, stability, audio, confidence, reasons)
+    — the weighted total is computed by the caller for ranking/score, so the
+    `ClipRegion` components keep their real semantics (P1 #2). `audio` is the
+    optional `AudioAnalysis` feeding the P001a musical-interest component.
+    Hard exclusions are recorded in `reasons` and make the candidate
+    ineligible in `generate_candidates`, never just cheaper (P1 #4 PR #4).
     """
     i0, i1 = _env_window(analysis, start_sec, duration_sec)
     motion = analysis.motion_envelope[i0:i1]
     dark = analysis.luminance_envelope[i0:i1]
     sharp = analysis.sharpness_envelope[i0:i1]
     if not motion:
-        return 0.0, 0.0, 0.0, 0.0, 0.0, ("empty envelope range",)
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ("empty envelope range",)
 
     mean_motion = _mean(motion)
     mean_dark = _mean(dark)
@@ -617,23 +629,60 @@ def _score_range(analysis: ClipAnalysis, config: SelectionConfig,
                        for b in analysis.scene_boundaries_sec) else 0.0
     # Temporal stability: quality persists, but a static image is not rewarded.
     stability = 0.0 if mean_motion < 1e-3 else max(0.0, 1.0 - _std(motion) / (mean_motion + 1e-9))
+    audio_score = _audio_interest(audio, start_sec, duration_sec)
 
     expected = round(duration_sec / analysis.sample_interval_sec) + 1
     coverage = min(1.0, len(motion) / max(1, expected))
     confidence = coverage * (0.8 if analysis.warnings else 1.0)
 
-    reasons.append(f"score={_weighted_total(visual, sharp_expo, scene, stability):.3f} "
-                   f"conf={confidence:.2f}")
-    return visual, sharp_expo, scene, stability, confidence, tuple(reasons)
+    reasons.append(
+        f"score={_weighted_total(visual, sharp_expo, scene, stability,
+                                 audio_score, config.audio_weight):.3f} "
+        f"conf={confidence:.2f}")
+    return (visual, sharp_expo, scene, stability, audio_score,
+            confidence, tuple(reasons))
 
 
 def _weighted_total(visual: float, sharp_expo: float, scene: float,
-                    stability: float) -> float:
-    """Weighted total used for ranking and SelectedClipRange.score."""
+                    stability: float, audio: float = 0.0,
+                    audio_weight: float = 0.0) -> float:
+    """Weighted total used for ranking and SelectedClipRange.score.
+
+    P001a: the musical-audio component contributes `W_AUDIO_ACTIVITY * audio`
+    when `audio_weight > 0` (config opt-in); otherwise the audio budget stays
+    redistributed to visual activity (legacy behavior).
+    """
+    if audio_weight > 0:
+        return (W_VISUAL_ACTIVITY * visual
+                + W_SHARPNESS_EXPOSURE * sharp_expo
+                + W_SCENE_BOUNDARY * scene
+                + W_TEMPORAL_STABILITY * stability
+                + W_AUDIO_ACTIVITY * audio * audio_weight)
     return ((W_VISUAL_ACTIVITY + W_AUDIO_ACTIVITY) * visual
             + W_SHARPNESS_EXPOSURE * sharp_expo
             + W_SCENE_BOUNDARY * scene
             + W_TEMPORAL_STABILITY * stability)
+
+
+def _audio_interest(audio, start_sec: float, duration_sec: float) -> float:
+    """Normalized musical-audio interest of a window (P001a).
+
+    Onset density (count / duration, scaled by `ONSET_DENSITY_REF`) plus a
+    small bonus when a phrase boundary falls inside the window. Pure and
+    deterministic over `AudioAnalysis.onsets_sec` / `phrase_boundaries_sec`.
+    """
+    if audio is None:
+        return 0.0
+    onsets = getattr(audio, "onsets_sec", ()) or ()
+    count = sum(1 for t in onsets if start_sec - 1e-6 <= t
+                <= start_sec + duration_sec + 1e-6)
+    density = count / duration_sec if duration_sec > 0 else 0.0
+    score = min(1.0, density / ONSET_DENSITY_REF)
+    phrases = getattr(audio, "phrase_boundaries_sec", ()) or ()
+    if any(start_sec - 1e-6 <= t <= start_sec + duration_sec + 1e-6
+           for t in phrases):
+        score = min(1.0, score + PHRASE_BOUNDARY_BONUS)
+    return score
 
 
 def _candidate_starts(analysis: ClipAnalysis, config: SelectionConfig,
@@ -671,16 +720,18 @@ def _candidate_starts(analysis: ClipAnalysis, config: SelectionConfig,
 
 
 def generate_candidates(analysis: ClipAnalysis, duration_sec: float, *,
-                        config: SelectionConfig | None = None) -> tuple[ClipRegion, ...]:
+                        config: SelectionConfig | None = None,
+                        audio=None) -> tuple[ClipRegion, ...]:
     """T004 contract: pure, ranked candidate regions (ADR-0004 §1, P1 #5).
 
     Separates observations → candidates → decision: this returns the ranked
     eligible `ClipRegion` candidates with **real component semantics**
-    (visual/stability/confidence — P1 review #6); the decision
+    (visual/audio/stability/confidence — P1 review #6); the decision
     (`SelectedClipRange`) is chosen from this ranking by `select_clip_range`,
     whose `candidate_index` references the position here (stable for a future
-    "choose another moment"). The weighted total is recomputed by the decision
-    layer via `_score_range` (P1 review #6).
+    "choose another moment"). `audio` (P001a) feeds the musical-interest
+    component when `SelectionConfig.audio_weight > 0`. The weighted total is
+    recomputed by the decision layer via `_score_range` (P1 review #6).
     """
     analysis.validate()  # P1 review #6: reject non-finite/implausible payloads
     if not math.isfinite(duration_sec) or duration_sec <= 0:
@@ -693,22 +744,24 @@ def generate_candidates(analysis: ClipAnalysis, duration_sec: float, *,
 
     ranked = []
     for start in _candidate_starts(analysis, config, duration_sec):
-        visual, sharp_expo, scene, stability, conf, reasons = _score_range(
-            analysis, config, start, duration_sec)
-        total = _weighted_total(visual, sharp_expo, scene, stability)
+        visual, sharp_expo, scene, stability, audio_score, conf, reasons = \
+            _score_range(analysis, config, start, duration_sec, audio)
+        total = _weighted_total(visual, sharp_expo, scene, stability,
+                                audio_score, config.audio_weight)
         ranked.append((total, conf, -start, start, reasons,
-                       visual, scene, stability))
+                       visual, audio_score, scene, stability))
     ranked.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
 
     regions: list[ClipRegion] = []
-    for total, conf, _, start, reasons, visual, scene, stability in ranked:
+    for (total, conf, _, start, reasons, visual, audio_score,
+         scene, stability) in ranked:
         if any(r.startswith("excluded") for r in reasons):
             continue  # P1 #2 (PR #4): hard exclusions make a candidate ineligible
         regions.append(ClipRegion(
             start_sec=round(start, 3),
             end_sec=round(start + duration_sec, 3),
             visual_score=round(visual, 4),
-            audio_score=0.0,
+            audio_score=round(audio_score, 4),
             stability_score=round(stability, 4),
             confidence=round(conf, 4),
             reasons=reasons,
@@ -733,12 +786,17 @@ def _earliest_usable(analysis: ClipAnalysis, duration_sec: float) -> float:
 def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
                       clip_index: int = 0,
                       config: SelectionConfig | None = None,
-                      strict: bool = False) -> SelectedClipRange:
+                      strict: bool = False,
+                      candidate_index: int = 0,
+                      audio=None) -> SelectedClipRange:
     """Choose the best eligible range of exactly `duration_sec` (ADR-0004 §4/§5).
 
     Decision layer over `generate_candidates` (P1 #5): picks the top ranked
     eligible region (`candidate_index` = position in the ranking) and reports
-    the **weighted total** as `score` (P1 review #6). Never shortens the
+    the **weighted total** as `score` (P1 review #6). `candidate_index > 0`
+    (P001a) selects the N-th ranked highlight — the "otro momento" contract;
+    `audio` feeds the musical-interest component when the config opts in.
+    Never shortens the
     requested duration (raises when the source cannot fit it). With no
     eligible candidate or low confidence, falls back per ADR-0004 §8 with a
     distinct reason; `strict` raises instead (P1 #2 PR #4: a hard exclusion can
@@ -755,27 +813,44 @@ def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
         raise ValidationError("clip_index must be >= 0")
     config = config or SelectionConfig()
 
-    regions = generate_candidates(analysis, duration_sec, config=config)
+    regions = generate_candidates(analysis, duration_sec, config=config,
+                                  audio=audio)
     if regions:
-        region = regions[0]
+        # P001a: `candidate_index` picks the N-th highlight ("otro momento");
+        # beyond the available candidates we fall back to the BEST one with an
+        # explicit reason instead of clamping to a worse highlight.
+        requested = max(int(candidate_index), 0)
+        if requested >= len(regions):
+            index = 0
+            beyond = (f"candidate #{requested} beyond ranking, using best",)
+        else:
+            index = requested
+            beyond = ()
+        region = regions[index]
         if region.confidence >= LOW_CONFIDENCE_RATIO:
-            visual, sharp_expo, scene, stability, conf, _ = _score_range(
-                analysis, config, region.start_sec, duration_sec)
+            visual, sharp_expo, scene, stability, audio_score, conf, _ = \
+                _score_range(analysis, config, region.start_sec, duration_sec,
+                             audio)
+            reasons = region.reasons + beyond
+            if index > 0 and not beyond:
+                reasons = reasons + (f"candidate #{index} (otro momento)",)
             return SelectedClipRange(
                 clip_index=clip_index,
                 start_sec=region.start_sec,
                 duration_sec=duration_sec,
                 automatic=True,
-                candidate_index=0,
-                score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
-                reasons=region.reasons,
+                candidate_index=index,
+                score=round(_weighted_total(visual, sharp_expo, scene,
+                                            stability, audio_score,
+                                            config.audio_weight), 4),
+                reasons=reasons,
             )
 
     # Fallback per ADR-0004 §8: earliest usable inside bounds, or 0.0 when no
     # complete visual range exists (P1 review #6 — distinct reason).
     start = _earliest_usable(analysis, duration_sec)
-    visual, sharp_expo, scene, stability, conf, reasons = _score_range(
-        analysis, config, start, duration_sec)
+    visual, sharp_expo, scene, stability, audio_score, conf, reasons = \
+        _score_range(analysis, config, start, duration_sec, audio)
     if start == 0.0 and analysis.visual_start_sec > 1e-6:
         fb = "fallback: no complete visual range within bounds, start at 0.0"
     else:
@@ -789,9 +864,55 @@ def select_clip_range(analysis: ClipAnalysis, duration_sec: float, *,
         duration_sec=duration_sec,
         automatic=True,
         candidate_index=0,
-        score=round(_weighted_total(visual, sharp_expo, scene, stability), 4),
+        score=round(_weighted_total(visual, sharp_expo, scene, stability,
+                                    audio_score, config.audio_weight), 4),
         reasons=reasons,
     )
+
+
+def select_all_ranges(project, analyses: Sequence[ClipAnalysis], *,
+                      audio_analyses: Sequence | None = None,
+                      candidate_indices: Sequence[int] | None = None,
+                      config: SelectionConfig | None = None,
+                      strict: bool = False) -> tuple:
+    """Per-source ADR-0004 ranges for the whole project (P001a).
+
+    Honoring each clip's `selection_mode`: **fixed** clips mirror
+    `start_offset_sec`/`duration_sec` exactly; **auto** clips run the
+    deterministic scorer, with `candidate_indices[i]` selecting the N-th
+    highlight ("otro momento") and `audio_analyses[i]` feeding the P001a
+    musical-interest component. Returns one `SelectedClipRange` per source.
+    """
+    from .models import SelectedClipRange  # lazy: avoids import chains
+
+    config = config or SelectionConfig()
+    indices = tuple(candidate_indices or ())
+    ranges: list = []
+    for i, clip in enumerate(project.sources):
+        if i >= len(analyses):
+            continue
+        audio = None
+        if audio_analyses is not None and i < len(audio_analyses):
+            audio = audio_analyses[i]
+        if clip.selection_mode == "fixed":
+            start = clip.start_offset_sec
+            if start < 0 or start + clip.duration_sec \
+                    > analyses[i].duration_sec + 1e-6:
+                if strict:
+                    raise ValidationError(
+                        f"fixed range for clip {i} does not fit the source")
+                continue
+            ranges.append(SelectedClipRange(
+                clip_index=i, start_sec=start,
+                duration_sec=clip.duration_sec, automatic=False,
+                score=0.0,
+                reasons=("fixed offset (selection_mode=fixed)",)))
+            continue
+        idx = indices[i] if i < len(indices) else 0
+        ranges.append(select_clip_range(
+            analyses[i], clip.duration_sec, clip_index=i,
+            config=config, audio=audio, candidate_index=idx, strict=strict))
+    return tuple(ranges)
 
 
 def select_clip_range_for_config(analysis: ClipAnalysis, clip: ClipConfig, *,

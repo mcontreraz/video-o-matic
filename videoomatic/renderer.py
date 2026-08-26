@@ -177,7 +177,8 @@ class Director:
     # ------------------------------------------------------------------ #
     # Planning (implemented)
     # ------------------------------------------------------------------ #
-    def plan(self, beat_info: BeatInfo | None = None) -> Plan:
+    def plan(self, beat_info: BeatInfo | None = None,
+             ranges: Sequence | None = None) -> Plan:
         """Compute the cut timeline, snapping to beats when configured.
 
         Sequential timeline (FR-E04, hallazgo #1): cuts abut and **total always
@@ -187,22 +188,34 @@ class Director:
         snapped boundary holds (delta > 0) or trims (delta < 0) by the delta,
         and the last cut absorbs the residual. Each hold/trim is recorded in
         `notes` so the frozen-frame decision is an explicit part of the plan.
+
+        `ranges` (P001a, ADR-0004): per-clip `SelectedClipRange` — the plan
+        then uses the range's `duration_sec`/`start_sec` exactly like
+        `plan_mix` does, so the preview timeline shows the auto-selected
+        highlights WYSIWYG with the render.
         """
         project = self.project
-        total = project.total_duration_sec()
+        by_index = {r.clip_index: r for r in (ranges or ())}
+        durations = [by_index[i].duration_sec if i in by_index
+                     else c.duration_sec
+                     for i, c in enumerate(project.sources)]
+        media_starts = [by_index[i].start_sec if i in by_index
+                        else c.start_offset_sec
+                        for i, c in enumerate(project.sources)]
+        total = round(sum(durations), 4)
         beats = ()
         if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
             beats = beat_info.beats_sec
         starts, snapped_flags, durations, notes = snap_timeline(
-            [c.duration_sec for c in project.sources], beats,
+            durations, beats,
             min_duration_sec=(project.transition.duration_sec
                               if project.transition.kind != "cut" else 0.0))
 
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=durations[i],
                 snapped=snapped_flags[i],
-                media_duration_sec=project.sources[i].duration_sec,
-                media_start_sec=project.sources[i].start_offset_sec)
+                media_duration_sec=durations[i],
+                media_start_sec=media_starts[i])
             for i in range(len(starts))
         )
 
@@ -212,7 +225,7 @@ class Director:
             cuts=cuts,
             transition_kind=project.transition.kind,
             transition_duration_sec=project.transition.duration_sec,
-            total_duration_sec=round(total, 4),
+            total_duration_sec=total,
             bpm=bpm,
             beat_count=len(beat_info.beats_sec) if beat_info is not None else 0,
             notes=tuple(notes),

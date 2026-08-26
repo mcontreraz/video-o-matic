@@ -209,6 +209,13 @@ declararse aplicado.
 ## Backlog post-MVP (no bloquea T037 ni T044)
 
 - [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
+- [x] P001a Scoring de audio + highlights múltiples (capa pura): `SelectionConfig.audio_weight`
+  (onset density + bonus de frase), `audio_score` real en `ClipRegion`,
+  `select_clip_range(candidate_index=…)` → “otro momento” (más allá del ranking →
+  vuelve al mejor con razón), `select_all_ranges` (fixed/auto + candidate_indices
+  + audio), `Director.plan(ranges=…)` para timeline WYSIWYG con el render
+- [ ] P001b UX “otro momento” en el GUI: worker de selección, ranges en preview/render,
+  botón que avanza el highlight
 - [x] P002 Fade-to-black, wipe y slide
 - [x] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
 - [x] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —

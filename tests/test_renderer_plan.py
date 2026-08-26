@@ -38,9 +38,31 @@ class TestPlan(unittest.TestCase):
         plan = Director(make_project(), YOUTUBE).plan()
         self.assertEqual(plan.project_name, "plan-test")
         self.assertEqual(len(plan.cuts), 2)
+
+    def test_plan_honors_selected_ranges(self):
+        # P001a (ADR-0004): Director.plan(ranges=...) uses the selected range
+        # durations and media starts, so the preview timeline shows the auto
+        # highlights WYSIWYG with the render (plan_mix uses the same ranges).
+        from videoomatic.models import SelectedClipRange
+
+        ranges = (
+            SelectedClipRange(clip_index=0, start_sec=2.0, duration_sec=4.0,
+                              automatic=True, score=0.5, reasons=()),
+            SelectedClipRange(clip_index=1, start_sec=0.5, duration_sec=3.0,
+                              automatic=True, score=0.4, reasons=()),
+        )
+        plan = Director(make_project(), YOUTUBE).plan(ranges=ranges)
+        self.assertEqual(plan.total_duration_sec, 7.0)     # 4 + 3, not 5 + 3
+        self.assertEqual(plan.cuts[0].duration_sec, 4.0)
+        self.assertEqual(plan.cuts[0].media_start_sec, 2.0)
+        self.assertEqual(plan.cuts[1].duration_sec, 3.0)
+        self.assertEqual(plan.cuts[1].media_start_sec, 0.5)
+        # without ranges the plan is unchanged (legacy behavior)
+        base = Director(make_project(), YOUTUBE).plan()
+        self.assertEqual(base.total_duration_sec, 8.0)
+        self.assertEqual(base.cuts[0].media_start_sec, 0.0)
         self.assertEqual(plan.cuts[0].start_sec, 0.0)
-        self.assertEqual(plan.cuts[1].start_sec, 5.0)
-        self.assertAlmostEqual(plan.total_duration_sec, 8.0)
+        self.assertEqual(plan.cuts[1].start_sec, 4.0)   # abuts: 4 + 3
         self.assertEqual(plan.transition_kind, "crossfade")
 
     def test_no_bpm_no_snap_when_not_requested(self):
