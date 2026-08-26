@@ -119,6 +119,29 @@ class TestOverlayConfig(unittest.TestCase):
     def test_defaults_valid(self):
         OverlayConfig().validate()  # no raise
 
+    def test_free_text_placement_validation(self):
+        # T048 (ADR-0006 §3): anchor must be a valid preset and x/y normalized.
+        with self.assertRaises(ValidationError):
+            OverlayConfig(text_position=None, text_anchor="middle").validate()
+        with self.assertRaises(ValidationError):
+            OverlayConfig(text_position=None, text_x=1.5).validate()
+        with self.assertRaises(ValidationError):
+            OverlayConfig(text_position=None, text_y=-0.1).validate()
+        OverlayConfig(text_position=None, text_anchor="top-right",
+                      text_x=0.2, text_y=0.8).validate()  # no raise
+
+    def test_preset_text_placement_map(self):
+        # T048: legacy presets map to exact free placements (master margin).
+        from videoomatic.models import preset_text_placement
+
+        self.assertEqual(preset_text_placement("center"), ("center", 0.5, 0.5))
+        anchor, x, y = preset_text_placement("bottom-center")
+        self.assertEqual(anchor, "bottom-center")
+        self.assertAlmostEqual(x, 0.5)
+        self.assertAlmostEqual(y, 1.0 - 54 / 1080.0)
+        with self.assertRaises(ValidationError):
+            preset_text_placement("middle")
+
     def test_images_default_empty_and_tuple(self):
         self.assertEqual(OverlayConfig().images, ())
         config = OverlayConfig(images=[ImageOverlay(path="a.png")])

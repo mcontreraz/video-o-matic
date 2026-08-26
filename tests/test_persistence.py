@@ -302,6 +302,41 @@ class TestImageOverlayPersistence(unittest.TestCase):
         self.assertEqual(loaded.overlays.images, ())
         self.assertIsNone(loaded.overlays.logo_path)
 
+    def test_text_position_migrates_to_free_placement(self):
+        # T048 (ADR-0006 §3): a legacy preset loads as the equivalent free
+        # placement (anchor + normalized x/y) with the master margin embedded.
+        data = {
+            "name": "legacy-text",
+            "sources": [],
+            "overlays": {"text": "TITLE", "text_position": "bottom-center"},
+        }
+        loaded = project_from_dict(data)
+        self.assertIsNone(loaded.overlays.text_position)
+        self.assertEqual(loaded.overlays.text_anchor, "bottom-center")
+        self.assertAlmostEqual(loaded.overlays.text_x, 0.5)
+        self.assertAlmostEqual(loaded.overlays.text_y, 1.0 - 54 / 1080.0)
+
+    def test_free_text_placement_roundtrip(self):
+        # T048: saves are canonical (text_position None) and survive a reload.
+        project = Project(
+            name="free-text",
+            sources=[ClipConfig(source_path="s.mp4", duration_sec=5.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(text="TITLE", text_position=None,
+                                   text_anchor="center",
+                                   text_x=0.3, text_y=0.7),
+            voice_over=VoiceOverConfig(),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "project.json")
+            save_project(project, path)
+            loaded = load_project(path)
+        self.assertEqual(loaded.overlays.text, "TITLE")
+        self.assertIsNone(loaded.overlays.text_position)
+        self.assertEqual(loaded.overlays.text_anchor, "center")
+        self.assertAlmostEqual(loaded.overlays.text_x, 0.3)
+        self.assertAlmostEqual(loaded.overlays.text_y, 0.7)
+
     def test_explicit_empty_images_wins_over_legacy_mirror(self):
         data = {
             "name": "deleted",

@@ -140,7 +140,12 @@ def project_to_dict(project: Project) -> JSON:
         },
         "overlays": {
             "text": project.overlays.text,
-            "text_position": project.overlays.text_position,
+            # ADR-0006 §3 (T048): saved projects are canonical free placement;
+            # the legacy preset is migrated on load and never written back.
+            "text_position": None,
+            "text_anchor": project.overlays.text_anchor,
+            "text_x": project.overlays.text_x,
+            "text_y": project.overlays.text_y,
             "text_font_size": project.overlays.text_font_size,
             "text_color": project.overlays.text_color,
             "text_duration_sec": project.overlays.text_duration_sec,
@@ -221,9 +226,24 @@ def project_from_dict(data: JSON) -> Project:
         images = (logo_rect_from_legacy(logo_path, logo_position, logo_scale),)
     else:
         images = ()
+    # ADR-0006 §3 (T048): legacy `text_position` preset → canonical free
+    # placement (anchor + normalized x/y) preserving the rendered output on
+    # the 1920×1080 master.
+    from .models import preset_text_placement
+
+    legacy_position = ov.get("text_position")
+    if legacy_position and "text_anchor" not in ov:
+        anchor, tx, ty = preset_text_placement(str(legacy_position))
+    else:
+        anchor = str(ov.get("text_anchor", "center"))
+        tx = float(ov.get("text_x", 0.5))
+        ty = float(ov.get("text_y", 0.5))
     overlays = OverlayConfig(
         text=ov.get("text"),
-        text_position=ov.get("text_position", "bottom-center"),
+        text_position=None,
+        text_anchor=anchor,
+        text_x=tx,
+        text_y=ty,
         text_font_size=int(ov.get("text_font_size", 48)),
         text_color=ov.get("text_color", "#FFFFFF"),
         text_duration_sec=ov.get("text_duration_sec"),

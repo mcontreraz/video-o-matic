@@ -20,6 +20,34 @@ TEXT_POSITIONS = (
     "bottom-left", "bottom-center", "bottom-right",
     "center",
 )
+# ADR-0006 §3 (T048): legacy `text_position` preset → free placement
+# (anchor, x, y). The coordinates embed the legacy edge margin
+# (max(4, 5% of min(w, h)) = 54px) computed at the 1920×1080 master, so
+# migrated projects render identically on the master (both exports derive
+# from the 16:9 master, FR-E10).
+_TEXT_MARGIN_REF_X = 54 / 1920.0     # 0.028125
+_TEXT_MARGIN_REF_Y = 54 / 1080.0     # 0.05
+TEXT_PRESET_FREE_MAP = {
+    "top-left": ("top-left", _TEXT_MARGIN_REF_X, _TEXT_MARGIN_REF_Y),
+    "top-center": ("top-center", 0.5, _TEXT_MARGIN_REF_Y),
+    "top-right": ("top-right", 1.0 - _TEXT_MARGIN_REF_X, _TEXT_MARGIN_REF_Y),
+    "center": ("center", 0.5, 0.5),
+    "bottom-left": ("bottom-left", _TEXT_MARGIN_REF_X, 1.0 - _TEXT_MARGIN_REF_Y),
+    "bottom-center": ("bottom-center", 0.5, 1.0 - _TEXT_MARGIN_REF_Y),
+    "bottom-right": ("bottom-right", 1.0 - _TEXT_MARGIN_REF_X,
+                     1.0 - _TEXT_MARGIN_REF_Y),
+}
+
+
+def preset_text_placement(position: str) -> tuple[str, float, float]:
+    """ADR-0006 §3: map a legacy `text_position` preset to free placement."""
+    try:
+        return TEXT_PRESET_FREE_MAP[position]
+    except KeyError:
+        raise ValidationError(
+            f"invalid text_position {position!r}; "
+            f"expected one of {TEXT_POSITIONS}"
+        ) from None
 LOGO_WIDTH_NORM = 0.2   # legacy logo base width (fraction of frame width)
 REFRAMING_KINDS = ("center-crop", "pillarbox", "letterbox")
 SELECTION_MODES = ("auto", "fixed")   # ADR-0004
@@ -150,7 +178,14 @@ class OverlayConfig:
     """Text + floating PNG image overlays composited per frame (ADR-0006)."""
 
     text: str | None = None                  # text to render (supports \n)
-    text_position: str = "bottom-center"     # anchor from TEXT_POSITIONS
+    # Text placement (ADR-0006 §3, T048): `text_position` is the LEGACY preset
+    # anchor; when the user drags the text it becomes None and the free
+    # placement (`text_anchor` + `text_x`/`text_y`, normalized 0..1) is used.
+    # Persistence migrates presets → free so saved projects are canonical.
+    text_position: str | None = "bottom-center"
+    text_anchor: str = "center"              # which box point x/y refer to
+    text_x: float = 0.5                      # normalized anchor position
+    text_y: float = 0.5
     text_font_size: int = 48
     text_color: str = "#FFFFFF"
     text_duration_sec: float | None = None   # None = entire video
@@ -163,11 +198,20 @@ class OverlayConfig:
         object.__setattr__(self, "images", tuple(self.images))
 
     def validate(self) -> None:
-        if self.text_position not in TEXT_POSITIONS:
+        if self.text_position is not None and \
+                self.text_position not in TEXT_POSITIONS:
             raise ValidationError(
                 f"invalid text_position {self.text_position!r}; "
                 f"expected one of {TEXT_POSITIONS}"
             )
+        if self.text_anchor not in TEXT_POSITIONS:
+            raise ValidationError(
+                f"invalid text_anchor {self.text_anchor!r}; "
+                f"expected one of {TEXT_POSITIONS}"
+            )
+        if not (0.0 <= self.text_x <= 1.0) or not (0.0 <= self.text_y <= 1.0):
+            raise ValidationError(
+                "text_x/text_y must be normalized to 0..1")
         if self.logo_position not in TEXT_POSITIONS:
             raise ValidationError(
                 f"invalid logo_position {self.logo_position!r}; "

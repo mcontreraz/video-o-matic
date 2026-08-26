@@ -81,14 +81,58 @@ def _text_anchor(bbox_w: int, bbox_h: int, position: str,
     return (frame_w - bbox_w - margin, frame_h - bbox_h - margin)
 
 
+def _text_anchor_free(bbox_w: int, bbox_h: int, anchor: str,
+                      x: float, y: float,
+                      frame_w: int, frame_h: int) -> tuple[int, int]:
+    """Top-left pixel for a text bbox whose `anchor` point sits at (x, y).
+
+    ADR-0006 §3 (T048): free placement — no preset margin, the box follows
+    the normalized anchor position exactly (what the user dragged).
+    """
+    if anchor not in ANCHORS:
+        raise ValueError(f"invalid text_anchor {anchor!r}; expected one of {ANCHORS}")
+    if anchor == "top-left":
+        ox, oy = 0, 0
+    elif anchor == "top-center":
+        ox, oy = bbox_w // 2, 0
+    elif anchor == "top-right":
+        ox, oy = bbox_w, 0
+    elif anchor == "center":
+        ox, oy = bbox_w // 2, bbox_h // 2
+    elif anchor == "bottom-left":
+        ox, oy = 0, bbox_h
+    elif anchor == "bottom-center":
+        ox, oy = bbox_w // 2, bbox_h
+    else:  # bottom-right
+        ox, oy = bbox_w, bbox_h
+    return (int(round(x * frame_w - ox)), int(round(y * frame_h - oy)))
+
+
+def text_bbox(text: str, font_size: int) -> tuple[int, int]:
+    """Deterministic text bounds (w, h) for `text` at `font_size` (T048).
+
+    Shared by the renderer (placement) and the GUI (preview chrome/hit-test)
+    so the selection box hugs the rendered text (ADR-0006 §3).
+    """
+    from PIL import Image, ImageDraw
+
+    draw = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    font = _load_font(font_size)
+    x0, y0, x1, y1 = draw.multiline_textbbox((0, 0), text, font=font)
+    return int(x1 - x0), int(y1 - y0)
+
+
 def render_text_layer(text: str, *, frame_size: tuple[int, int],
                       font_size: int = 48, color: str = "#FFFFFF",
-                      position: str = "bottom-center") -> "np.ndarray":
+                      position: str | None = "bottom-center",
+                      anchor: str = "center", x: float = 0.5,
+                      y: float = 0.5) -> "np.ndarray":
     """PIL → numpy RGBA layer (transparent background) with `text` drawn.
 
-    Supports `\n` for multi-line text; the bbox is anchored at `position`
-    (one of TEXT_POSITIONS) with a small margin. Returns a full-frame RGBA
-    layer ready for alpha compositing.
+    Supports `\n` for multi-line text. With `position` (legacy preset) the
+    bbox is anchored with the preset margin; with `position=None`
+    (ADR-0006 §3, T048) the box's `anchor` point sits exactly at normalized
+    (x, y). Returns a full-frame RGBA layer ready for alpha compositing.
     """
     import numpy as np
     from PIL import Image, ImageDraw
@@ -99,8 +143,12 @@ def render_text_layer(text: str, *, frame_size: tuple[int, int],
     draw = ImageDraw.Draw(img)
     font = _load_font(font_size)
     bbox = draw.multiline_textbbox((0, 0), text, font=font)
-    px, py = _text_anchor(bbox[2] - bbox[0], bbox[3] - bbox[1],
-                          position, frame_w, frame_h)
+    bbox_w, bbox_h = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+    if position is not None:
+        px, py = _text_anchor(bbox_w, bbox_h, position, frame_w, frame_h)
+    else:
+        px, py = _text_anchor_free(bbox_w, bbox_h, anchor, x, y,
+                                   frame_w, frame_h)
     draw.multiline_text((px, py), text, font=font, fill=_parse_color(color) + (255,))
     return np.asarray(img)
 
@@ -205,10 +253,19 @@ def render_overlay_frame(frame, project: Project, time_sec: float,
     out = frame
     if text_visible(config, time_sec, total_sec if total_sec is not None else 0.0):
         h, w = out.shape[:2]
-        layer = render_text_layer(config.text, frame_size=(w, h),
-                                  font_size=config.text_font_size,
-                                  color=config.text_color,
-                                  position=config.text_position)
+        if config.text_position is not None:
+            layer = render_text_layer(config.text, frame_size=(w, h),
+                                      font_size=config.text_font_size,
+                                      color=config.text_color,
+                                      position=config.text_position)
+        else:
+            # ADR-0006 §3 (T048): free placement — the box's anchor point at
+            # normalized (text_x, text_y), exactly what the user dragged.
+            layer = render_text_layer(
+                config.text, frame_size=(w, h),
+                font_size=config.text_font_size, color=config.text_color,
+                position=None, anchor=config.text_anchor,
+                x=config.text_x, y=config.text_y)
         out = composite_text_layer(out, layer)
     if config.images:
         out = render_image_overlays(out, config.images, time_sec)
