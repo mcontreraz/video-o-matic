@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 from .bpm import DETECTION_HINT, detect_beat_info
-from .models import AudioAnalysis, ValidationError
+from .models import AudioAnalysis, KeyEstimate, ValidationError
 from .persistence import (
     atomic_write,
     audio_analysis_from_dict,
@@ -28,7 +28,8 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-3"   # e-3: beat hop 128 (10ms phase gate, ADR-0008)
+ANALYSIS_VERSION = "e-4"   # e-4: key (KS) + onsets + phrases + downbeats (P003a)
+                           # e-3: beat hop 128 (10ms phase gate, ADR-0008)
                            # e-2: content-hash fingerprint (PR #13 review)
 BEAT_HOP = 128             # librosa hop for beat timestamps (5.8ms @ 22050)
 
@@ -322,13 +323,46 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     integrated_lufs, true_peak_dbtp = probe_loudness(path)
     audible_start, audible_end = audible_bounds(path, duration_sec)
 
+    # P003a (FR-E13): key (Krumhansl-Schmuckler over chroma — never
+    # librosa.estimate_key), onsets, phrase boundaries and downbeats. Each
+    # helper degrades honestly to empty/low-confidence on failure.
+    key = KeyEstimate(tonic=None, mode=None, confidence=0.0)
+    onsets: tuple[float, ...] = ()
+    phrase_boundaries: tuple[float, ...] = ()
+    downbeats: tuple[float, ...] = ()
+    if backend == "librosa":
+        from .tonal import (
+            chroma_mean_from_audio, detect_onsets, detect_phrase_boundaries,
+            heuristic_downbeats, estimate_key,
+        )
+
+        try:
+            chroma = chroma_mean_from_audio(path, sr or 22050)
+            if chroma is not None:
+                key = estimate_key(chroma)
+        except Exception:
+            pass                      # low-confidence key, never fabricated
+        try:
+            onsets = detect_onsets(path, sr or 22050)
+        except Exception:
+            pass
+        try:
+            phrase_boundaries = detect_phrase_boundaries(path, sr or 22050)
+        except Exception:
+            pass
+        downbeats = heuristic_downbeats(beats)
+
     analysis = AudioAnalysis(
         duration_sec=duration_sec,
         sample_rate=sample_rate,
         bpm=bpm,
         tempo_confidence=confidence,
         beats_sec=beats,
+        downbeats_sec=downbeats,
+        onsets_sec=onsets,
+        phrase_boundaries_sec=phrase_boundaries,
         waveform=waveform,
+        key=key,
         integrated_lufs=integrated_lufs,
         true_peak_dbtp=true_peak_dbtp,
         audible_start_sec=audible_start,
