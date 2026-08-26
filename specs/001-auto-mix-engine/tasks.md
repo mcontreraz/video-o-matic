@@ -175,7 +175,7 @@ declararse aplicado.
 ## Backlog post-MVP (no bloquea T037 ni T044)
 
 - [ ] P001 Scoring audio/escenas, múltiples highlights y UX “otro momento”
-- [ ] P002 Fade-to-black, wipe y slide
+- [x] P002 Fade-to-black, wipe y slide
 - [x] P003 Key/libKeyFinder, downbeats, onsets y frases con confianza honesta
 - [x] P003a Key-profile estimator (Krumhansl-Schmuckler) + onsets/frases honestos —
   extraído del viejo T019, asignado a P003
