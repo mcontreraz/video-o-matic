@@ -56,6 +56,7 @@ class Plan:
     notes: tuple[str, ...] = field(default_factory=tuple)
     fade_in_sec: float = 0.0      # global fade-in at timeline start (SC-E14)
     fade_out_sec: float = 0.0     # global fade-out at timeline end (SC-E14)
+    wipe_direction: str = "left-right"   # P002: wipe front direction
     fps: int = 30                 # target fps (trimmer default) for last-frame clamp
 
 
@@ -76,6 +77,7 @@ class SegmentState:
     local_sec: float               # media time inside the active clip (clamped)
     blend_kind: str | None = None  # transition kind while inside a window, else None
     blend_progress: float | None = None  # 0..1 across the window, None outside
+    wipe_direction: str = "left-right"   # P002: wipe front direction (kind=wipe)
     outgoing_index: int | None = None    # clip fading out, None when not blending
     outgoing_local_sec: float | None = None
     fade: str | None = None        # "in" | "out" | None (global edge fade)
@@ -216,6 +218,8 @@ class Director:
             notes=tuple(notes),
             fade_in_sec=project.fade_in_sec,
             fade_out_sec=project.fade_out_sec,
+            wipe_direction=getattr(project.transition, "wipe_direction",
+                                   "left-right"),
             fps=self.profile.fps,
         )
         self._cached_plan = plan
@@ -400,6 +404,7 @@ class Director:
             local_sec=round(local, 6),
             blend_kind=blend_kind,
             blend_progress=blend_progress,
+            wipe_direction=plan.wipe_direction,
             outgoing_index=outgoing_index,
             outgoing_local_sec=(round(outgoing_local, 6)
                                 if outgoing_local is not None else None),
@@ -510,6 +515,7 @@ class Director:
             notes=notes,
             fade_in_sec=float(getattr(mix_plan, "fade_in_sec", 0.0)),
             fade_out_sec=float(getattr(mix_plan, "fade_out_sec", 0.0)),
+            wipe_direction=getattr(mix_plan, "wipe_direction", "left-right"),
             fps=int(getattr(mix_plan, "fps", self.profile.fps)),
         )
 

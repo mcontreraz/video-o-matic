@@ -61,7 +61,7 @@ PX_PER_SEC = 60.0          # timeline horizontal scale
 _RULER_H = 26
 _LANE_H = 64
 
-MVP_TRANSITIONS = ("cut", "crossfade")   # ADR-0007: wipe/slide/fade-to-black post-MVP
+MVP_TRANSITIONS = ("cut", "crossfade", "fade-to-black", "wipe")  # slide P002-deferred
 TEXT_POSITIONS = (
     "top-left", "top-center", "top-right",
     "bottom-left", "bottom-center", "bottom-right", "center",
