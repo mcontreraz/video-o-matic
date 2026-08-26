@@ -422,10 +422,10 @@ class TestGuiShell(unittest.TestCase):
         window = self._window()
         window._on_probe_result((window._project_generation, str(clip), 3.0))
         window._refresh_frame()
-        ok = wait_for(lambda: not window._preview.pixmap().isNull(),
+        ok = wait_for(lambda: window._preview.frame is not None,
                       timeout=10)
         self.assertTrue(ok, "frame never decoded into the preview")
-        self.assertFalse(window._preview.pixmap().isNull())
+        self.assertIsNotNone(window._preview.frame)
         window._worker.shutdown()
 
     def test_preview_placeholder_without_clips(self):
@@ -433,8 +433,8 @@ class TestGuiShell(unittest.TestCase):
 
         window = self._window()
         window._refresh_frame()
-        self.assertTrue(window._preview.pixmap().isNull())
-        self.assertIn("no clips", window._preview.text())
+        self.assertIsNone(window._preview.frame)
+        self.assertIn("no clips", window._preview._placeholder)
         window._worker.shutdown()
 
     def test_stale_frame_result_discarded(self):
@@ -449,11 +449,11 @@ class TestGuiShell(unittest.TestCase):
         window._preview.set_placeholder("current state")
         window._on_frame_result((6, np.zeros((10, 10, 3), dtype=np.uint8),
                                  None))      # stale generation 6
-        self.assertTrue(window._preview.pixmap().isNull())
-        self.assertIn("current state", window._preview.text())
+        self.assertIsNone(window._preview.frame)
+        self.assertIn("current state", window._preview._placeholder)
         window._on_frame_result((7, np.zeros((20, 20, 3), dtype=np.uint8),
                                  None))      # current generation
-        self.assertFalse(window._preview.pixmap().isNull())
+        self.assertIsNotNone(window._preview.frame)
         window._worker.shutdown()
 
     def test_preview_error_surfaces(self):
@@ -463,7 +463,7 @@ class TestGuiShell(unittest.TestCase):
         window = self._window()
         self._add_sync(window, self.dir / "missing.mp4")   # path does not exist
         window._refresh_frame()
-        ok = wait_for(lambda: "preview unavailable" in window._preview.text(),
+        ok = wait_for(lambda: "preview unavailable" in window._preview._placeholder,
                       timeout=10)
         self.assertTrue(ok, "decode error never surfaced")
         window._worker.shutdown()
@@ -692,6 +692,191 @@ class TestGuiShell(unittest.TestCase):
         window._toggle_play()
         self.assertTrue(window._playing)
         window._stop()
+        window._worker.shutdown()
+
+    # ------------------------------------------------------------------ #
+    # Image overlays (T047, ADR-0006) — list + direct preview editing
+    # ------------------------------------------------------------------ #
+    def _make_png(self, name: str, size=(100, 50)) -> Path:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("PIL required")
+        png = self.dir / name
+        Image.new("RGBA", size, (255, 0, 0, 200)).save(str(png))
+        return png
+
+    def test_add_remove_image_overlays(self):
+        from PySide6.QtCore import Qt
+
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ImageOverlay
+
+        png_a = self._make_png("a.png", (100, 50))
+        png_b = self._make_png("b.png", (60, 60))
+        window = self._window()
+        window._add_image_path(str(png_a))
+        window._add_image_path(str(png_b))
+        self.assertEqual(window._images_list.count(), 2)
+        images = window._build_project().overlays.images
+        self.assertEqual(len(images), 2)
+        self.assertIsInstance(images[0], ImageOverlay)
+        self.assertEqual(images[0].z_order, 0)
+        self.assertEqual(images[1].z_order, 1)
+        self.assertAlmostEqual(images[0].width, 0.25)
+        # centered horizontally (aspect 100x50 → height 0.125)
+        self.assertAlmostEqual(images[0].x, 0.375)
+        self.assertAlmostEqual(images[0].y, 0.4375)
+        window._images_list.setCurrentRow(1)
+        window._remove_selected_image()
+        self.assertEqual(window._images_list.count(), 1)
+        self.assertEqual(len(window._build_project().overlays.images), 1)
+        window._worker.shutdown()
+
+    def test_image_drag_updates_normalized_position(self):
+        import numpy as np
+
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ImageOverlay
+
+        png = self._make_png("drag.png", (100, 50))
+        overlay = ImageOverlay(path=str(png), x=0.25, y=0.25, width=0.5,
+                               opacity=1.0, z_order=0)
+        window = self._window()
+        window._images_list.addItem(window._images_model_item(overlay))
+        window._preview.resize(400, 225)
+        window._preview.set_frame(np.zeros((225, 400, 3), dtype=np.uint8),
+                                  images=(overlay,))
+        moved = []
+        window._preview.overlay_moved.connect(lambda *a: moved.append(a))
+
+        def press_move_release(x0, y0, x1, y1):
+            for x, y in ((x0, y0), (x1, y1)):
+                event = QMouseEvent(
+                    QMouseEvent.Type.MouseMove if x != x0 else
+                    QMouseEvent.Type.MouseButtonPress,
+                    QPointF(x, y), QPointF(x, y),
+                    Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier)
+                if x == x0:
+                    window._preview.mousePressEvent(event)
+                else:
+                    window._preview.mouseMoveEvent(event)
+            release = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(x1, y1), QPointF(x1, y1),
+                Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier)
+            window._preview.mouseReleaseEvent(release)
+
+        # overlay display rect ≈ (100, 56.25, 200, 100) on a 400×225 canvas
+        press_move_release(150.0, 100.0, 250.0, 150.0)
+        self.assertTrue(moved, "overlay_moved never emitted")
+        _, nx, ny = moved[-1]
+        self.assertAlmostEqual(nx, 0.5, places=3)    # +100px / 400
+        self.assertAlmostEqual(ny, 0.25 + 50.0 / 225.0, places=3)
+        # the list item persisted the drag
+        stored = window._images_list.item(0).data(Qt.UserRole)
+        self.assertAlmostEqual(stored.x, nx, places=3)
+        self.assertAlmostEqual(stored.y, ny, places=3)
+        window._worker.shutdown()
+
+    def test_image_resize_handle_updates_width(self):
+        import numpy as np
+
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ImageOverlay
+
+        png = self._make_png("resize.png", (100, 50))
+        overlay = ImageOverlay(path=str(png), x=0.1, y=0.1, width=0.5,
+                               opacity=1.0, z_order=0)
+        window = self._window()
+        window._images_list.addItem(window._images_model_item(overlay))
+        window._preview.resize(400, 225)
+        window._preview.set_frame(np.zeros((225, 400, 3), dtype=np.uint8),
+                                  images=(overlay,))
+        resized = []
+        window._preview.overlay_resized.connect(lambda *a: resized.append(a))
+        # select by clicking inside, then drag the bottom-right handle +50px
+        sel_rect = window._preview._overlay_rect(
+            overlay, window._preview._display_rect())
+        cx, cy = sel_rect.center().x(), sel_rect.center().y()
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                            QPointF(cx, cy), QPointF(cx, cy),
+                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        window._preview.mousePressEvent(press)
+        hx, hy = sel_rect.right() - 5.0, sel_rect.bottom() - 5.0
+        hpress = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                             QPointF(hx, hy), QPointF(hx, hy),
+                             Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier)
+        window._preview.mousePressEvent(hpress)
+        move = QMouseEvent(QMouseEvent.Type.MouseMove,
+                           QPointF(hx + 50.0, hy), QPointF(hx + 50.0, hy),
+                           Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        window._preview.mouseMoveEvent(move)
+        self.assertTrue(resized, "overlay_resized never emitted")
+        # pw=200px on canvas → +50px = +25% of width
+        self.assertAlmostEqual(resized[-1][1], 0.5 * 1.25, places=3)
+        stored = window._images_list.item(0).data(Qt.UserRole)
+        self.assertAlmostEqual(stored.width, 0.5 * 1.25, places=3)
+        window._worker.shutdown()
+
+    def test_overlay_selection_hits_topmost(self):
+        import numpy as np
+
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ImageOverlay
+
+        png = self._make_png("top.png", (100, 100))
+        bottom = ImageOverlay(path=str(png), x=0.1, y=0.1, width=0.5,
+                              opacity=1.0, z_order=0)
+        top = ImageOverlay(path=str(png), x=0.3, y=0.3, width=0.5,
+                           opacity=1.0, z_order=1)
+        window = self._window()
+        window._preview.resize(400, 225)
+        window._preview.set_frame(np.zeros((225, 400, 3), dtype=np.uint8),
+                                  images=(bottom, top))
+        selected = []
+        window._preview.overlay_selected.connect(lambda i: selected.append(i))
+        event = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress, QPointF(220.0, 120.0),
+            QPointF(220.0, 120.0), Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        window._preview.mousePressEvent(event)
+        self.assertEqual(selected[-1], 1)     # topmost (higher z_order)
+        window._worker.shutdown()
+
+    def test_gui_image_edits_roundtrip(self):
+        from PySide6.QtCore import Qt
+
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.persistence import load_project
+
+        png = self._make_png("rt.png", (80, 40))
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "rtclip.mp4"))
+        window._add_image_path(str(png))
+        overlay = window._images_list.item(0).data(Qt.UserRole)
+        window._update_image_overlay(0, x=0.1, y=0.2, width=0.35)
+        out = self.dir / "images.json"
+        self.assertTrue(window._save_to(str(out)))
+        reloaded = load_project(out)
+        self.assertEqual(len(reloaded.overlays.images), 1)
+        self.assertAlmostEqual(reloaded.overlays.images[0].x, 0.1)
+        self.assertAlmostEqual(reloaded.overlays.images[0].y, 0.2)
+        self.assertAlmostEqual(reloaded.overlays.images[0].width, 0.35)
         window._worker.shutdown()
 
 
