@@ -20,7 +20,7 @@ import numpy as np
 from videoomatic.models import KeyEstimate
 from videoomatic.tonal import (
     chroma_mean_from_audio, detect_onsets, detect_phrase_boundaries,
-    estimate_key, heuristic_downbeats,
+    estimate_key,
 )
 
 
@@ -75,6 +75,19 @@ class TestKeyEstimate(unittest.TestCase):
         self.assertIsNone(key.tonic)
         self.assertEqual(key.confidence, 0.0)
 
+    def test_flat_chroma_reports_no_key(self):
+        # P003a review P1: a flat chroma has no tonal discrimination — the
+        # correlation is undefined/noise, so NO tonic may be reported.
+        key = estimate_key([0.5] * 12)
+        self.assertIsNone(key.tonic)
+        self.assertIsNone(key.mode)
+        self.assertEqual(key.confidence, 0.0)
+
+    def test_nearly_flat_chroma_is_low_confidence(self):
+        # A barely-varying chroma must not fabricate a confident key.
+        key = estimate_key([0.5] * 11 + [0.51])
+        self.assertLess(key.confidence, 0.3)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
 class TestTonalOnAudio(unittest.TestCase):
@@ -119,11 +132,6 @@ class TestTonalOnAudio(unittest.TestCase):
         # Homogeneous arpeggio → no strong boundaries (may be () or sparse).
         boundaries = detect_phrase_boundaries(self.dir / "cmajor.wav")
         self.assertIsInstance(boundaries, tuple)
-
-    def test_heuristic_downbeats(self):
-        beats = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
-        self.assertEqual(heuristic_downbeats(beats), (0.5, 2.5))
-        self.assertEqual(heuristic_downbeats(()), ())
 
     def test_analyze_audio_integration(self):
         from videoomatic.analysis import analyze_audio

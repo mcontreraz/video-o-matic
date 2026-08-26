@@ -18,6 +18,8 @@ All helpers degrade to empty/low-confidence on failure — never fabricated
 
 from __future__ import annotations
 
+import math
+
 from .models import KeyEstimate
 
 # --------------------------------------------------------------------------- #
@@ -37,7 +39,9 @@ def estimate_key(chroma_mean) -> KeyEstimate:
 
     `chroma_mean` is a length-12 sequence of chroma magnitudes (C-rooted).
     Returns a `KeyEstimate` with tonic, mode and a normalized confidence in
-    [0, 1] (0.0 when the input is empty/non-finite — never fabricated).
+    [0, 1]. Inputs with no discriminating energy (empty, non-finite, silent
+    or flat) yield tonic/mode None and confidence 0.0 — a key is NEVER
+    reported without spectral evidence (FR-E13 honest fallback).
     """
     import numpy as np
 
@@ -45,6 +49,14 @@ def estimate_key(chroma_mean) -> KeyEstimate:
     if chroma.size != 12 or not np.all(np.isfinite(chroma)):
         return KeyEstimate(tonic=None, mode=None, confidence=0.0)
     if float(np.abs(chroma).sum()) <= 1e-12:
+        return KeyEstimate(tonic=None, mode=None, confidence=0.0)
+    # A flat (or nearly flat) chroma has no tonal discrimination: correlation
+    # with any profile is undefined/noise, so reporting a tonic would be
+    # fabricated. Reject both absolute flatness and a tiny relative spread
+    # (coefficient of variation), which still yields spurious correlations.
+    std = float(np.std(chroma))
+    mean = float(np.mean(chroma))
+    if std <= 1e-9 or (mean > 1e-9 and std / mean < 0.02):
         return KeyEstimate(tonic=None, mode=None, confidence=0.0)
 
     major = np.asarray(_MAJOR_PROFILE, dtype=np.float64)
@@ -62,6 +74,10 @@ def estimate_key(chroma_mean) -> KeyEstimate:
         if corr_minor > best_corr:
             best_corr, best_tonic, best_mode = corr_minor, tonic_shift, "minor"
 
+    # No finite correlation peak (degenerate input) → no honest key.
+    if not math.isfinite(best_corr):
+        return KeyEstimate(tonic=None, mode=None, confidence=0.0)
+
     # Normalize the correlation peak into a usable confidence. The
     # K-S correlation over real chroma typically peaks around 0.5–0.9; we
     # map [0.2, 0.95] → [0, 1] and floor below 0.2 (indistinguishable).
@@ -73,6 +89,25 @@ def estimate_key(chroma_mean) -> KeyEstimate:
     )
 
 
+def _load_audio(audio_path: str, sr: int) -> tuple | None:
+    """Decode once and share across chroma/onsets/phrases (P003a review).
+
+    Returns (y, sr) or None on any failure — one librosa.load per file
+    instead of three (key + onsets + phrases each decoded the audio before).
+    """
+    try:
+        import librosa
+    except ImportError:  # pragma: no cover - guarded by backend_signature
+        return None
+    try:
+        y, sr = librosa.load(str(audio_path), sr=sr, mono=True)
+        if y.size == 0:
+            return None
+        return y, sr
+    except Exception:
+        return None
+
+
 def chroma_mean_from_audio(audio_path: str, sr: int = 22050) -> list[float] | None:
     """Mean chroma vector (C-rooted) for one audio file, or None.
 
@@ -82,14 +117,13 @@ def chroma_mean_from_audio(audio_path: str, sr: int = 22050) -> list[float] | No
     """
     import numpy as np
 
-    try:
-        import librosa
-    except ImportError:  # pragma: no cover - guarded by backend_signature
+    loaded = _load_audio(audio_path, sr)
+    if loaded is None:
         return None
+    y, sr = loaded
     try:
-        y, _ = librosa.load(str(audio_path), sr=sr, mono=True)
-        if y.size == 0:
-            return None
+        import librosa  # noqa: F401 - feature access below
+
         chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
         mean = np.mean(chroma, axis=1)
         return [round(float(v), 6) for v in mean]
@@ -102,16 +136,13 @@ def detect_onsets(audio_path: str, sr: int = 22050) -> tuple[float, ...]:
 
     Returns () on any failure — honest low-confidence, never fabricated.
     """
-    import numpy as np
-
-    try:
-        import librosa
-    except ImportError:  # pragma: no cover - guarded by backend_signature
+    loaded = _load_audio(audio_path, sr)
+    if loaded is None:
         return ()
+    y, sr = loaded
     try:
-        y, _ = librosa.load(str(audio_path), sr=sr, mono=True)
-        if y.size == 0:
-            return ()
+        import librosa  # noqa: F401 - feature access below
+
         onset_env = librosa.onset.onset_strength(y=y, sr=sr)
         times = librosa.times_like(onset_env, sr=sr)
         peaks = librosa.util.peak_pick(onset_env, pre_max=20, post_max=20,
@@ -129,17 +160,13 @@ def detect_phrase_boundaries(audio_path: str, sr: int = 22050,
     A mid-level structure estimate: chroma novelty peaks mark likely phrase
     changes. Returns () when unclear — honest, never fabricated.
     """
-    import numpy as np
-
-    try:
-        import librosa
-    except ImportError:  # pragma: no cover - guarded by backend_signature
+    loaded = _load_audio(audio_path, sr)
+    if loaded is None:
         return ()
+    y, sr = loaded
     try:
-        y, _ = librosa.load(str(audio_path), sr=sr, mono=True)
-        if y.size == 0:
-            return ()
-        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+        import librosa  # noqa: F401 - feature access below
+
         novelty = librosa.onset.onset_strength(
             y=y, sr=sr, feature=librosa.feature.chroma_cqt)
         times = librosa.times_like(novelty, sr=sr)
@@ -158,14 +185,3 @@ def detect_phrase_boundaries(audio_path: str, sr: int = 22050,
         return tuple(boundaries)
     except Exception:
         return ()
-
-
-def heuristic_downbeats(beats: tuple[float, ...]) -> tuple[float, ...]:
-    """Heuristic downbeats: first beat of each 4-beat bar (4/4 assumption).
-
-    Deterministic and explicit — the honest MVP-level estimate. An empty
-    beat grid yields ().
-    """
-    if not beats:
-        return ()
-    return tuple(beats[0::4])

@@ -309,6 +309,7 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     bpm = None
     beats: tuple[float, ...] = ()
     confidence = 0.0
+    beat_info = None
     try:
         beat_info = detect_beat_info(path, sr, start_bpm=start_bpm,
                                      end_bpm=end_bpm, backend=backend)
@@ -329,11 +330,15 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     key = KeyEstimate(tonic=None, mode=None, confidence=0.0)
     onsets: tuple[float, ...] = ()
     phrase_boundaries: tuple[float, ...] = ()
-    downbeats: tuple[float, ...] = ()
+    # bpm.py's downbeats may extend past the probed duration (librosa detects
+    # to the real file end); keep only in-range times so validate() holds.
+    downbeats: tuple[float, ...] = tuple(
+        t for t in (beat_info.downbeats_sec if beat_info is not None else ())
+        if t <= duration_sec + 1e-6)
     if backend == "librosa":
         from .tonal import (
             chroma_mean_from_audio, detect_onsets, detect_phrase_boundaries,
-            heuristic_downbeats, estimate_key,
+            estimate_key,
         )
 
         try:
@@ -343,14 +348,17 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
         except Exception:
             pass                      # low-confidence key, never fabricated
         try:
-            onsets = detect_onsets(path, sr or 22050)
+            onsets = tuple(
+                t for t in detect_onsets(path, sr or 22050)
+                if t <= duration_sec + 1e-6)
         except Exception:
             pass
         try:
-            phrase_boundaries = detect_phrase_boundaries(path, sr or 22050)
+            phrase_boundaries = tuple(
+                t for t in detect_phrase_boundaries(path, sr or 22050)
+                if t <= duration_sec + 1e-6)
         except Exception:
             pass
-        downbeats = heuristic_downbeats(beats)
 
     analysis = AudioAnalysis(
         duration_sec=duration_sec,
