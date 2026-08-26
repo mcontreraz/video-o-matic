@@ -30,13 +30,13 @@ input in the product flow.
 - The canonical ratio is always
   `playback_rate = target_bpm / source_bpm`; callers never invert it.
 - The incoming linked media segment (audio and video) is retimed together.
-- A musical overlap is allowed only after beat anchors are phase-locked and every
-  beat in the overlap is measured at `<= 10 ms` absolute phase error.
+- Retiming/beatmatch is allowed only after beat anchors are phase-locked and every
+  measured beat is at `<= 10 ms` absolute phase error.
 - Successful transitions use an equal-power audio crossfade. Visual transitions
   use the same persisted anchors and timeline.
-- Low confidence, an out-of-policy ratio, or an unqualified backend produces an
-  honest clean cut/very short fade. It never claims beatmatch and never permits a
-  long unsynchronized overlap that can gallop.
+- Low confidence, an out-of-policy ratio, or an unqualified backend never claims
+  beatmatch and applies no retiming. It still preserves the transition kind and
+  duration explicitly selected in Controls; `cut` remains the only dry cut.
 - The master is mixed in float32 at 48 kHz, normalized to -14 LUFS integrated,
   limited to -1 dBTP, and encoded lossy only once at final mux.
 - Intro/outro voice-over, ducking, text and logo overlays remain optional.

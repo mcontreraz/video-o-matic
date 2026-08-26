@@ -304,8 +304,11 @@ Como usuario no técnico, quiero agregar videos musicales, previsualizar y pulsa
   (x, y, width; altura por aspect del PNG), opacidad, ventana de tiempo y z-order
   (ADR-0006).
 - **FR-E07**: El mix MUST integrar las N pistas fuente ya transformadas por el
-  `TempoMatchPlan`, con crossfade equal-power solo si la fase está calificada, VO
-  intro/outro con ducking, -14 LUFS y -1 dBTP (ADR-0003/0008). No existe BGM.
+  `TempoMatchPlan`. La calificación de fase controla retiming/beatmatch, pero el
+  fallback MUST conservar la transición y duración elegidas en Controls
+  (crossfade equal-power para toda transición no-`cut`), sin declararla
+  sincronizada. VO intro/outro con ducking, -14 LUFS y -1 dBTP
+  (ADR-0003/0008). No existe BGM.
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente
   (tmp → fsync → rename).

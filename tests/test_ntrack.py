@@ -218,8 +218,8 @@ class TestNTrackMix(unittest.TestCase):
         self.assertAlmostEqual(np.mean(intervals), 60.0 / 128.0, delta=0.01)
 
     def test_out_of_policy_falls_back_honestly(self):
-        # 124→300 BPM is way outside the 6% policy → no retime, both tracks at
-        # their own tempos, and the plan is not labelled synchronized.
+        # 124→300 BPM is outside policy → no retime and never labelled synced,
+        # but T061 preserves the 1s crossfade explicitly selected in Controls.
         fast = self.dir / "c300.wav"
         make_click_track(fast, 300.0)
         proj = project(self.dir / "c124.wav", fast, td=1.0)
@@ -236,16 +236,17 @@ class TestNTrackMix(unittest.TestCase):
         y = load_mono(out)
         self.assertGreater(np.abs(y).max(), 0.0)     # still audible (no mute)
 
-        # No two-tempo overlap: the incoming starts at the exact clean-cut
-        # boundary, rather than at boundary - td/2.
+        # The configured crossfade begins at boundary - td/2. The 300 BPM
+        # incoming contributes clicks at ~3.5/3.7/3.9 while the 124 BPM
+        # outgoing still contributes near 3.87: more than a clean-cut bed.
         before = y[int(3.55 * SR):int(3.95 * SR)]
         after = y[int(4.05 * SR):int(4.45 * SR)]
-        self.assertGreater(len(click_times(before)), 0)
+        overlap_clicks = [3.55 + t for t in click_times(before)]
+        self.assertGreaterEqual(len(overlap_clicks), 2)
+        self.assertTrue(any(abs(t - 3.7) < 0.02 for t in overlap_clicks))
         self.assertGreater(len(click_times(after)), 0)
-        boundary = y[int(3.99 * SR):int(4.01 * SR)]
-        self.assertGreater(np.abs(boundary).max(), 0.0)
 
-    def test_backend_downgrade_disables_overlap(self):
+    def test_backend_downgrade_keeps_control_transition(self):
         from unittest.mock import patch
 
         proj = project(self.dir / "c128.wav", self.dir / "c124.wav", td=2.0)

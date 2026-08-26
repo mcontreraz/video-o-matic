@@ -1,8 +1,9 @@
 """N-track audio mixing (Phase F, T025a/T029a; ADR-0003/0008).
 
 Master = interleaved PCM float32 at 48 kHz. Every source contributes its own
-musical audio. Qualified boundaries are tempo-matched with an equal-power
-crossfade; fallback boundaries use a clean cut. VO and ducking remain optional.
+musical audio. Qualified boundaries are tempo-matched; BPM fallback preserves
+the transition chosen in Controls and never claims synchronization. VO and
+ducking remain optional.
 - `ClipConfig.mute_source` and the persisted ADR-0004 `SelectedClipRange`
   (start_sec/duration) drive which fragment is extracted — video and audio
   always belong to the same moment (FR-E26/SC-E24).
@@ -199,9 +200,10 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     td = (project.transition.duration_sec
           if project.transition.kind != "cut" else 0.0)
     crossfade = td > 0 and len(project.sources) > 1
-    # A persisted automix plan controls the real master timeline. A fallback
-    # boundary has zero audio overlap: visual transitions may remain, but two
-    # unsynchronised kick grids are never mixed (ADR-0008 acceptance #5).
+    # A persisted automix plan controls the real master timeline. T061: BPM
+    # qualification decides retiming/phase-lock only; it must not silently
+    # override the transition selected in Controls. Every non-cut transition
+    # keeps its configured equal-power audio overlap, even on honest fallback.
     if mix_plan is not None:
         starts = [cut.start_sec for cut in mix_plan.cuts]
     else:
@@ -215,11 +217,8 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     for i in range(max(0, len(project.sources) - 1)):
         if not crossfade:
             boundary_fades.append(0.0)
-        elif mix_plan is None:
-            boundary_fades.append(td)
         else:
-            boundary_fades.append(td if _qualified_tempo(mix_plan, i + 1)
-                                  is not None else 0.0)
+            boundary_fades.append(td)
     n = len(project.sources)
     seg_labels: list[str] = []
     _retime_meta: dict[int, tuple] = {}

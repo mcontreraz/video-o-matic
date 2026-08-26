@@ -44,6 +44,10 @@
   another render without a race. Per-source cached analysis now reaches the
   Videos list as BPM plus confidence instead of being discarded after
   automatic highlight selection.
+- **BPM fallback transition**: T061 (2026-08-26) separates phase qualification
+  from the user's transition choice. Failed/out-of-policy beatmatch performs no
+  retiming and is never labelled synchronized, but render still honors the kind
+  and duration selected in Controls; only `cut` produces a dry cut.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

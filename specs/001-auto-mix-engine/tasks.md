@@ -205,6 +205,10 @@ ruta Director que usará el render).
   se habilita solo después de `QThread.finished` y el worker se libera antes de
   crear el siguiente; el SelectionWorker devuelve BPM/confianza de cada fuente
   y la lista muestra estado analizando/no detectado o `92.3 BPM (96%)`
+- [x] T061 Preservar transición de Controls en fallback BPM: la calificación
+  decide retiming/phase-lock, no la transición. Un ratio fuera del 6% conserva
+  kind + duración y usa crossfade equal-power; solo `cut` queda seco y el plan
+  sigue informando honestamente que no hubo sincronización
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente
