@@ -545,6 +545,82 @@ class TestGuiShell(unittest.TestCase):
         self.assertAlmostEqual(window.timeline.playhead_sec, total)
         window._worker.shutdown()
 
+    def test_frame_requests_are_bounded_and_coalesce_to_latest_playhead(self):
+        import numpy as np
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tq.mp4"))
+        window._frame_debounce.stop()
+        submitted = []
+        window._worker.submit_frame = lambda *args: submitted.append(args)
+
+        window._playhead = 0.5
+        window._refresh_frame()
+        first_generation = submitted[0][0]
+        window._playhead = 1.0
+        window._refresh_frame()
+        window._playhead = 2.0
+        window._refresh_frame()
+
+        self.assertEqual(len(submitted), 1)  # never queue behind active decode
+        self.assertTrue(window._frame_request_pending)
+        window._on_frame_result(
+            (first_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(submitted[1][2], 2.0)  # latest request wins
+        self.assertTrue(window._frame_in_flight)
+
+        # Stop during that second decode must similarly replace any pending
+        # transport frame with the exact rewind position.
+        second_generation = submitted[1][0]
+        window._stop()
+        self.assertTrue(window._frame_request_pending)
+        window._on_frame_result(
+            (second_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 3)
+        self.assertEqual(submitted[2][2], 0.0)
+
+    def test_pause_while_decoding_requests_exact_frozen_frame(self):
+        import numpy as np
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tf.mp4"))
+        window._frame_debounce.stop()
+        submitted = []
+        window._worker.submit_frame = lambda *args: submitted.append(args)
+
+        window._playhead = 0.25
+        window._refresh_frame()
+        first_generation = submitted[0][0]
+        window._playhead = 2.25
+        window._playing = True
+        window._pause()
+        self.assertTrue(window._frame_request_pending)
+
+        window._on_frame_result(
+            (first_generation, np.zeros((8, 8, 3), dtype=np.uint8), None))
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(submitted[1][2], 2.25)
+
+    def test_shorter_plan_clamps_playhead_and_pauses(self):
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tc1.mp4"))
+        self._add_sync(window, make_dummy_media(self.dir, "tc2.mp4"))
+        window._frame_debounce.stop()
+        window._playhead = 9.0
+        window.timeline.set_playhead(9.0)
+        window._playing = True
+        window._playback_timer.start()
+
+        window._clips.takeItem(1)
+        window._refresh_plan()
+
+        self.assertEqual(window._playhead, 5.0)
+        self.assertEqual(window.timeline.playhead_sec, 5.0)
+        self.assertFalse(window._playing)
+        self.assertFalse(window._playback_timer.isActive())
+        self.assertEqual(window._transport_time.text(), "5.0 / 5.0 s")
+
     def test_toggle_play_ignored_while_typing_in_line_edit(self):
         # Space must not steal typing: the toggle is a no-op while a text
         # input owns the focus.

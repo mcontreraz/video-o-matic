@@ -449,6 +449,8 @@ class MainWindow(QMainWindow):
         self._playing = False               # preview transport (T045)
         self._last_tick_mono = 0.0
         self._frame_in_flight = False       # ≤1 frame decode in the worker
+        self._frame_in_flight_generation: int | None = None
+        self._frame_request_pending = False  # coalesced latest-wins request
         self._transport_enabled = False
         self._render_worker: RenderWorker | None = None   # Automix & Render
         self._last_output_dir = None
@@ -569,6 +571,14 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        # A shorter/rebuilt plan must never leave the transport outside its
+        # timeline.  If playback lands at the new end, pause there.
+        if self._playhead > plan.total_duration_sec:
+            self._playhead = plan.total_duration_sec
+            self.timeline.set_playhead(self._playhead)
+            if self._playing:
+                self._playing = False
+                self._playback_timer.stop()
         # The plan changed → the master frame preview at the playhead is stale.
         self._frame_debounce.start()
         self._set_transport_enabled(bool(project.sources))
@@ -671,10 +681,17 @@ class MainWindow(QMainWindow):
     def _refresh_frame(self):
         project = self._build_project()
         if not project.sources:
+            self._frame_request_pending = False
             self._preview.set_placeholder("no clips — add videos to preview")
+            return
+        if self._frame_in_flight:
+            # Scrubs, edits and transport ticks collapse into one request for
+            # the newest playhead/project state.  Never grow the worker queue.
+            self._frame_request_pending = True
             return
         self._frame_generation += 1
         self._frame_in_flight = True      # T045: one decode in flight at most
+        self._frame_in_flight_generation = self._frame_generation
         from .persistence import project_to_dict
 
         self._worker.submit_frame(
@@ -683,13 +700,22 @@ class MainWindow(QMainWindow):
 
     def _on_frame_result(self, payload):
         generation, frame, error = payload
-        self._frame_in_flight = False     # decode done — transport may re-request
+        completed_active = generation == self._frame_in_flight_generation
+        if completed_active:
+            self._frame_in_flight = False
+            self._frame_in_flight_generation = None
         if generation != self._frame_generation or self._closing:
-            return                       # stale result — a newer request wins
-        if error:
+            pass                         # stale result — a newer request wins
+        elif error:
             self._preview.set_placeholder(f"preview unavailable: {error}")
-            return
-        self._preview.set_frame(frame)
+        else:
+            self._preview.set_frame(frame)
+        if (completed_active and self._frame_request_pending
+                and not self._closing):
+            # Pause/Stop/end and all intervening ticks resolve to the exact
+            # latest state immediately after the active decode completes.
+            self._frame_request_pending = False
+            self._refresh_frame()
 
     # ------------------------------------------------------------------ #
     # Preview transport (T045) — play/pause/stop over the real plan
@@ -703,6 +729,8 @@ class MainWindow(QMainWindow):
         if not enabled and self._playing:
             self._playing = False
             self._playback_timer.stop()
+        if not enabled:
+            self._frame_request_pending = False
         self._update_transport_buttons()
 
     def _update_transport_buttons(self):
@@ -734,8 +762,7 @@ class MainWindow(QMainWindow):
         self._last_tick_mono = time.monotonic()
         self._playback_timer.start()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+        self._refresh_frame()
 
     def _pause(self):
         if not self._playing:
@@ -743,8 +770,7 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._playback_timer.stop()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()   # catch the frame up to the paused playhead
+        self._refresh_frame()       # catch up to the exact paused playhead
 
     def _stop(self):
         self._playing = False
@@ -753,8 +779,7 @@ class MainWindow(QMainWindow):
         self.timeline.set_playhead(0.0)
         self._update_transport_time()
         self._update_transport_buttons()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+        self._refresh_frame()
 
     def _toggle_play(self):
         """Space-key handler — never steals typing from text inputs."""
@@ -787,8 +812,7 @@ class MainWindow(QMainWindow):
             self._playhead = nxt
             self.timeline.set_playhead(nxt)
             self._update_transport_time()
-        if not self._frame_in_flight:
-            self._refresh_frame()
+        self._refresh_frame()
 
     def _pick_clips(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -875,6 +899,7 @@ class MainWindow(QMainWindow):
             self._invalidate_analysis()
             self._debounce.stop()
             self._playback_timer.stop()
+            self._frame_request_pending = False
             self.setEnabled(False)
             self.statusBar().showMessage("closing after media worker finishes…")
             if self._render_worker is not None:
