@@ -48,6 +48,19 @@ class TestExtractSegment(unittest.TestCase):
         self.assertEqual(frames[0].shape, (360, 640, 3))
         self.assertEqual(frames[0].dtype, np.uint8)
 
+    def test_scale_halves_output_resolution(self):
+        # T050: the preview decodes at a reduced resolution (0.5 → 320x180).
+        frames = list(extract_segment(self.dir / "source.mp4", 2.0, 1.0,
+                                      scale=0.5))
+        self.assertTrue(frames)
+        self.assertEqual(frames[0].shape, (180, 320, 3))
+
+    def test_scale_validation(self):
+        with self.assertRaises(ValueError):
+            list(extract_segment(self.dir / "source.mp4", 0.0, 1.0, scale=0.0))
+        with self.assertRaises(ValueError):
+            list(extract_segment(self.dir / "source.mp4", 0.0, 1.0, scale=1.5))
+
     def test_zero_offset_full_range(self):
         frames = list(extract_segment(self.dir / "source.mp4", 0.0, 2.0))
         self.assertGreaterEqual(len(frames), 59)

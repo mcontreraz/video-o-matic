@@ -243,19 +243,24 @@ def render_image_overlays(frame, images, time_sec: float) -> "np.ndarray":
 # Combined frame operation (shared wiring lands with Director in T033)
 # --------------------------------------------------------------------------- #
 def render_overlay_frame(frame, project: Project, time_sec: float,
-                         *, total_sec: float | None = None) -> "np.ndarray":
+                         *, total_sec: float | None = None,
+                         font_scale: float = 1.0) -> "np.ndarray":
     """Compose text + image overlays onto `frame` (BGR uint8).
 
     This is the operation that `Director.preview_frame` and the render loop
     must share when T033 wires frame decoding and composition (ADR-0006 §3).
+    `font_scale` (T050) scales the text font by the preview-resolution factor,
+    so a preview composed on a small canvas stays WYSIWYG with the full-res
+    render (normalized image rects need no scaling).
     """
     config = project.overlays
     out = frame
     if text_visible(config, time_sec, total_sec if total_sec is not None else 0.0):
         h, w = out.shape[:2]
+        font_size = max(1, int(round(config.text_font_size * font_scale)))
         if config.text_position is not None:
             layer = render_text_layer(config.text, frame_size=(w, h),
-                                      font_size=config.text_font_size,
+                                      font_size=font_size,
                                       color=config.text_color,
                                       position=config.text_position)
         else:
@@ -263,7 +268,7 @@ def render_overlay_frame(frame, project: Project, time_sec: float,
             # normalized (text_x, text_y), exactly what the user dragged.
             layer = render_text_layer(
                 config.text, frame_size=(w, h),
-                font_size=config.text_font_size, color=config.text_color,
+                font_size=font_size, color=config.text_color,
                 position=None, anchor=config.text_anchor,
                 x=config.text_x, y=config.text_y)
         out = composite_text_layer(out, layer)

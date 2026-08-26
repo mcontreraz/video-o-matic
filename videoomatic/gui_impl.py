@@ -78,6 +78,7 @@ DEFAULT_SHOT_SEC = 5.0    # ADR-0007 default shot duration (never the whole file
 CACHE_DIR = Path.home() / ".video-o-matic" / "analysis-cache"
 DEBOUNCE_MS = 350         # form-change → plan refresh debounce
 PLAYBACK_TICK_MS = 33     # preview transport playhead cadence (≈30 Hz)
+PREVIEW_SCALE = 0.5       # T050: preview decodes/composes at half resolution
 
 
 def new_project() -> Project:
@@ -504,11 +505,11 @@ class MediaWorker(QThread):
     analysis_done = Signal(object)   # (generation, beats, bpm, error)
     probe_done = Signal(object)      # (generation, path, media_duration | None)
     frame_done = Signal(object)      # (generation, bgr_frame | None, error)
-    selection_done = Signal(object)  # (generation, ranges, indices, error)
 
     def __init__(self):
         super().__init__()
-        self._jobs: queue.Queue = queue.Queue()
+        self._jobs: queue.Queue = queue.Queue()      # analysis/probe
+        self._frame_jobs: queue.Queue = queue.Queue()  # frames: priority lane
         self._stop = threading.Event()
         self._preview_decoders = None       # T046: persistent-preview pipes
 
@@ -519,27 +520,23 @@ class MediaWorker(QThread):
         self._jobs.put({"kind": "probe", "generation": generation,
                         "path": path})
 
-    def submit_select(self, generation: int, project_dict: dict,
-                      candidate_indices: tuple):
-        # P001b: ADR-0004 auto selection (audio-scored highlights) off-thread.
-        self._jobs.put({"kind": "select", "generation": generation,
-                        "project_dict": project_dict,
-                        "candidate_indices": tuple(candidate_indices)})
-
     def submit_frame(self, generation: int, project_dict: dict,
                      playhead: float, beats: tuple, bpm: float | None,
                      exact: bool = False, ranges: tuple = ()):
         # T046: `exact` decodes (scrub/pause/stop) use the accurate per-frame
         # path; playback ticks use the persistent ffmpeg pipe (ADR-0002).
         # P001b: `ranges` keep the preview plan == the selected highlights.
-        self._jobs.put({"kind": "frame", "generation": generation,
-                        "project_dict": project_dict, "playhead": playhead,
-                        "beats": beats, "bpm": bpm, "exact": exact,
-                        "ranges": tuple(ranges)})
+        # T050: frame jobs ride a priority lane so heavy jobs (selection/
+        # analysis) never stall playback delivery.
+        self._frame_jobs.put({"kind": "frame", "generation": generation,
+                              "project_dict": project_dict, "playhead": playhead,
+                              "beats": beats, "bpm": bpm, "exact": exact,
+                              "ranges": tuple(ranges)})
 
     def request_shutdown(self):
         self._stop.set()
         self._jobs.put({"kind": "stop"})
+        self._frame_jobs.put({"kind": "stop"})
 
     def shutdown(self):
         """Synchronous teardown for tests; product close is asynchronous."""
@@ -549,12 +546,20 @@ class MediaWorker(QThread):
     def run(self):
         try:
             while not self._stop.is_set():
+                # T050: BLOCK on the frame lane (the hot path during playback)
+                # so a frame request is picked up the moment it arrives; the
+                # analysis/probe lane is drained only when no frame is queued.
                 try:
-                    job = self._jobs.get(timeout=0.2)
+                    job = self._frame_jobs.get(timeout=0.2)
                 except queue.Empty:
-                    continue
+                    job = None
+                if job is None:
+                    try:
+                        job = self._jobs.get_nowait()
+                    except queue.Empty:
+                        continue
                 if job["kind"] == "stop":
-                    break
+                    continue
                 if job["kind"] == "analyze":
                     generation = job["generation"]
                     try:
@@ -602,55 +607,91 @@ class MediaWorker(QThread):
                         if not job.get("exact"):
                             if self._preview_decoders is None:
                                 from .preview import PreviewDecoderCache
-                                self._preview_decoders = PreviewDecoderCache()
+                                self._preview_decoders = PreviewDecoderCache(
+                                    scale=PREVIEW_SCALE)
                             decoder = self._preview_decoders
+                        # T050: the preview composes at half resolution (with a
+                        # matching font scale) so playback stays fluid; the
+                        # render path never passes a preview scale.
                         frame = director.preview_frame(
-                            job["playhead"], decoder=decoder)
+                            job["playhead"], decoder=decoder,
+                            preview_scale=PREVIEW_SCALE)
                         self.frame_done.emit((generation, frame, None))
                     except Exception as exc:  # worker boundary: always report
                         self.frame_done.emit((generation, None, str(exc)))
-                elif job["kind"] == "select":
-                    # P001b: ADR-0004 auto selection with audio-scored
-                    # highlights, off the Qt thread (visual sampling spawns
-                    # ffmpeg; the persistent cache makes repeats cheap).
-                    generation = job["generation"]
-                    try:
-                        from .clip_analysis import (
-                            SelectionConfig, sample_clip, select_all_ranges,
-                        )
-                        from .persistence import project_from_dict
-
-                        project = project_from_dict(job["project_dict"])
-                        analyses: list = []
-                        audio_analyses: list = []
-                        for clip in project.sources:
-                            try:
-                                analyses.append(sample_clip(
-                                    clip.source_path, cache_dir=CACHE_DIR))
-                                audio_analyses.append(analyze_audio(
-                                    clip.source_path, cache_dir=CACHE_DIR))
-                            except Exception:
-                                # unprobeable/undecodable source → skip it
-                                analyses.append(None)
-                                audio_analyses.append(None)
-                        if not any(a is not None for a in analyses):
-                            raise RuntimeError(
-                                "no source could be sampled for selection")
-                        ranges = select_all_ranges(
-                            project, analyses, audio_analyses=audio_analyses,
-                            candidate_indices=job["candidate_indices"],
-                            config=SelectionConfig(audio_weight=0.35))
-                        self.selection_done.emit(
-                            (generation, ranges,
-                             job["candidate_indices"], None))
-                    except Exception as exc:  # worker boundary: always report
-                        self.selection_done.emit(
-                            (generation, (), job["candidate_indices"],
-                             str(exc)))
         finally:
             if self._preview_decoders is not None:
                 self._preview_decoders.close()
                 self._preview_decoders = None
+
+
+class SelectionWorker(QThread):
+    """P001b/T050: ADR-0004 auto selection on its own thread.
+
+    Runs the audio-scored highlight selection (`sample_clip` visual sampling
+    spawns ffmpeg per source; the persistent cache makes repeats cheap). The
+    selection NEVER shares the frame-decoding queue, so a heavy first-run
+    selection cannot stall preview playback.
+    """
+
+    selection_done = Signal(object)  # (generation, ranges, indices, error)
+
+    def __init__(self):
+        super().__init__()
+        self._jobs: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+
+    def submit(self, generation: int, project_dict: dict,
+               candidate_indices: tuple):
+        self._jobs.put((generation, project_dict, tuple(candidate_indices)))
+
+    def request_shutdown(self):
+        self._stop.set()
+        self._jobs.put(None)
+
+    def shutdown(self):
+        """Synchronous teardown for tests; product close is asynchronous."""
+        self.request_shutdown()
+        self.wait()
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                job = self._jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if job is None:
+                break
+            generation, project_dict, indices = job
+            try:
+                from .clip_analysis import (
+                    SelectionConfig, sample_clip, select_all_ranges,
+                )
+                from .persistence import project_from_dict
+
+                project = project_from_dict(project_dict)
+                analyses: list = []
+                audio_analyses: list = []
+                for clip in project.sources:
+                    try:
+                        analyses.append(sample_clip(
+                            clip.source_path, cache_dir=CACHE_DIR))
+                        audio_analyses.append(analyze_audio(
+                            clip.source_path, cache_dir=CACHE_DIR))
+                    except Exception:
+                        # unprobeable/undecodable source → skip it
+                        analyses.append(None)
+                        audio_analyses.append(None)
+                if not any(a is not None for a in analyses):
+                    raise RuntimeError(
+                        "no source could be sampled for selection")
+                ranges = select_all_ranges(
+                    project, analyses, audio_analyses=audio_analyses,
+                    candidate_indices=indices,
+                    config=SelectionConfig(audio_weight=0.35))
+                self.selection_done.emit((generation, ranges, indices, None))
+            except Exception as exc:  # worker boundary: always report
+                self.selection_done.emit((generation, (), indices, str(exc)))
 
 
 class RenderWorker(QThread):
@@ -759,9 +800,14 @@ class MainWindow(QMainWindow):
         self._worker.analysis_done.connect(self._on_analysis_result)
         self._worker.probe_done.connect(self._on_probe_result)
         self._worker.frame_done.connect(self._on_frame_result)
-        self._worker.selection_done.connect(self._on_selection_result)
         self._worker.finished.connect(self._finish_close)
         self._worker.start()
+        # T050: the selection runs on its own thread so a heavy first-run
+        # selection never stalls frame delivery.
+        self._selection_worker = SelectionWorker()
+        self._selection_worker.selection_done.connect(self._on_selection_result)
+        self._selection_worker.finished.connect(self._finish_close)
+        self._selection_worker.start()
         # T047/T048: overlay/text editing on the preview writes normalized
         # rects back to the editor.
         self._preview.overlay_selected.connect(self._on_overlay_selected)
@@ -868,10 +914,10 @@ class MainWindow(QMainWindow):
         # The empty editor has a useful zero-length plan. Once it contains
         # media, never paint a stale or semantically invalid plan.
         self._maybe_run_analysis(project)
-        # P001b: refresh the auto selection when clips/selection changed. The
-        # visual sampling runs off-thread; the plan first shows without ranges
-        # and updates when `selection_done` lands.
-        if self._selection_dirty and project.sources:
+        # P001b: refresh the auto selection when clips/selection changed. T050:
+        # never start a heavy selection mid-playback — the frame queue must
+        # stay fluid; the selection runs again on pause/stop if still dirty.
+        if self._selection_dirty and project.sources and not self._playing:
             self._submit_selection()
         wanted = (project.sources[0].source_path
                   if project.sync_to_bpm and project.sources else None)
@@ -895,9 +941,11 @@ class MainWindow(QMainWindow):
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
         self._moment_btn.setEnabled(bool(project.sources))
         self._preview_images = project.overlays.images   # T047: chrome overlays
-        # T048: text chrome follows the editor's free placement.
+        # T048/T050: text chrome follows the editor's free placement, measured
+        # at the scaled preview font (the render scales by PREVIEW_SCALE too).
         self._preview.set_text_placement(
-            project.overlays.text, project.overlays.text_font_size,
+            project.overlays.text,
+            int(project.overlays.text_font_size * PREVIEW_SCALE),
             project.overlays.text_anchor,
             project.overlays.text_x, project.overlays.text_y)
         # A shorter/rebuilt plan must never leave the transport outside its
@@ -1016,7 +1064,7 @@ class MainWindow(QMainWindow):
         self._candidate_indices = indices[:len(project.sources)]
         from .persistence import project_to_dict
 
-        self._worker.submit_select(
+        self._selection_worker.submit(
             self._selection_generation, project_to_dict(project),
             tuple(self._candidate_indices))
 
@@ -1231,6 +1279,7 @@ class MainWindow(QMainWindow):
                 self._audio_player.pause()
             except Exception:
                 pass
+        self._maybe_run_selection()          # T050: deferred during playback
         self._refresh_frame(exact=True)  # catch up to the exact paused playhead
 
     def _stop(self):
@@ -1241,7 +1290,13 @@ class MainWindow(QMainWindow):
         self._update_transport_time()
         self._update_transport_buttons()
         self._stop_preview_audio()
+        self._maybe_run_selection()          # T050: deferred during playback
         self._refresh_frame(exact=True)
+
+    def _maybe_run_selection(self):
+        """Run a selection deferred while the transport was playing (T050)."""
+        if self._selection_dirty and self._clips.count():
+            self._submit_selection()
 
     def _toggle_play(self):
         """Space-key handler — never steals typing from text inputs."""
@@ -1271,6 +1326,7 @@ class MainWindow(QMainWindow):
             self._playback_timer.stop()
             self._update_transport_buttons()
             self._stop_preview_audio()
+            self._maybe_run_selection()     # T050: deferred during playback
         else:
             self._playhead = nxt
             self.timeline.set_playhead(nxt)
@@ -1441,11 +1497,13 @@ class MainWindow(QMainWindow):
             self._frame_request_pending = False
             self._stop_preview_audio()
             self.setEnabled(False)
-            self.statusBar().showMessage("closing after media worker finishes…")
+            self.statusBar().showMessage("closing after media workers finish…")
             if self._render_worker is not None:
                 self._render_worker.cancel()     # best-effort; QThread reaped on exit
             self._worker.request_shutdown()
-        if self._worker.isRunning():
+            self._selection_worker.request_shutdown()
+        if (self._worker.isRunning()
+                or self._selection_worker.isRunning()):
             event.ignore()
         else:
             event.accept()

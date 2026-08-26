@@ -105,7 +105,7 @@ def probe(path: str | Path) -> MediaInfo | None:
 
 
 def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
-                    *, fps: int = 30) -> Iterator["np.ndarray"]:
+                    *, fps: int = 30, scale: float | None = None) -> Iterator["np.ndarray"]:
     """Yield BGR frames for [start, start+duration], normalized to `fps` (T007).
 
     - **FR-E02 software fallback**: the run is retried without `-hwaccel` when
@@ -114,6 +114,10 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
     - **FR-E01 fps normalization**: the `fps` filter is applied when the source
       is VFR **or** its rate differs from the target (a VFR source whose
       average happens to equal the target still gets normalized).
+    - **`scale` (T050)**: a preview-resolution fraction (e.g. 0.5 halves every
+      side) applied through the same `-vf` chain — the preview decodes small
+      frames instead of the full source resolution. The GUI composes at that
+      scale with a matching `font_scale`; the render never scales.
     - **Geometry**: FFmpeg applies the source Display Matrix; `probe()` exposes
       the canonical rotation so the raw-frame reader uses the resulting visual
       dimensions. Phone videos therefore arrive upright without losing
@@ -132,6 +136,8 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
         raise ValueError("start_sec must be >= 0")
     if not isinstance(fps, int) or isinstance(fps, bool) or fps <= 0:
         raise ValueError("fps must be a positive integer")
+    if scale is not None and not (math.isfinite(scale) and 0 < scale <= 1.0):
+        raise ValueError("scale must be in (0, 1]")
 
     info = probe(src)
     if info is None:
@@ -146,21 +152,31 @@ def extract_segment(source: str | Path, start_sec: float, duration_sec: float,
 
     hwaccel = detect().hwaccel
     normalize = info.variable_fps or abs(info.fps - fps) > 1e-6
+    output_width = info.display_width
+    output_height = info.display_height
+    if scale is not None:
+        output_width = max(1, int(round(output_width * scale)))
+        output_height = max(1, int(round(output_height * scale)))
+    frame_bytes = output_width * output_height * 3
+    shape = (output_height, output_width, 3)
+
+    def _vf_chain() -> str:
+        filters = []
+        if normalize:
+            filters.append(f"fps={fps}")
+        if scale is not None:
+            filters.append(f"scale={output_width}:{output_height}")
+        return ",".join(filters)
 
     def _build_cmd(use_hw: bool) -> list[str]:
         cmd = ["ffmpeg", "-v", "error"]
         if use_hw and hwaccel:
             cmd += ["-hwaccel", hwaccel]
         cmd += ["-i", str(src), "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec:.6f}"]
-        if normalize:
-            cmd += ["-vf", f"fps={fps}"]
+        if chain := _vf_chain():
+            cmd += ["-vf", chain]
         cmd += ["-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
         return cmd
-
-    output_width = info.display_width
-    output_height = info.display_height
-    frame_bytes = output_width * output_height * 3
-    shape = (output_height, output_width, 3)
 
     def gen():
         use_hw = hwaccel is not None

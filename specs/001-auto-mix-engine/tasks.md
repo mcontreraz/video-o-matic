@@ -187,6 +187,14 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T050 Preview fluido: pipeline de preview a media resolución
+  (`PREVIEW_SCALE=0.5` — decode y compose a ~540p con `font_scale` para texto,
+  WYSIWYG intacto porque el widget muestra el frame compuesto; el render sigue
+  a resolución completa), selección automática movida a su propio `SelectionWorker`
+  (nunca bloquea la entrega de frames), y lane de prioridad en el MediaWorker
+  (el bloqueo del loop vive en la cola de frames — un frame job se toma al
+  instante; el análisis/probe se drena solo cuando no hay frames). Medido: de
+  ~4fps con cortes a ~27-30fps entregados
 - [x] T049 Layout de dos columnas (enmienda ADR-0002): splitter horizontal —
   izquierda con tabs **Controls** (nombre, sync BPM, transición, texto,
   imágenes PNG, fades, render/progreso/cancelar/abrir) y **Videos** (lista +

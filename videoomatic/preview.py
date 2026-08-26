@@ -42,7 +42,10 @@ RELAUNCH_FORWARD_SEC = 2.0
 class PersistentFrameDecoder:
     """Sequential BGR frame source over a single long-lived ffmpeg pipe."""
 
-    def __init__(self, path, *, fps: int | None = None):
+    def __init__(self, path, *, fps: int | None = None,
+                 scale: float | None = None):
+        if scale is not None and not (math.isfinite(scale) and 0 < scale <= 1.0):
+            raise ValueError("scale must be in (0, 1]")
         self._path = str(path)
         info = probe(self._path)
         if info is None or info.width <= 0 or info.height <= 0:
@@ -50,6 +53,10 @@ class PersistentFrameDecoder:
                 f"cannot probe source for persistent preview: {self._path}")
         self._width = info.display_width
         self._height = info.display_height
+        if scale is not None:
+            self._width = max(1, int(round(self._width * scale)))
+            self._height = max(1, int(round(self._height * scale)))
+        self._scale = scale
         self._frame_bytes = self._width * self._height * 3
         self._shape = (self._height, self._width, 3)
         self._src_fps = (float(info.fps) if info.fps > 0
@@ -64,9 +71,12 @@ class PersistentFrameDecoder:
     # process lifecycle
     # ------------------------------------------------------------------ #
     def _build_cmd(self, seek_sec: float) -> list[str]:
-        return ["ffmpeg", "-v", "error",
-                "-ss", f"{seek_sec:.6f}", "-i", self._path,
-                "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        cmd = ["ffmpeg", "-v", "error",
+               "-ss", f"{seek_sec:.6f}", "-i", self._path]
+        if self._scale is not None:
+            cmd += ["-vf", f"scale={self._width}:{self._height}"]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        return cmd
 
     def _launch(self, seek_sec: float):
         self.close()
@@ -213,10 +223,11 @@ class PreviewDecoderCache:
     least-recently-used decoder closes when the cache is full.
     """
 
-    def __init__(self, max_open: int = 2):
+    def __init__(self, max_open: int = 2, scale: float | None = None):
         self._decoders: dict[str, PersistentFrameDecoder] = {}
         self._order: list[str] = []
         self._max_open = max(1, max_open)
+        self._scale = scale
 
     def frame_at(self, path: str, media_sec: float) -> "np.ndarray":
         decoder = self._decoders.get(path)
@@ -224,7 +235,7 @@ class PreviewDecoderCache:
             if len(self._order) >= self._max_open:
                 oldest = self._order.pop(0)
                 self._decoders.pop(oldest, None).close()
-            decoder = PersistentFrameDecoder(path)
+            decoder = PersistentFrameDecoder(path, scale=self._scale)
             self._decoders[path] = decoder
             self._order.append(path)
         else:

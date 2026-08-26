@@ -90,9 +90,10 @@ class TestGuiShell(unittest.TestCase):
         from videoomatic.gui_impl import MainWindow
 
         window = MainWindow(project=project)
-        # Always stop the media worker — even when a test fails midway, so
-        # Qt never aborts on a destroyed-but-running QThread.
+        # Always stop the media + selection workers — even when a test fails
+        # midway, so Qt never aborts on a destroyed-but-running QThread.
         self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
         return window
 
     def _add_sync(self, window, path: Path):
@@ -216,6 +217,8 @@ class TestGuiShell(unittest.TestCase):
             fade_in_sec=0.5, fade_out_sec=0.75,
         )
         window = MainWindow(project=full)
+        self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
         out = self.dir / "preserved.json"
         self.assertTrue(window._save_to(str(out)))
         reloaded = load_project(out)
@@ -356,7 +359,9 @@ class TestGuiShell(unittest.TestCase):
         self.assertTrue(window._closing)
 
         finished_event = mock.Mock()
-        with mock.patch.object(window._worker, "isRunning", return_value=False):
+        with (mock.patch.object(window._worker, "isRunning", return_value=False),
+              mock.patch.object(window._selection_worker, "isRunning",
+                                return_value=False)):
             window.closeEvent(finished_event)
         finished_event.accept.assert_called_once_with()
         window._worker.shutdown()
@@ -1033,6 +1038,53 @@ class TestGuiShell(unittest.TestCase):
         worker = RenderWorker(window.project, ranges=ranges)
         self.assertEqual(worker._ranges, ranges)
         self.assertEqual(worker._ranges[0].start_sec, 1.0)
+        window._worker.shutdown()
+
+    def test_playback_delivers_fluid_frames(self):
+        # T050 regression: playback must deliver continuous frames — never
+        # stall behind heavy jobs (selection/analysis) or per-frame decodes.
+        # A 1080p source played for 3s must deliver ≥ 15 fps on this machine.
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        from PySide6.QtWidgets import QApplication
+
+        from videoomatic.gui_impl import MainWindow
+
+        clip = self.dir / "fluid.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=6:r=30:size=1920x1080",
+             "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+             str(clip)],
+            check=True)
+        window = self._window()
+        window._on_probe_result((window._project_generation, str(clip), 6.0))
+        frames = {"n": 0}
+        orig = window._preview.set_frame
+
+        def counting_frame(bgr, images=()):
+            frames["n"] += 1
+            return orig(bgr, images)
+
+        window._preview.set_frame = counting_frame
+        app = QApplication.instance()
+
+        window._playhead = 0.5
+        window._play()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        window._pause()
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.01)
+        fps = frames["n"] / 3.0
+        self.assertGreaterEqual(fps, 15.0,
+                                f"playback too choppy: {fps:.1f} fps")
         window._worker.shutdown()
 
 

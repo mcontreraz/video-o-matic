@@ -119,6 +119,19 @@ class TestPersistentDecoder(unittest.TestCase):
         finally:
             decoder.close()
 
+    def test_scale_halves_output_resolution(self):
+        # T050: the preview pipe decodes at a reduced resolution.
+        from videoomatic.preview import PersistentFrameDecoder
+
+        decoder = PersistentFrameDecoder(str(self.clip_a), scale=0.5)
+        try:
+            frame = decoder.frame_at(0.5)
+            self.assertEqual(frame.shape, (90, 160, 3))   # 320x180 → half
+        finally:
+            decoder.close()
+        with self.assertRaises(ValueError):
+            PersistentFrameDecoder(str(self.clip_a), scale=1.5)
+
     def test_close_is_idempotent(self):
         from videoomatic.preview import PersistentFrameDecoder
 

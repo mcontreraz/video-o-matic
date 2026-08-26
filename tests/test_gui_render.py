@@ -103,6 +103,7 @@ class TestGuiRenderWiring(unittest.TestCase):
 
         window = MainWindow()
         self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
         return window
 
     def test_render_button_enables_with_clips(self):
