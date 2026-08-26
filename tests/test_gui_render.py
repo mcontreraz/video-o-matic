@@ -175,7 +175,7 @@ class TestGuiRenderWiring(unittest.TestCase):
             transition=TransitionConfig(kind="cut", duration_sec=0.0),
             overlays=OverlayConfig(), voice_over=VoiceOverConfig())
         out = self.dir / "cadence-out"
-        worker = RenderWorker(proj, out_dir=str(out))
+        worker = RenderWorker(proj, out_dir=str(out), smooth=False)
         holder = {}
         worker.finished_ok.connect(lambda r: holder.setdefault("r", r))
         worker.failed.connect(lambda e: holder.setdefault("e", e))
@@ -189,6 +189,39 @@ class TestGuiRenderWiring(unittest.TestCase):
              "stream=r_frame_rate", "-of", "csv=p=0",
              holder["r"].outputs[0]], capture_output=True, text=True)
         self.assertIn("24", probe.stdout)   # uniform 24fps output
+
+    def test_render_worker_smooth_motion_interpolates_to_60fps(self):
+        # T057: smooth motion interpolates a 24fps source to a 60fps output.
+        from videoomatic.gui_impl import RenderWorker
+        from videoomatic.models import (ClipConfig, OverlayConfig, Project,
+                                        TransitionConfig, VoiceOverConfig)
+
+        src = self.dir / "smooth24.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=2:r=24:size=320x180",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+             "-c:v", "libx264", "-c:a", "aac", "-shortest", str(src)],
+            check=True)
+        proj = Project(name="smooth", sources=[
+            ClipConfig(source_path=str(src), duration_sec=2.0)],
+            transition=TransitionConfig(kind="cut", duration_sec=0.0),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+        out = self.dir / "smooth-out"
+        worker = RenderWorker(proj, out_dir=str(out), smooth=True)
+        holder = {}
+        worker.finished_ok.connect(lambda r: holder.setdefault("r", r))
+        worker.failed.connect(lambda e: holder.setdefault("e", e))
+        worker.start()
+        ok = wait_for(lambda: "r" in holder or "e" in holder, timeout=120)
+        worker.wait()
+        self.assertTrue(ok, holder)
+        self.assertNotIn("e", holder)
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=r_frame_rate", "-of", "csv=p=0",
+             holder["r"].outputs[0]], capture_output=True, text=True)
+        self.assertIn("60", probe.stdout)   # interpolated to 60fps
 
     def test_render_worker_cancellation_leaves_nothing(self):
         from videoomatic.gui_impl import RenderWorker

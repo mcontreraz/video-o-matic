@@ -43,7 +43,8 @@ class PersistentFrameDecoder:
     """Sequential BGR frame source over a single long-lived ffmpeg pipe."""
 
     def __init__(self, path, *, fps: int | None = None,
-                 scale: float | None = None, canvas: tuple[int, int] | None = None):
+                 scale: float | None = None, canvas: tuple[int, int] | None = None,
+                 smooth_fps: int | None = None):
         if scale is not None and not (math.isfinite(scale) and 0 < scale <= 1.0):
             raise ValueError("scale must be in (0, 1]")
         self._path = str(path)
@@ -70,7 +71,15 @@ class PersistentFrameDecoder:
         # T055: a target `fps` normalizes the pipe with `-vf fps=N` (FR-E01) —
         # the old per-frame path did this, and without it a 24fps source
         # feeding a 30fps render/preview plays slow + jerky and hits EOF.
-        self._target_fps = float(fps) if fps else None
+        # T057: `smooth_fps` (render) interpolates low-fps sources up to the
+        # target with ffmpeg's motion-compensated minterpolate — a 24fps
+        # source becomes genuinely fluid at 60fps.
+        if smooth_fps is not None:
+            self._smooth_fps = int(smooth_fps)
+            self._target_fps = float(self._smooth_fps)
+        else:
+            self._smooth_fps = None
+            self._target_fps = float(fps) if fps else None
         self._src_fps = (float(info.fps) if info.fps > 0
                          else (self._target_fps or 30.0))
         self._step = 1.0 / (self._target_fps or self._src_fps)
@@ -85,7 +94,14 @@ class PersistentFrameDecoder:
     # ------------------------------------------------------------------ #
     def _build_cmd(self, seek_sec: float) -> list[str]:
         filters: list[str] = []
-        if self._target_fps is not None:
+        if self._smooth_fps is not None:
+            # T057: motion-compensated interpolation FIRST (at source res,
+            # cheapest), then scale/pad to the canvas. 24fps → genuinely
+            # fluid 60fps output.
+            filters.append(
+                f"minterpolate=fps={self._smooth_fps}:mi_mode=mci:"
+                f"mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+        elif self._target_fps is not None:
             filters.append(f"fps={int(round(self._target_fps))}")
         if self._canvas is not None:
             from .geometry import contain_scale
@@ -277,13 +293,14 @@ class PreviewDecoderCache:
 
     def __init__(self, max_open: int = 2, scale: float | None = None,
                  canvas: tuple[int, int] | None = None,
-                 fps: int | None = None):
+                 fps: int | None = None, smooth_fps: int | None = None):
         self._decoders: dict[str, PersistentFrameDecoder] = {}
         self._order: list[str] = []
         self._max_open = max(1, max_open)
         self._scale = scale
         self._canvas = canvas
         self._fps = fps
+        self._smooth_fps = smooth_fps
 
     def frame_at(self, path: str, media_sec: float) -> "np.ndarray":
         decoder = self._decoders.get(path)
@@ -292,7 +309,8 @@ class PreviewDecoderCache:
                 oldest = self._order.pop(0)
                 self._decoders.pop(oldest, None).close()
             decoder = PersistentFrameDecoder(
-                path, scale=self._scale, canvas=self._canvas, fps=self._fps)
+                path, scale=self._scale, canvas=self._canvas, fps=self._fps,
+                smooth_fps=self._smooth_fps)
             self._decoders[path] = decoder
             self._order.append(path)
         else:

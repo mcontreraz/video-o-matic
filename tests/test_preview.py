@@ -168,6 +168,18 @@ class TestPersistentDecoder(unittest.TestCase):
         finally:
             decoder.close()
 
+    def test_smooth_fps_interpolates_to_target(self):
+        # T057: minterpolate raises the pipe cadence (30fps source -> 60).
+        from videoomatic.preview import PersistentFrameDecoder
+
+        decoder = PersistentFrameDecoder(str(self.clip_a), smooth_fps=60)
+        try:
+            frames = [decoder.frame_at(i / 60.0) for i in range(60)]
+            self.assertEqual(len(frames), 60)   # 1s of 60fps interpolated
+            self.assertIn("minterpolate", " ".join(decoder._build_cmd(0.0)))
+        finally:
+            decoder.close()
+
     def test_close_is_idempotent(self):
         from videoomatic.preview import PersistentFrameDecoder
 

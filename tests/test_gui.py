@@ -215,6 +215,16 @@ class TestGuiShell(unittest.TestCase):
         # the real 24fps fixture (created on demand in the fluidity test) is
         # covered end-to-end by test_render_worker_cadence below.
 
+    def test_smooth_output_fps_interpolates_low_sources(self):
+        # T057: low-fps sources interpolate to the 60fps smooth target;
+        # already-fast sources keep their rate.
+        from videoomatic.gui_impl import smooth_output_fps
+
+        self.assertEqual(smooth_output_fps(24), 60)
+        self.assertEqual(smooth_output_fps(30), 60)
+        self.assertEqual(smooth_output_fps(60), 60)
+        self.assertEqual(smooth_output_fps(120), 120)
+
     def test_probe_result_carries_fps_and_plan_uses_it(self):
         # T056: the probe reports the source fps; the editor plan runs at it.
         from PySide6.QtCore import Qt

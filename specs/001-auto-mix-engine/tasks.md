@@ -187,6 +187,11 @@ ruta Director que usará el render).
   (save escribe free, load migra presets), GUI sin combo de posición — el texto
   se selecciona y arrastra en el preview igual que los PNG (las imágenes ganan
   en hit-test porque se renderizan encima)
+- [x] T057 Smooth motion (interpolación a 60fps): checkbox "Smooth motion (60 fps)"
+  en Controls (default ON). Para fuentes < 60fps el pipe del render aplica
+  `minterpolate` (mi_mode=mci, motion-compensated) → frames intermedios reales
+  → 24fps se ve genuinamente fluido a 60fps (0.4× real-time aprox; OFF vuelve a
+  cadencia uniforme rápida). El preview sigue a la fps nativa (interactivo)
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente
