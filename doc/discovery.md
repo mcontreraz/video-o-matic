@@ -35,6 +35,10 @@
   the platform hwaccel (VideoToolbox on macOS), retrying in software if
   initialization fails before the first frame. Interactive preview remains
   software-decoded for predictable scrub and teardown.
+- **Compressed-audio priming**: T059 (2026-08-26) rebases decoded segments
+  before padding and clamps the final master to its exact 48 kHz sample clock.
+  Opus/AAC priming or discard padding therefore cannot shorten the WAV by a
+  millisecond and falsely fail transactional publication.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

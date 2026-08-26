@@ -197,6 +197,10 @@ ruta Director que usará el render).
   decoder persistente del render usa el hwaccel detectado (`videotoolbox` en
   macOS) con fallback a software si falla antes del primer frame; el preview
   interactivo permanece software-only para cierre y scrub predecibles
+- [x] T059 Duración exacta del audio maestro con priming Opus/AAC: los segmentos
+  se rebasan antes de `apad` y el mix final se pad/trim-ea sobre el reloj de
+  48 kHz. Un MP4/Opus que decodifica 48 muestras corto ya produce exactamente
+  96.000 muestras para 2 s y no aborta el render por `1.999 != 2.000`
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente

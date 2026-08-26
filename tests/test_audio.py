@@ -314,6 +314,30 @@ class TestAudioMix(unittest.TestCase):
         y = load_mono(out)
         self.assertAlmostEqual(float(np.max(np.abs(y))), 0.0, places=6)
 
+    def test_opus_priming_is_padded_to_exact_master_duration(self):
+        # T059 regression: MP4/Opus may decode 48 samples short (1.999 s for
+        # a 2.000 s clip). The master must still contain exactly 96,000 frames.
+        source = self.dir / "opus_priming.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=2:r=25:size=160x90",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
+             "-c:v", "libx264", "-c:a", "libopus", "-shortest", str(source)],
+            check=True)
+        project = make_project((source, 2.0, {}))
+        out = self.dir / "master_opus.wav"
+        mix_master_audio(project, str(out), total_sec=2.0)
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=duration_ts,time_base,duration",
+             "-of", "json", str(out)], capture_output=True, text=True,
+            check=True)
+        import json
+
+        stream = json.loads(probe.stdout)["streams"][0]
+        self.assertEqual(int(stream["duration_ts"]), 2 * SR)
+        self.assertEqual(stream["time_base"], f"1/{SR}")
+
     def test_vo_fades_wrap_both_edges_of_intro_and_outro(self):
         # Ambos fades envuelven CADA locución. En particular, el outro debe
         # aplicar los fades antes de adelay para que sus tiempos sean locales.
