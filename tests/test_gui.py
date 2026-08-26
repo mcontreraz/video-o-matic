@@ -975,6 +975,66 @@ class TestGuiShell(unittest.TestCase):
         self.assertAlmostEqual(reloaded.overlays.text_y, 0.7)
         window._worker.shutdown()
 
+    # ------------------------------------------------------------------ #
+    # Auto selection + "otro momento" (P001b, ADR-0004)
+    # ------------------------------------------------------------------ #
+    def test_selection_error_degrades_gracefully(self):
+        # P001b: unprobeable sources → selection reports the error, keeps no
+        # ranges and never crashes the plan/preview.
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "selbad.mp4"))
+        window._submit_selection()
+        ok = wait_for(lambda: "selection unavailable"
+                      in window.statusBar().currentMessage(), timeout=15)
+        self.assertTrue(ok, "selection error never surfaced")
+        self.assertEqual(window._selected_ranges, ())
+        self.assertIsNotNone(window.timeline.plan)
+        window._worker.shutdown()
+
+    def test_otro_momento_advances_candidate(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        from videoomatic.gui_impl import MainWindow
+
+        clip = self.dir / "sel.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=duration=8:r=30:size=320x180",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+             "-c:v", "libx264", "-c:a", "aac", "-pix_fmt", "yuv420p",
+             "-shortest", str(clip)],
+            check=True)
+        window = self._window()
+        window._on_probe_result((window._project_generation, str(clip), 8.0))
+        ok = wait_for(lambda: window._selected_ranges or
+                      "auto selection" in window.statusBar().currentMessage(),
+                      timeout=20)
+        self.assertTrue(ok, "initial auto selection never landed")
+        self.assertTrue(window._moment_btn.isEnabled())
+        window._another_moment()
+        ok = wait_for(lambda: window._candidate_indices == [1], timeout=20)
+        self.assertTrue(ok, "otro momento never advanced the highlight")
+        self.assertTrue(window._moment_btn.isEnabled())
+        window._worker.shutdown()
+
+    def test_render_worker_carries_ranges(self):
+        from videoomatic.gui_impl import RenderWorker
+        from videoomatic.models import SelectedClipRange
+
+        ranges = (SelectedClipRange(clip_index=0, start_sec=1.0,
+                                    duration_sec=5.0, automatic=True,
+                                    score=0.5, reasons=()),)
+        window = self._window()
+        worker = RenderWorker(window.project, ranges=ranges)
+        self.assertEqual(worker._ranges, ranges)
+        self.assertEqual(worker._ranges[0].start_sec, 1.0)
+        window._worker.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
