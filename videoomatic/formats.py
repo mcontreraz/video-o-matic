@@ -20,7 +20,13 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "expor
 
 
 def default_profiles() -> list[ExportProfile]:
-    return list(DEFAULT_EXPORT_PROFILES)
+    """T053: the app renders ONE 16:9 video (youtube) by default.
+
+    The 9:16 "tiktok" output was removed per product request — the default
+    export is a single 1920×1080 MP4. The profile remains defined so an
+    explicit profile list can still request it, but the default is 16:9 only.
+    """
+    return [p for p in DEFAULT_EXPORT_PROFILES if p.name == "youtube"]
 
 
 def load_profiles(path: str | Path | None = None) -> list[ExportProfile]:

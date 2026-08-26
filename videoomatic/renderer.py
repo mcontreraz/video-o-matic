@@ -675,6 +675,14 @@ class Director:
         workspace = TempWorkspace()
         writers: list[FrameWriter] = []
         outputs: dict[str, Path] = {}
+        # T052: the render decodes through the SAME persistent ffmpeg pipe as
+        # the preview (one launch per source, sequential frames) instead of
+        # spawning ffmpeg per frame — the per-frame launch path measured
+        # ~427ms/frame; the pipe decodes ~60fps at 1080p. Full resolution
+        # (scale=None): the master must stay pixel-exact for the export.
+        from .preview import PreviewDecoderCache
+
+        decoder_cache = PreviewDecoderCache()
         try:
             # Master audio: mixed once (lossless PCM in the workspace) and
             # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).
@@ -701,8 +709,9 @@ class Director:
                     if cancel_event is not None and cancel_event.is_set():
                         raise _RenderCancelled(frames=i)
                     t = i / fps
-                    master = self._reframe(self.preview_frame(t),
-                                           master_profile)
+                    master = self._reframe(
+                        self.preview_frame(t, decoder=decoder_cache),
+                        master_profile)
                     for writer, profile in zip(writers, profiles):
                         frame = master if profile.name == master_profile.name \
                             else self._reframe(master, profile)
@@ -747,6 +756,7 @@ class Director:
                 duration_sec=total, codec=codec)
         finally:
             workspace.cleanup()
+            decoder_cache.close()    # T052: reap the persistent pipes
 
 
 class _RenderCancelled(Exception):

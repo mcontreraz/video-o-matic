@@ -11,17 +11,6 @@
       "audio_codec": "aac",
       "audio_bitrate": "192k",
       "reframing": "pillarbox"
-    },
-    {
-      "name": "tiktok",
-      "width": 1080,
-      "height": 1920,
-      "fps": 30,
-      "codec": "h264_videotoolbox",
-      "bitrate": "12M",
-      "audio_codec": "aac",
-      "audio_bitrate": "192k",
-      "reframing": "center-crop"
     }
   ]
 }

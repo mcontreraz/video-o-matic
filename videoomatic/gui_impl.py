@@ -1796,7 +1796,7 @@ class MainWindow(QMainWindow):
         self._render_btn = QPushButton("Automix & Render")
         self._render_btn.setEnabled(False)
         self._render_btn.setToolTip(
-            "Render the N-track automix to youtube + tiktok MP4")
+            "Render the N-track automix to a 16:9 MP4")
         self._render_btn.clicked.connect(self._start_render)
         controls_layout.addWidget(self._render_btn)
 
@@ -1885,7 +1885,7 @@ class MainWindow(QMainWindow):
         self._render_cancel_btn.setEnabled(True)
         self._render_progress.setVisible(True)
         self._render_progress.setValue(0)
-        self.statusBar().showMessage("rendering… (youtube + tiktok)", 0)
+        self.statusBar().showMessage("rendering… (16:9 youtube)", 0)
         self._render_worker.start()
 
     def _cancel_render(self):
