@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -465,6 +466,99 @@ class TestGuiShell(unittest.TestCase):
         ok = wait_for(lambda: "preview unavailable" in window._preview.text(),
                       timeout=10)
         self.assertTrue(ok, "decode error never surfaced")
+        window._worker.shutdown()
+
+    # ------------------------------------------------------------------ #
+    # Preview transport (T045) — play / pause / stop
+    # ------------------------------------------------------------------ #
+    def test_transport_disabled_without_clips(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self.assertFalse(window._play_btn.isEnabled())
+        self.assertFalse(window._pause_btn.isEnabled())
+        self.assertFalse(window._stop_btn.isEnabled())
+        window._play()                       # no plan → status message only
+        self.assertFalse(window._playing)
+        self.assertFalse(window._playback_timer.isActive())
+        self.assertIn("0.0 / 0.0 s", window._transport_time.text())
+        window._worker.shutdown()
+
+    def test_transport_enables_with_clips(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tr.mp4"))  # 5s shot
+        self.assertTrue(window._play_btn.isEnabled())
+        self.assertTrue(window._stop_btn.isEnabled())
+        self.assertEqual(window._transport_time.text(),
+                         f"0.0 / {window.timeline.plan.total_duration_sec:.1f} s")
+        window._worker.shutdown()
+
+    def test_play_advances_pause_freezes_stop_rewinds(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tp.mp4"))  # 5s plan
+        window._play()
+        self.assertTrue(window._playing)
+        self.assertTrue(window._playback_timer.isActive())
+        ok = wait_for(lambda: window._playhead > 0.05, timeout=2.0)
+        self.assertTrue(ok, "playhead never advanced during playback")
+        window._pause()
+        self.assertFalse(window._playing)
+        self.assertFalse(window._playback_timer.isActive())
+        frozen = window._playhead
+        time.sleep(0.15)
+        self.assertAlmostEqual(window._playhead, frozen, places=2)
+        window._stop()
+        self.assertAlmostEqual(window._playhead, 0.0)
+        self.assertAlmostEqual(window.timeline.playhead_sec, 0.0)
+        self.assertFalse(window._playback_timer.isActive())
+        window._worker.shutdown()
+
+    def test_play_at_end_restarts_from_top(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "te.mp4"))  # 5s plan
+        total = window.timeline.plan.total_duration_sec
+        window._playhead = total
+        window._play()
+        self.assertTrue(window._playing)
+        self.assertAlmostEqual(window._playhead, 0.0)
+        window._stop()
+        window._worker.shutdown()
+
+    def test_playback_auto_pauses_at_plan_end(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "ta.mp4"))  # 5s plan
+        total = window.timeline.plan.total_duration_sec
+        window._playhead = total - 0.01
+        window._last_tick_mono = time.monotonic() - 1.0   # dt clamps to 0.5
+        window._playing = True
+        window._on_playback_tick()
+        self.assertFalse(window._playing)
+        self.assertAlmostEqual(window._playhead, total)
+        self.assertAlmostEqual(window.timeline.playhead_sec, total)
+        window._worker.shutdown()
+
+    def test_toggle_play_ignored_while_typing_in_line_edit(self):
+        # Space must not steal typing: the toggle is a no-op while a text
+        # input owns the focus.
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        self._add_sync(window, make_dummy_media(self.dir, "tl.mp4"))
+        window._name_edit.setFocus()
+        window._toggle_play()
+        self.assertFalse(window._playing)
+        window._play_btn.setFocus()
+        window._toggle_play()
+        self.assertTrue(window._playing)
+        window._stop()
         window._worker.shutdown()
 
 

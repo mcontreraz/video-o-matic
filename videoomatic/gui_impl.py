@@ -26,22 +26,28 @@ Review-driven guarantees (PR #16):
 - Source analysis and clip probing run on a background QThread with a persistent
   cache (analysis) and a debounced refresh — the Qt thread never blocks on
   media work.
+- Preview transport (T045): Play/Pause/Stop animate the playhead over the real
+  plan; frames decode off-thread at most one-in-flight so the queue never backs
+  up with stale decodes. Space toggles play (never while typing in a field).
 """
 
 from __future__ import annotations
 
 import queue
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut,
+)
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenuBar,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout,
-    QWidget,
+    QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenuBar, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSplitter, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -69,6 +75,7 @@ TEXT_POSITIONS = (
 DEFAULT_SHOT_SEC = 5.0    # ADR-0007 default shot duration (never the whole file)
 CACHE_DIR = Path.home() / ".video-o-matic" / "analysis-cache"
 DEBOUNCE_MS = 350         # form-change → plan refresh debounce
+PLAYBACK_TICK_MS = 33     # preview transport playhead cadence (≈30 Hz)
 
 
 def new_project() -> Project:
@@ -107,6 +114,7 @@ class TimelineWidget(QWidget):
         self.error_message: str | None = None
         self.playhead_sec = 0.0
         self.setMinimumHeight(180)
+        self.setFocusPolicy(Qt.ClickFocus)   # scrub also arms the space key
 
     def mousePressEvent(self, event):  # noqa: N802 (Qt naming)
         sec = max(0.0, event.position().x() / PX_PER_SEC)
@@ -114,6 +122,17 @@ class TimelineWidget(QWidget):
             sec = min(sec, self.plan.total_duration_sec)
         self.playhead_sec = sec
         self.playhead_changed.emit(sec)
+        self.update()
+
+    def set_playhead(self, sec: float):
+        """Move the playhead without emitting `playhead_changed` (transport).
+
+        Playback ticks and Stop rewind repaint the line directly; the scrub
+        path keeps emitting the signal so the master preview follows.
+        """
+        if self.plan is not None:
+            sec = min(sec, self.plan.total_duration_sec)
+        self.playhead_sec = max(0.0, sec)
         self.update()
 
     def set_plan(self, plan, beats=(), downbeats=(), bpm=None):
@@ -427,6 +446,10 @@ class MainWindow(QMainWindow):
         self._syncing = False
         self._frame_generation = 0          # master frame preview (T040)
         self._playhead = 0.0
+        self._playing = False               # preview transport (T045)
+        self._last_tick_mono = 0.0
+        self._frame_in_flight = False       # ≤1 frame decode in the worker
+        self._transport_enabled = False
         self._render_worker: RenderWorker | None = None   # Automix & Render
         self._last_output_dir = None
         self.setWindowTitle(f"video-o-matic {__version__} — project editor")
@@ -447,6 +470,15 @@ class MainWindow(QMainWindow):
         self._frame_debounce.setInterval(120)
         self._frame_debounce.timeout.connect(self._refresh_frame)
         self.timeline.playhead_changed.connect(self._on_playhead)
+        # Preview transport (T045): the playhead animates on a wall-clock
+        # timer; frames are requested at most one-in-flight so the worker
+        # queue never backs up with stale decodes.
+        self._playback_timer = QTimer(self)
+        self._playback_timer.setInterval(PLAYBACK_TICK_MS)
+        self._playback_timer.timeout.connect(self._on_playback_tick)
+        shortcut = QShortcut(QKeySequence(Qt.Key_Space), self.centralWidget())
+        shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(self._toggle_play)
         self._sync_ui_from_project()
         self._refresh_plan()
 
@@ -513,6 +545,7 @@ class MainWindow(QMainWindow):
             project = self._build_project()
             if not self._validate_or_warn(project):
                 self.timeline.set_error(self.statusBar().currentMessage())
+                self._set_transport_enabled(False)
                 return
         # The empty editor has a useful zero-length plan. Once it contains
         # media, never paint a stale or semantically invalid plan.
@@ -532,11 +565,14 @@ class MainWindow(QMainWindow):
             message = f"cannot build sequence plan: {exc}"
             self.statusBar().showMessage(message, 8000)
             self.timeline.set_error(message)
+            self._set_transport_enabled(False)
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
         # The plan changed → the master frame preview at the playhead is stale.
         self._frame_debounce.start()
+        self._set_transport_enabled(bool(project.sources))
+        self._update_transport_time()
         # Automix & Render is available once the project has clips (T042).
         self._render_btn.setEnabled(
             bool(project.sources)
@@ -629,6 +665,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _on_playhead(self, sec: float):
         self._playhead = sec
+        self._update_transport_time()
         self._frame_debounce.start()
 
     def _refresh_frame(self):
@@ -637,6 +674,7 @@ class MainWindow(QMainWindow):
             self._preview.set_placeholder("no clips — add videos to preview")
             return
         self._frame_generation += 1
+        self._frame_in_flight = True      # T045: one decode in flight at most
         from .persistence import project_to_dict
 
         self._worker.submit_frame(
@@ -645,12 +683,112 @@ class MainWindow(QMainWindow):
 
     def _on_frame_result(self, payload):
         generation, frame, error = payload
+        self._frame_in_flight = False     # decode done — transport may re-request
         if generation != self._frame_generation or self._closing:
             return                       # stale result — a newer request wins
         if error:
             self._preview.set_placeholder(f"preview unavailable: {error}")
             return
         self._preview.set_frame(frame)
+
+    # ------------------------------------------------------------------ #
+    # Preview transport (T045) — play/pause/stop over the real plan
+    # ------------------------------------------------------------------ #
+    def _transport_total(self) -> float:
+        plan = self.timeline.plan
+        return plan.total_duration_sec if plan is not None else 0.0
+
+    def _set_transport_enabled(self, enabled: bool):
+        self._transport_enabled = enabled
+        if not enabled and self._playing:
+            self._playing = False
+            self._playback_timer.stop()
+        self._update_transport_buttons()
+
+    def _update_transport_buttons(self):
+        enabled = self._transport_enabled
+        self._play_btn.setEnabled(enabled and not self._playing)
+        self._pause_btn.setEnabled(enabled and self._playing)
+        self._stop_btn.setEnabled(enabled)
+
+    def _update_transport_time(self):
+        self._transport_time.setText(
+            f"{self._playhead:.1f} / {self._transport_total():.1f} s")
+
+    def _play(self):
+        plan = self.timeline.plan
+        if plan is None or not self._clips.count():
+            self.statusBar().showMessage("add videos to preview", 5000)
+            return
+        total = self._transport_total()
+        if total <= 0.0:
+            return
+        if self._playhead >= total - 1e-3:
+            # Pressing play at the end restarts from the top.
+            self._playhead = 0.0
+            self.timeline.set_playhead(0.0)
+            self._update_transport_time()
+        if self._playing:
+            return
+        self._playing = True
+        self._last_tick_mono = time.monotonic()
+        self._playback_timer.start()
+        self._update_transport_buttons()
+        if not self._frame_in_flight:
+            self._refresh_frame()
+
+    def _pause(self):
+        if not self._playing:
+            return
+        self._playing = False
+        self._playback_timer.stop()
+        self._update_transport_buttons()
+        if not self._frame_in_flight:
+            self._refresh_frame()   # catch the frame up to the paused playhead
+
+    def _stop(self):
+        self._playing = False
+        self._playback_timer.stop()
+        self._playhead = 0.0
+        self.timeline.set_playhead(0.0)
+        self._update_transport_time()
+        self._update_transport_buttons()
+        if not self._frame_in_flight:
+            self._refresh_frame()
+
+    def _toggle_play(self):
+        """Space-key handler — never steals typing from text inputs."""
+        if not self._transport_enabled:
+            return
+        focus = self.focusWidget()
+        if isinstance(focus, (QLineEdit, QAbstractSpinBox, QComboBox)):
+            return
+        self._pause() if self._playing else self._play()
+
+    def _on_playback_tick(self):
+        plan = self.timeline.plan
+        if plan is None or not self._clips.count():
+            self._pause()           # the project changed under playback
+            return
+        now = time.monotonic()
+        # Wall-clock advance, clamped so a stalled UI never jumps the playhead.
+        dt = min(max(now - self._last_tick_mono, 0.0), 0.5)
+        self._last_tick_mono = now
+        total = self._transport_total()
+        nxt = self._playhead + dt
+        if nxt >= total:
+            self._playhead = total
+            self.timeline.set_playhead(total)
+            self._update_transport_time()
+            self._playing = False   # pause at the end, keep the final frame
+            self._playback_timer.stop()
+            self._update_transport_buttons()
+        else:
+            self._playhead = nxt
+            self.timeline.set_playhead(nxt)
+            self._update_transport_time()
+        if not self._frame_in_flight:
+            self._refresh_frame()
 
     def _pick_clips(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -736,6 +874,7 @@ class MainWindow(QMainWindow):
             self._project_generation += 1
             self._invalidate_analysis()
             self._debounce.stop()
+            self._playback_timer.stop()
             self.setEnabled(False)
             self.statusBar().showMessage("closing after media worker finishes…")
             if self._render_worker is not None:
@@ -882,6 +1021,29 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(preview_header)
         self._preview = MasterPreview()
         right_layout.addWidget(self._preview, 1)
+
+        # ---- preview transport (T045) -------------------------------- #
+        transport = QHBoxLayout()
+        self._play_btn = QPushButton("Play")
+        self._play_btn.setEnabled(False)
+        self._play_btn.setToolTip("Play the sequence preview (space)")
+        self._play_btn.clicked.connect(self._play)
+        self._pause_btn = QPushButton("Pause")
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setToolTip("Freeze the preview at the playhead")
+        self._pause_btn.clicked.connect(self._pause)
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setToolTip("Stop and rewind the preview to 0:00")
+        self._stop_btn.clicked.connect(self._stop)
+        self._transport_time = QLabel("0.0 / 0.0 s")
+        self._transport_time.setObjectName("trackHeader")
+        transport.addWidget(self._play_btn)
+        transport.addWidget(self._pause_btn)
+        transport.addWidget(self._stop_btn)
+        transport.addStretch(1)
+        transport.addWidget(self._transport_time)
+        right_layout.addLayout(transport)
 
         self._sync_check = QCheckBox("automix using source beats")
         self._sync_check.toggled.connect(self._on_change)

@@ -159,6 +159,11 @@ ruta Director que usará el render).
   acción abrir carpeta de salida; cola acotada según ADR-0001/0002 (necesita T033)
 - [x] T044 [MVP] Tests de wiring end-to-end de la GUI + product acceptance
   ingesta→preview→render dual (SC-E27)
+- [x] T045 Preview transport: Play/Pause/Stop sobre el plan real (T040/T042) —
+  playhead animado por wall-clock (QTimer ≈30 Hz), frames decodificados
+  off-thread a lo sumo uno en vuelo (generation guard), pause congela el frame,
+  stop rebobina a 0:00, fin de plan pausa automático, Espacio alterna play/pause
+  (sin robar tecleo en campos de texto)
 
 ## Dependencies & Execution Order
 
