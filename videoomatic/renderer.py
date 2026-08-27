@@ -555,10 +555,16 @@ class Director:
                     f"(master canvas {canvas_w}x{canvas_h})")
             frame = compose(segment, outgoing, incoming)
         else:
-            frame = self._decode_frame(
-                segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index), decoder,
-                scale=preview_scale)
+            # P1 (T066 review): a single, non-blend frame must also land on the
+            # master canvas so overlays keep a constant size/position before,
+            # during and after a transition (E10 / FR-E29). The render path
+            # already reframes to the master, so this also tightens WYSIWYG.
+            frame = _to_canvas(
+                self._decode_frame(
+                    segment.clip_index, segment.local_sec,
+                    self._media_start_for(segment.clip_index), decoder,
+                    scale=preview_scale),
+                segment.clip_index)
         from .overlays import render_overlay_frame
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()

@@ -158,6 +158,14 @@ def blend(kind: str, outgoing, incoming, progress: float,
         raise ValueError(
             f"invalid transition kind {kind!r}; expected one of {TRANSITION_KINDS}"
         )
+    # P2 (T066 review / FR-E29 / ADR-0009): the two frames must share a shape
+    # before any pixel op. Raise actionable context here (the composition
+    # boundary) so direct `composer.blend`/`composer.compose` calls cannot
+    # surface a raw numpy broadcast error.
+    if outgoing.shape != incoming.shape:
+        raise ValueError(
+            f"blend frame shape mismatch for transition {kind!r}: "
+            f"{tuple(outgoing.shape)} vs {tuple(incoming.shape)}")
     fn_name = _KIND_TO_FN.get(kind)
     if fn_name is None or fn_name not in globals():
         raise NotImplementedError(f"transition {kind!r} not implemented yet")

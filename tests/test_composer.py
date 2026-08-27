@@ -86,6 +86,26 @@ class TestBlendDispatch(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             blend("slide", frame(0), frame(0), 0.5)
 
+    def test_blend_rejects_mismatched_shapes_with_context(self):
+        # P2 (T066 review / FR-E29 / ADR-0009): the composition boundary must
+        # guard against mismatched frames instead of surfacing a raw numpy
+        # broadcast error. Both blend() and compose() must fail clearly.
+        out, inc = frame(10, (4, 6, 3)), frame(200, (9, 16, 3))
+        with self.assertRaises(ValueError) as ctx:
+            blend("crossfade", out, inc, 0.5)
+        self.assertIn("shape mismatch", str(ctx.exception))
+        self.assertIn("crossfade", str(ctx.exception))
+
+        class Seg:
+            blend_kind = "crossfade"
+            blend_progress = 0.5
+            fade = None
+            fade_progress = None
+
+        with self.assertRaises(ValueError) as ctx:
+            compose(Seg(), out, inc)
+        self.assertIn("shape mismatch", str(ctx.exception))
+
 
 # --------------------------------------------------------------------------- #
 # P002 transitions (fade-to-black, directional wipe) — T011

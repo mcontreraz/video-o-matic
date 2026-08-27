@@ -71,21 +71,24 @@ class TestPreviewFrame(unittest.TestCase):
     def test_preview_frame_returns_source_frame(self):
         director = Director(make_project(self.dir / "a.mp4"), YOUTUBE)
         frame = director.preview_frame(0.5)
-        self.assertEqual(frame.shape, (360, 640, 3))
+        # P1 (T066 review): every preview_frame returns the constant master
+        # canvas (here the YOUTUBE 1920x1080), not the source resolution.
+        self.assertEqual(frame.shape, (1080, 1920, 3))
         self.assertEqual(frame.dtype, np.uint8)
         # red source: R (index 2 in BGR) is dominant
         self.assertGreater(float(frame[100, 100, 2]), 150.0)
 
     def test_preview_frame_preview_scale_halves_resolution(self):
-        # T050: the preview composes at a reduced resolution (0.5 → 320x180)
+        # T050: the preview composes at a reduced resolution (0.5 → 960x540)
         # for fluid playback; without the scale it stays full resolution.
+        # The canvas stays constant across scales (P1) — only its size halves.
         director = Director(make_project(self.dir / "a.mp4"), YOUTUBE)
         small = director.preview_frame(0.5, preview_scale=0.5)
-        self.assertEqual(small.shape, (180, 320, 3))
+        self.assertEqual(small.shape, (540, 960, 3))
         # the red hue survives the scale (WYSIWYG content preserved)
         self.assertGreater(float(small[50, 50, 2]), 150.0)
         full = director.preview_frame(0.5)
-        self.assertEqual(full.shape, (360, 640, 3))
+        self.assertEqual(full.shape, (1080, 1920, 3))
 
     def test_preview_frame_during_blend_uses_both_sources(self):
         director = Director(make_project(self.dir / "a.mp4",
@@ -122,18 +125,16 @@ class TestPreviewFrame(unittest.TestCase):
 
     def test_preview_frame_arbitrary_playhead_times(self):
         # Arbitrary scrub times (not frame-aligned) must decode: the seek
-        # edge case (output-seek + short -t) used to return zero frames.
+        # edge case (output-seek + short -t) used to return zero frames. P1
+        # (T066 review): the canvas must be constant before (0.1333), during
+        # (3.75, 4.25) and after (7.25) a transition — no source-resolution
+        # frames that would make overlays jump.
         director = Director(make_project(self.dir / "a.mp4",
                                          self.dir / "b.mp4"), YOUTUBE)
         for t in (0.1333, 3.75, 4.25, 7.25):
             frame = director.preview_frame(t)
-            # Inside a transition the frame is the master canvas; outside it is
-            # the source resolution — both must decode (no zero-frame seek bug)
-            # and be a valid 3-channel image.
-            self.assertEqual(frame.ndim, 3)
-            self.assertEqual(frame.shape[2], 3)
-            self.assertGreater(frame.shape[0], 0)
-            self.assertGreater(frame.shape[1], 0)
+            self.assertEqual(frame.shape, (1080, 1920, 3))
+            self.assertEqual(frame.dtype, np.uint8)
 
 
 class TestMixedShapeCanvas(unittest.TestCase):
