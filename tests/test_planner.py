@@ -7,6 +7,7 @@ persistence.
 """
 
 import unittest
+from dataclasses import replace
 
 from videoomatic.mix_planner import (
     BEAT_SNAP_CONFIDENCE,
@@ -128,6 +129,45 @@ class TestSnapTimeline(unittest.TestCase):
 
 
 class TestPlanMix(unittest.TestCase):
+    def test_auto_cue_removes_silent_edges_before_crossfade(self):
+        project = make_project(10.0, 10.0, td=2.0)
+        analyses = (
+            replace(make_analysis(duration=10.0),
+                    audible_start_sec=1.0, audible_end_sec=8.0),
+            replace(make_analysis(duration=10.0),
+                    audible_start_sec=2.0, audible_end_sec=9.0),
+        )
+        plan = plan_mix(project, analyses, phase_lock_available=False)
+        self.assertEqual([c.media_start_sec for c in plan.cuts], [1.0, 3.0])
+        self.assertEqual([c.media_duration_sec for c in plan.cuts], [6.0, 6.0])
+        self.assertEqual([c.start_sec for c in plan.cuts], [0.0, 6.0])
+        self.assertEqual(plan.total_duration_sec, 12.0)
+        self.assertTrue(any("auto cue 1.00s → 7.00s" in n for n in plan.notes))
+
+        from videoomatic.renderer import Director
+
+        state = Director(project, YOUTUBE).resolve_segment(
+            5.5, Director(project, YOUTUBE)._plan_from_mix(plan))
+        self.assertEqual(state.blend_kind, "crossfade")
+        self.assertEqual(state.outgoing_index, 0)
+        self.assertEqual(state.clip_index, 1)
+
+    def test_auto_cue_never_changes_fixed_ranges(self):
+        project = make_project(10.0, 10.0, td=2.0)
+        ranges = tuple(
+            SelectedClipRange(clip_index=i, start_sec=0.0,
+                              duration_sec=10.0, automatic=False)
+            for i in range(2))
+        analyses = tuple(
+            replace(make_analysis(duration=10.0),
+                    audible_start_sec=2.0, audible_end_sec=8.0)
+            for _ in range(2))
+        plan = plan_mix(project, analyses, ranges,
+                        phase_lock_available=False)
+        self.assertEqual([c.media_start_sec for c in plan.cuts], [0.0, 0.0])
+        self.assertEqual([c.media_duration_sec for c in plan.cuts], [10.0, 10.0])
+        self.assertFalse(any("auto cue" in n for n in plan.notes))
+
     def test_no_bgm_time_based_fallback(self):
         plan = plan_mix(make_project(5.0, 3.0), None)
         self.assertEqual(plan.sync_source, "time-based")

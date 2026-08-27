@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from videoomatic.models import (
-    ClipConfig, ExportProfile, OverlayConfig, Project, TransitionConfig,
+    AudioAnalysis, ClipConfig, ExportProfile, OverlayConfig, Project, TransitionConfig,
     VoiceOverConfig,
 )
 from videoomatic.renderer import Director, RenderResult, TempWorkspace
@@ -98,6 +98,25 @@ class TestPreviewFrame(unittest.TestCase):
         self.assertGreater(r, 80.0)
         self.assertGreater(b, 80.0)
 
+    def test_auto_cue_boundary_visually_blends_both_videos(self):
+        from videoomatic.mix_planner import plan_mix
+
+        project = make_project(self.dir / "a.mp4", self.dir / "b.mp4", td=1.0)
+        analyses = (
+            AudioAnalysis(duration_sec=4.0, sample_rate=48000,
+                          audible_start_sec=0.5, audible_end_sec=3.5),
+            AudioAnalysis(duration_sec=4.0, sample_rate=48000,
+                          audible_start_sec=0.5, audible_end_sec=3.5),
+        )
+        mix = plan_mix(project, analyses, phase_lock_available=False)
+        director = Director(project, YOUTUBE)
+        director._cached_plan = director._plan_from_mix(mix)
+        boundary = mix.cuts[1].start_sec
+        frame = director.preview_frame(boundary)
+        b, _, r = (float(frame[100, 100, c]) for c in range(3))
+        self.assertGreater(r, 80.0)
+        self.assertGreater(b, 80.0)
+
     def test_preview_frame_arbitrary_playhead_times(self):
         # Arbitrary scrub times (not frame-aligned) must decode: the seek
         # edge case (output-seek + short -t) used to return zero frames.
@@ -168,6 +187,37 @@ class TestRender(unittest.TestCase):
         self.assertEqual((int(yt["width"]), int(yt["height"])), (320, 180))
         tk = self._probe(Path(result.outputs[1]))
         self.assertEqual((int(tk["width"]), int(tk["height"])), (180, 320))
+
+    def test_auto_cue_render_has_real_visual_overlap(self):
+        from videoomatic.mix_planner import plan_mix
+
+        proj = make_project(self.dir / "a.mp4", self.dir / "b.mp4",
+                            td=0.1, duration=0.5)
+        analyses = (
+            AudioAnalysis(duration_sec=0.5, sample_rate=48000,
+                          audible_start_sec=0.0, audible_end_sec=0.4),
+            AudioAnalysis(duration_sec=0.5, sample_rate=48000,
+                          audible_start_sec=0.1, audible_end_sec=0.5),
+        )
+        mix = plan_mix(proj, analyses, phase_lock_available=False)
+        result = Director(proj, YOUTUBE_SMALL).render(
+            self.dir / "out-autocue", [YOUTUBE_SMALL], mix_plan=mix)
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.frames, 21)       # 0.7 s @ 30 fps
+        stream = self._probe(Path(result.outputs[0]))
+        self.assertEqual(stream["codec_name"], "h264")
+        self.assertEqual((int(stream["width"]), int(stream["height"])),
+                         (320, 180))
+
+        boundary = mix.cuts[1].start_sec
+        decoded = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(boundary),
+             "-i", result.outputs[0], "-frames:v", "1", "-f", "rawvideo",
+             "-pix_fmt", "bgr24", "-"], capture_output=True, check=True)
+        frame = np.frombuffer(decoded.stdout, dtype=np.uint8).reshape(180, 320, 3)
+        b, _, r = (float(frame[90, 160, c]) for c in range(3))
+        self.assertGreater(r, 80.0)
+        self.assertGreater(b, 80.0)
 
     def test_render_reports_progress(self):
         proj = make_project(self.dir / "a.mp4", self.dir / "b.mp4", td=0.2, duration=0.5)

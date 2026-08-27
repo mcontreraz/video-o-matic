@@ -307,7 +307,9 @@ Como usuario no técnico, quiero agregar videos musicales, previsualizar y pulsa
   `TempoMatchPlan`. La calificación de fase controla retiming/beatmatch, pero el
   fallback MUST conservar la transición y duración elegidas en Controls
   (crossfade equal-power para toda transición no-`cut`), sin declararla
-  sincronizada. VO intro/outro con ducking, -14 LUFS y -1 dBTP
+  sincronizada. En clips `auto`, Auto Cue MUST excluir los bordes silenciosos
+  detectados y solapar ambas fuentes durante toda la transición; rangos `fixed`
+  no se modifican. VO intro/outro con ducking, -14 LUFS y -1 dBTP
   (ADR-0003/0008). No existe BGM.
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente

@@ -25,6 +25,7 @@ from videoomatic.audio import (
     mix_master_audio,
 )
 from videoomatic.models import (
+    AudioAnalysis,
     ClipConfig,
     OverlayConfig,
     Project,
@@ -294,6 +295,29 @@ class TestAudioMix(unittest.TestCase):
         c770 = band_peak(y[int(2.0 * SR):int(2.05 * SR)], 770.0)
         self.assertAlmostEqual(c440 / start, 0.7071, delta=0.1)
         self.assertAlmostEqual(c770 / end, 0.7071, delta=0.1)
+
+    def test_auto_cue_plan_drives_real_audio_overlap(self):
+        from videoomatic.mix_planner import plan_mix
+
+        transition = TransitionConfig(kind="crossfade", duration_sec=0.5)
+        project = make_project((self.dir / "a440.wav", 2.0, {}),
+                               (self.dir / "a770.wav", 2.0, {}),
+                               transition=transition)
+        analyses = (
+            AudioAnalysis(duration_sec=2.0, sample_rate=SR,
+                          audible_start_sec=0.0, audible_end_sec=1.5),
+            AudioAnalysis(duration_sec=2.0, sample_rate=SR,
+                          audible_start_sec=0.5, audible_end_sec=2.0),
+        )
+        plan = plan_mix(project, analyses, phase_lock_available=False)
+        out = self.dir / "master-autocue.wav"
+        mix_master_audio(project, str(out), mix_plan=plan)
+        y = load_mono(out)
+
+        self.assertAlmostEqual(len(y) / SR, 2.5, places=2)
+        overlap = y[int(1.10 * SR):int(1.40 * SR)]
+        self.assertGreater(band_peak(overlap, 440.0), 1.0)
+        self.assertGreater(band_peak(overlap, 770.0), 1.0)
 
     def test_fully_silent_master(self):
         # PR #14 review: proyecto sin ninguna fuente audible (video sin audio,

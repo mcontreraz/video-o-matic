@@ -48,6 +48,11 @@
   from the user's transition choice. Failed/out-of-policy beatmatch performs no
   retiming and is never labelled synchronized, but render still honors the kind
   and duration selected in Controls; only `cut` produces a dry cut.
+- **Auto Cue**: T063 (2026-08-26) places automatic source cue-in/cue-out at the
+  detected audible bounds. Half of the configured transition is reserved on
+  each adjacent source, so the master subtracts `transition × (N−1)` and both
+  songs are genuinely active across the whole crossfade. Fixed ranges bypass
+  Auto Cue and remain sample-exact user instructions.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

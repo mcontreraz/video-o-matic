@@ -150,7 +150,9 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
       available for the current single-grid flow and is refined in Phase H.
     - Per boundary, `tempo.build_tempo_match` produces the constant-tempo
       `TempoMatchPlan` (`playback_rate = target/source`, never inverted) or an
-      honest fallback (clean cut / short fade — never labelled synchronized).
+      honest fallback that still preserves the transition selected in Controls.
+    - T063 Auto Cue removes detected silent edges from automatic clips and
+      reserves half the transition on each side for real musical overlap.
     - The FULL `SelectedClipRange` objects ride on the `MixPlan` (FR-E26/
       SC-E24) so preview/render know which fragment to trim.
     - `Cut.media_duration_sec` carries the decodable source duration so snaps
@@ -168,13 +170,48 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
          else project.sources[i].start_offset_sec)
         for i in range(len(project.sources))
     ]
+    td = (project.transition.duration_sec
+          if project.transition.kind != "cut" else 0.0)
+
+    # T063 Auto Cue: automatic clips start at the first audible sample and end
+    # at the last audible sample inside their configured/selected range. This
+    # removes music-video intro/outro silence before the transition window is
+    # placed. Explicit fixed ranges remain exact user instructions.
+    autocue_notes: list[str] = []
+    if len(analyses) == len(project.sources):
+        for i, (clip, analysis) in enumerate(zip(project.sources, analyses)):
+            chosen = range_by_index.get(i)
+            automatic = (chosen.automatic if chosen is not None
+                         else clip.selection_mode == "auto")
+            if not automatic or analysis.audible_end_sec <= analysis.audible_start_sec:
+                continue
+            base_start = media_starts[i]
+            base_end = base_start + durations[i]
+            # The stored cut begins/ends at the CENTER of its adjacent
+            # transition. Audio rendering extends it by td/2 on each side, so
+            # offset those centers to keep the entire fade inside audible
+            # material. Consequently N clips subtract td*(N-1) from the
+            # audible running time: a true overlap, not sequential playback.
+            lead = td / 2.0 if i > 0 else 0.0
+            tail = td / 2.0 if i < len(project.sources) - 1 else 0.0
+            cue_start = max(base_start, analysis.audible_start_sec + lead)
+            cue_end = min(base_end, analysis.audible_end_sec - tail)
+            cue_duration = cue_end - cue_start
+            # A transition must still fit inside the retained musical content.
+            if cue_duration <= max(td, 1.0 / fps):
+                continue
+            if abs(cue_start - base_start) > 1e-6 or abs(cue_end - base_end) > 1e-6:
+                media_starts[i] = round(cue_start, 6)
+                durations[i] = round(cue_duration, 6)
+                autocue_notes.append(
+                    f"clip {i + 1}: auto cue {cue_start:.2f}s → {cue_end:.2f}s")
 
     # Visual beat grid used by the legacy/incomplete-analysis path.
     beats: tuple[float, ...] = ()
     confidence = 0.0
     bpm = None
     sync_source = "time-based"
-    notes: list[str] = []
+    notes: list[str] = list(autocue_notes)
     for analysis in analyses:
         if (sync and analysis.bpm
                 and analysis.tempo_confidence >= BEAT_SNAP_CONFIDENCE
@@ -185,8 +222,6 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
             sync_source = "track-beats"
             break
 
-    td = (project.transition.duration_sec
-          if project.transition.kind != "cut" else 0.0)
     plan_td = max(td, 2.0)          # nominal phase-validation window
     transitions: list[TransitionPlan] = []
     complete_grid = len(analyses) == len(project.sources) and bool(analyses)

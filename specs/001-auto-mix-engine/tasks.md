@@ -209,6 +209,11 @@ ruta Director que usará el render).
   decide retiming/phase-lock, no la transición. Un ratio fuera del 6% conserva
   kind + duración y usa crossfade equal-power; solo `cut` queda seco y el plan
   sigue informando honestamente que no hubo sincronización
+- [x] T063 Auto Cue + automix integrado: los clips `auto` usan los límites
+  audibles detectados para ubicar cue-in/cue-out y reservan media transición a
+  cada lado del corte. El master resta el solapamiento real, mezcla ambas
+  canciones durante toda la transición de Controls y elimina pausas de
+  intros/outros silenciosos; los rangos `fixed` permanecen exactos
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente

@@ -168,7 +168,8 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     ADR-0008/T025a: all N source tracks are present in the master; an incoming
     track with a QUALIFIED TempoMatchPlan is retimed (rubberband/atempo) and
     placed so its anchor lands on the outgoing grid (executor latency
-    compensated at placement).
+    compensated at placement). T063 consumes the plan's Auto Cue media bounds
+    so detected intro/outro silence cannot sit inside a musical crossfade.
     """
     inputs: list[str] = []
     filters: list[str] = []
@@ -176,7 +177,10 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     ranges_by_index = {r.clip_index: r for r in ranges}
 
     def segment_for(i: int, clip) -> tuple[float, float]:
-        """(start_sec, duration_sec) of clip i — persisted range wins (FR-E26)."""
+        """(start, duration) from the authoritative plan, range, or clip."""
+        if mix_plan is not None and i < len(mix_plan.cuts):
+            cut = mix_plan.cuts[i]
+            return cut.media_start_sec, cut.media_duration_sec
         chosen = ranges_by_index.get(i)
         if chosen is not None:
             return chosen.start_sec, chosen.duration_sec
