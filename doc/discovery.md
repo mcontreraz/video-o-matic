@@ -88,6 +88,11 @@
   migrate the legacy `OverlayConfig`/`TransitionConfig` without changing the rendered
   frame (pixel-parity test). `TransitionConfig` stays the AutoMix default; a `manual`
   cue wins on its boundary. No GUI/chroma wiring yet (T068–T073).
+- **T068 (REFACTOR)**: `gui_impl.py` (2197 lines) split into `gui_shared.py` (Qt-free
+  constants + pure helpers), `timeline_widget.py` (TimelineWidget + TimelineScrollArea),
+  `master_preview.py` (MasterPreview), `media_workers.py` (MediaWorker/SelectionWorker/
+  RenderWorker). `MainWindow` stays in `gui_impl.py` as controller and re-exports the
+  moved names — mechanical move only, 578 tests green (PR #43, merged).
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image

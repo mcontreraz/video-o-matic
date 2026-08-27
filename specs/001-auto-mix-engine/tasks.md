@@ -294,7 +294,7 @@ un bug bloqueante observado en el producto; T067–T073 permanecen sin implement
     paridad píxel a píxel en `tests/test_timeline.py`); `transition_for_boundary`
     resuelve (kind, overlap) con override `manual`. `Project.timeline` opcional +
     round-trip tolerante en `persistence`. Suite completa en verde (578 tests).
-- [ ] T068 [REFACTOR] [FR-E36] Separar el monolito `gui_impl.py` en timeline widget, master
+- [x] T068 [REFACTOR] [FR-E36] Separar el monolito `gui_impl.py` en timeline widget, master
   preview, media workers y controlador/comandos de edición. Movimiento mecánico y
   tests de wiring equivalentes; ninguna capacidad o píxel debe cambiar
 - [ ] T069 [COMPOSITOR] [FR-E38/SC-E29] Compositor multicapa extensible compartido por Director:
