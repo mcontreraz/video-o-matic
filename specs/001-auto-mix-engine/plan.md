@@ -36,9 +36,15 @@ transiciones/solapamientos por frontera y video-overlay con chroma para CTA. El
 timeline es una vista/controlador del Project+Plan, nunca una segunda fuente de
 verdad. Zoom y Fit son transformaciones visuales; no hay time stretching.
 
+**El upgrade independiente K (T074) protege intros vocales/a cappella en Auto Cue**:
+solo elimina silencio de borde confirmado con default conservador `-55 dBFS`/
+`0.5 s`, conserva audio pre-beat y mantiene el rango completo ante incertidumbre.
+Requiere invalidación del cache de análisis, pero no nuevos controles GUI.
+
 **Mapeo con discovery**: A→ingesta/selección, B→P2 trimmer, C→P3 composer,
 D→P4 overlays, E→P5 análisis+planning, F→P5 mix, G→P6 encoder, H→P7 engine,
-I→P8–P9 GUI/product acceptance, J→timeline multicapa/CTA post-MVP.
+I→P8–P9 GUI/product acceptance, J→timeline multicapa/CTA post-MVP,
+K→Auto Cue vocal-safe independiente.
 
 ## Technical Context
 
@@ -55,6 +61,9 @@ I→P8–P9 GUI/product acceptance, J→timeline multicapa/CTA post-MVP.
   handles, selección, scroll y zoom bajo cursor; mutaciones mediante comandos puros
 - **Chroma CTA**: numpy/Pillow u OpenCV lazy para máscara; FFmpeg persistente para
   decode, sin encoder macOS-only ni proceso por frame
+- **Auto Cue vocal-safe**: `analysis.audible_bounds` mantiene detección streaming
+  FFmpeg, política versionada y fallback conservador; beat tracking no decide el
+  primer contenido audible
 
 ## Constitution Check
 

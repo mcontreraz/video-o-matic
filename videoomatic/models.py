@@ -533,6 +533,7 @@ class AudioAnalysis:
     true_peak_dbtp: float | None = None
     audible_start_sec: float = 0.0
     audible_end_sec: float = 0.0
+    silence_intervals: tuple[tuple[float, float], ...] = ()
     backend: str = ""                         # "librosa" | "aubio" | ...
     backend_version: str = ""
     source_fingerprint: str = ""              # cache identity (FR-E19)
@@ -581,6 +582,11 @@ class AudioAnalysis:
                 "AudioAnalysis audible bounds must satisfy "
                 f"0 <= start <= end <= duration "
                 f"({self.audible_start_sec}, {self.audible_end_sec})")
+        for s, e in self.silence_intervals:
+            if not (0.0 <= s <= e <= self.duration_sec + 1e-6):
+                raise ValidationError(
+                    "AudioAnalysis.silence_intervals must be sorted, non-negative "
+                    f"spans within duration, got {(s, e)}")
         self.key.validate()
 
 

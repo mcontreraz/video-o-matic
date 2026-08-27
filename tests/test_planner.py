@@ -168,6 +168,54 @@ class TestPlanMix(unittest.TestCase):
         self.assertEqual([c.media_duration_sec for c in plan.cuts], [10.0, 10.0])
         self.assertFalse(any("auto cue" in n for n in plan.notes))
 
+    def test_auto_cue_never_snaps_to_late_beat(self):
+        # T074 / SC-E35 regression: the auto cue anchors to the FIRST audible
+        # sample, never to the first detected beat. A clip whose audio begins at
+        # t=0 but whose first beat is late (2.5 s) must keep cue_start == 0.0.
+        project = make_project(4.0, 4.0, td=1.0)
+        analyses = (
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    bpm=120.0, tempo_confidence=0.9,
+                    beats_sec=(2.5, 3.0, 3.5)),
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    bpm=120.0, tempo_confidence=0.9,
+                    beats_sec=(0.0, 0.5, 1.0)),
+        )
+        plan = plan_mix(project, analyses, sync_to_bpm=True)
+        notes = [n for n in plan.notes if "auto cue" in n]
+        self.assertTrue(notes, "expected an auto-cue note")
+        # Clip 1 (index 0) cue starts at its audible start (0.0), not the beat.
+        self.assertTrue(any("auto cue 0.00s" in n for n in notes), notes)
+        # Assert on the actual cut, not just the note text (PR #40 review P2).
+        self.assertAlmostEqual(plan.cuts[0].media_start_sec, 0.0, delta=FRAME_SEC)
+        self.assertGreater(plan.cuts[0].media_duration_sec, 1.0)
+
+    def test_auto_cue_trims_silence_within_selected_range(self):
+        # PR #40 review P1: silence inside the SELECTED range is trimmed, not
+        # only silence at the file edges. Clip 1's selected range begins at
+        # t=1.0, inside a 1.0-1.5 s silent span -> cue starts at ~1.5 s.
+        project = make_project(4.0, 4.0, td=1.0)
+        project = replace(
+            project,
+            sources=[replace(s, start_offset_sec=1.0, selection_mode="auto")
+                     if i == 0 else s
+                     for i, s in enumerate(project.sources)])
+        analyses = (
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    silence_intervals=((1.0, 1.5),)),
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0),
+        )
+        plan = plan_mix(project, analyses, sync_to_bpm=True)
+        cut0 = plan.cuts[0]
+        # The cut begins after the silent span within its selected range.
+        self.assertAlmostEqual(cut0.media_start_sec, 1.5, delta=FRAME_SEC)
+        notes = [n for n in plan.notes if "auto cue" in n]
+        self.assertTrue(notes, "expected an auto-cue note trimming silence")
+
     def test_no_bgm_time_based_fallback(self):
         plan = plan_mix(make_project(5.0, 3.0), None)
         self.assertEqual(plan.sync_source, "time-based")
@@ -274,6 +322,15 @@ class TestPhaseEContractPersistence(unittest.TestCase):
     def test_audio_analysis_roundtrip(self):
         analysis = make_analysis()
         loaded = audio_analysis_from_dict(audio_analysis_to_dict(analysis))
+        self.assertEqual(loaded, analysis)
+        loaded.validate()
+
+    def test_audio_analysis_silence_intervals_roundtrip(self):
+        analysis = replace(make_analysis(),
+                           audible_start_sec=0.0, audible_end_sec=8.0,
+                           silence_intervals=((1.0, 1.5), (2.2, 2.4)))
+        loaded = audio_analysis_from_dict(audio_analysis_to_dict(analysis))
+        self.assertEqual(loaded.silence_intervals, ((1.0, 1.5), (2.2, 2.4)))
         self.assertEqual(loaded, analysis)
         loaded.validate()
 

@@ -98,3 +98,10 @@ bloquean el release; la sección post-MVP preserva ADR-0003/ADR-0005 como roadma
 - [ ] SC-E11/SC-E12 exactitud tempo/pitch y retiming A/V
 - [ ] SC-E13 tie-break por onsets, SC-E15 fase ≤10 ms
 - [ ] SC-E18 ratios recíprocos y SC-E19 mapa variable sin deriva
+
+## Phase K — Auto Cue vocal-safe (T074, independiente)
+
+- [ ] FR-E39 silencio de borde conservador (`-55 dBFS`/`0.5 s`), sin eliminar
+  voz pre-beat; `fixed` y fallback de rango completo preservados; cache invalidado
+- [ ] SC-E35 silencio digital se recorta dentro de 1 frame, intro a `-50 dBFS`
+  se conserva desde su primer audio y nunca salta al beat tardío

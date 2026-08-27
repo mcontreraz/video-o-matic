@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Sequence
 
+from .analysis import audible_bounds_in_range
 from .models import (
     AudioAnalysis,
     Project,
@@ -177,13 +178,24 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
     # at the last audible sample inside their configured/selected range. This
     # removes music-video intro/outro silence before the transition window is
     # placed. Explicit fixed ranges remain exact user instructions.
+    # T074 (FR-E39/SC-E35): the cue anchors to `audible_start_sec` — the FIRST
+    # audible sample — and never snaps to the first detected beat, so a soft
+    # a-cappella intro before a late beat is preserved (no pre-beat vocal trim).
+    # The conservative edge-silence policy (analysis.SILENCE_NOISE_DB=-55 dBFS,
+    # SILENCE_MIN_DUR_SEC=0.5 s) keeps interior pauses and avoids fabricating
+    # a range when the clip is (near) silent.
+    # T074 review P1: silence is trimmed *within the selected range*, not only
+    # at the file's edges, so an interior fragment whose cue-in lands in silence
+    # is cleaned via audible_bounds_in_range(analysis, base_start, base_end).
     autocue_notes: list[str] = []
     if len(analyses) == len(project.sources):
         for i, (clip, analysis) in enumerate(zip(project.sources, analyses)):
             chosen = range_by_index.get(i)
             automatic = (chosen.automatic if chosen is not None
                          else clip.selection_mode == "auto")
-            if not automatic or analysis.audible_end_sec <= analysis.audible_start_sec:
+            audible_start, audible_end = audible_bounds_in_range(
+                analysis, media_starts[i], media_starts[i] + durations[i])
+            if not automatic or audible_end <= audible_start:
                 continue
             base_start = media_starts[i]
             base_end = base_start + durations[i]
@@ -194,8 +206,8 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
             # audible running time: a true overlap, not sequential playback.
             lead = td / 2.0 if i > 0 else 0.0
             tail = td / 2.0 if i < len(project.sources) - 1 else 0.0
-            cue_start = max(base_start, analysis.audible_start_sec + lead)
-            cue_end = min(base_end, analysis.audible_end_sec - tail)
+            cue_start = max(base_start, audible_start + lead)
+            cue_end = min(base_end, audible_end - tail)
             cue_duration = cue_end - cue_start
             # A transition must still fit inside the retained musical content.
             if cue_duration <= max(td, 1.0 / fps):

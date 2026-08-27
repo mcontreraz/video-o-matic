@@ -308,6 +308,25 @@ un bug bloqueante observado en el producto; T067–T073 permanecen sin implement
   trim temporal desde timeline/master preview. Render corto sintético + ffprobe,
   memoria/FFmpeg acotados y actualización documental al completar la entrega
 
+## Phase K — Auto Cue vocal-safe (post-MVP, independiente)
+
+- [x] T074 [AUTO CUE] [E14/FR-E39/SC-E35] Hacer conservadora la detección de
+  silencio de borde: constantes nombradas con default `-55 dBFS` y `0.5 s`, sin
+  snap obligatorio al primer beat ni recorte de material vocal pre-beat. Mantener
+  pausas interiores, rangos `fixed` y fallback de rango completo ante silencio/fallo;
+  invalidar el schema de cache. Agregar fixtures FFmpeg para silencio real + intro
+  suave/a cappella a `-50 dBFS` + beats tardíos, caso desde t=0, silencio total y
+  regresión del overlap T063. Actualizar `doc/discovery.md` al completar y validar con
+  suite completa + `compileall`
+  - Hecho en `analysis.audible_bounds`: constantes `SILENCE_NOISE_DB=-55.0` /
+    `SILENCE_MIN_DUR_SEC=0.5` (overridables); `ANALYSIS_VERSION` sube a `e-6`
+    para invalidar caches. `mix_planner.plan_mix` ancla el auto cue a
+    `audible_start_sec` (primera muestra audible), nunca al primer beat. Tests en
+    `tests/test_analysis.py::TestAudibleBoundsConservative` (silencio real, intro
+    `-50 dBFS`, silencio total→rango completo, desde t=0, pausa interior) y
+    `tests/test_planner.py::test_auto_cue_never_snaps_to_late_beat` (regresión T063 /
+    SC-E35). `doc/discovery.md` actualizado. Suite completa en verde (553 tests).
+
 ## Dependencies & Execution Order
 
 A y B pueden comenzar tras sus `[P]`; C/D son independientes (D no depende de A/B/C).
@@ -323,6 +342,9 @@ declararse aplicado.
 Phase J es estrictamente secuencial: T066 → T067 → T068 → T069 → T070 → T071 →
 T072 → T073. El chroma no se implementa sobre el compositor actual hardcodeado y la
 escena Qt nunca precede al contrato temporal. Cada PR marca solo su propia tarea.
+
+T074 puede comenzar desde T066/main y **no depende de T067–T073**. No agrega un
+control de sensibilidad a la GUI: esta tarea cambia la política automática y su cache.
 
 ## Backlog post-MVP (no bloquea T037 ni T044)
 
