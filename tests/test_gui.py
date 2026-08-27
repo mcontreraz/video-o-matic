@@ -1094,10 +1094,13 @@ class TestGuiShell(unittest.TestCase):
             check=True)
         window = self._window()
         window._on_probe_result((window._project_generation, str(clip), 8.0))
-        ok = wait_for(lambda: window._selected_ranges or
-                      "auto selection" in window.statusBar().currentMessage(),
-                      timeout=20)
+        ok = wait_for(
+            lambda: "analizando" not in window._clips.item(0).text()
+            and (window._selected_ranges or
+                 "auto selection" in window.statusBar().currentMessage()),
+            timeout=20)
         self.assertTrue(ok, "initial auto selection never landed")
+        self.assertNotIn("analizando", window._clips.item(0).text())
         self.assertTrue(window._moment_btn.isEnabled())
         window._another_moment()
         ok = wait_for(lambda: window._candidate_indices == [1], timeout=20)
@@ -1116,6 +1119,47 @@ class TestGuiShell(unittest.TestCase):
         worker = RenderWorker(window.project, ranges=ranges)
         self.assertEqual(worker._ranges, ranges)
         self.assertEqual(worker._ranges[0].start_sec, 1.0)
+        window._worker.shutdown()
+
+    def test_selection_result_displays_each_source_bpm(self):
+        from PySide6.QtCore import Qt
+
+        a = make_dummy_media(self.dir, "bpm-a.mp4")
+        b = make_dummy_media(self.dir, "bpm-b.mp4")
+        window = self._window()
+        for path in (a, b):
+            clip = ClipConfig(source_path=str(path), duration_sec=5.0)
+            window._source_bpm[str(path)] = (None, -1.0)
+            window._clips.addItem(window._clips_model_item(clip))
+        window._selection_generation = 7
+        window._on_selection_result((
+            7, (), (0, 0),
+            ((str(a), 92.29, 0.9571), (str(b), 66.26, 0.8676)), None))
+        self.assertIn("92.3 BPM (96%)", window._clips.item(0).text())
+        self.assertIn("66.3 BPM (87%)", window._clips.item(1).text())
+        self.assertIsInstance(window._clips.item(0).data(Qt.UserRole),
+                              ClipConfig)
+        window._worker.shutdown()
+
+    def test_finished_render_thread_is_reaped_before_retry_is_enabled(self):
+        from PySide6.QtCore import QThread
+
+        class ImmediateThread(QThread):
+            def run(self):
+                return
+
+        window = self._window()
+        clip = ClipConfig(
+            source_path=str(make_dummy_media(self.dir, "retry.mp4")),
+            duration_sec=5.0)
+        window._clips.addItem(window._clips_model_item(clip))
+        worker = ImmediateThread()
+        window._render_worker = worker
+        window._render_btn.setEnabled(False)
+        worker.finished.connect(window._on_render_thread_finished)
+        worker.start()
+        self.assertTrue(wait_for(lambda: window._render_worker is None))
+        self.assertTrue(window._render_btn.isEnabled())
         window._worker.shutdown()
 
     def test_open_output_folder_resolves_absolute_path(self):

@@ -39,6 +39,11 @@
   before padding and clamps the final master to its exact 48 kHz sample clock.
   Opus/AAC priming or discard padding therefore cannot shorten the WAV by a
   millisecond and falsely fail transactional publication.
+- **Render retry/BPM visibility**: T062 (2026-08-26) treats `QThread.finished`
+  as the render-worker lifecycle boundary, so cancellation can be followed by
+  another render without a race. Per-source cached analysis now reaches the
+  Videos list as BPM plus confidence instead of being discarded after
+  automatic highlight selection.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

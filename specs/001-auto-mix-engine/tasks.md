@@ -201,6 +201,10 @@ ruta Director que usará el render).
   se rebasan antes de `apad` y el mix final se pad/trim-ea sobre el reloj de
   48 kHz. Un MP4/Opus que decodifica 48 muestras corto ya produce exactamente
   96.000 muestras para 2 s y no aborta el render por `1.999 != 2.000`
+- [x] T062 Reintento post-cancel + BPM por canción en Videos: el botón de render
+  se habilita solo después de `QThread.finished` y el worker se libera antes de
+  crear el siguiente; el SelectionWorker devuelve BPM/confianza de cada fuente
+  y la lista muestra estado analizando/no detectado o `92.3 BPM (96%)`
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente

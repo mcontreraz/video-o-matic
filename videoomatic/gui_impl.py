@@ -674,7 +674,9 @@ class SelectionWorker(QThread):
     selection cannot stall preview playback.
     """
 
-    selection_done = Signal(object)  # (generation, ranges, indices, error)
+    # (generation, ranges, indices, bpm_rows, error), where bpm_rows contains
+    # (source_path, bpm|None, confidence) for every clip.
+    selection_done = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -703,6 +705,7 @@ class SelectionWorker(QThread):
             if job is None:
                 break
             generation, project_dict, indices = job
+            bpm_rows: tuple = ()
             try:
                 from .clip_analysis import (
                     SelectionConfig, sample_clip, select_all_ranges,
@@ -716,12 +719,23 @@ class SelectionWorker(QThread):
                     try:
                         analyses.append(sample_clip(
                             clip.source_path, cache_dir=CACHE_DIR))
+                    except Exception:
+                        # Visual and musical analysis degrade independently:
+                        # a missing BPM backend must not discard valid frames.
+                        analyses.append(None)
+                    try:
                         audio_analyses.append(analyze_audio(
                             clip.source_path, cache_dir=CACHE_DIR))
                     except Exception:
-                        # unprobeable/undecodable source → skip it
-                        analyses.append(None)
                         audio_analyses.append(None)
+                bpm_rows = tuple(
+                    (clip.source_path,
+                     (float(audio.bpm) if audio is not None and audio.bpm
+                      else None),
+                     (float(audio.tempo_confidence) if audio is not None
+                      else 0.0))
+                    for clip, audio in zip(project.sources, audio_analyses)
+                )
                 if not any(a is not None for a in analyses):
                     raise RuntimeError(
                         "no source could be sampled for selection")
@@ -729,9 +743,11 @@ class SelectionWorker(QThread):
                     project, analyses, audio_analyses=audio_analyses,
                     candidate_indices=indices,
                     config=SelectionConfig(audio_weight=0.35))
-                self.selection_done.emit((generation, ranges, indices, None))
+                self.selection_done.emit(
+                    (generation, ranges, indices, bpm_rows, None))
             except Exception as exc:  # worker boundary: always report
-                self.selection_done.emit((generation, (), indices, str(exc)))
+                self.selection_done.emit(
+                    (generation, (), indices, bpm_rows, str(exc)))
 
 
 class RenderWorker(QThread):
@@ -839,6 +855,9 @@ class MainWindow(QMainWindow):
         self._source_fps: dict = {}         # path -> fps (T056)
         self._plan_fps = 30                 # output cadence (source fps)
         self._selected_ranges: tuple = ()   # P001b: ADR-0004 highlights
+        # source path -> (BPM or None, confidence); confidence < 0 means that
+        # background analysis is still pending.
+        self._source_bpm: dict[str, tuple[float | None, float]] = {}
         self._candidate_indices: list[int] = []
         self._selection_generation = 0
         self._selection_dirty = False
@@ -1100,6 +1119,7 @@ class MainWindow(QMainWindow):
             self._source_fps.pop(path, None)
         clip = ClipConfig(source_path=path,
                           duration_sec=initial_clip_duration(media))
+        self._source_bpm[path] = (None, -1.0)
         self._clips.addItem(self._clips_model_item(clip))
         self._selected_ranges = ()           # P001b: clips changed → reselect
         if media is None:
@@ -1129,9 +1149,12 @@ class MainWindow(QMainWindow):
             tuple(self._candidate_indices))
 
     def _on_selection_result(self, payload):
-        generation, ranges, indices, error = payload
+        generation, ranges, indices, bpm_rows, error = payload
         if generation != self._selection_generation or self._closing:
             return                       # stale result — a newer request wins
+        for path, bpm, confidence in bpm_rows:
+            self._source_bpm[path] = (bpm, confidence)
+        self._refresh_clip_labels()
         if error:
             self._selected_ranges = ()
             self.statusBar().showMessage(
@@ -1617,6 +1640,9 @@ class MainWindow(QMainWindow):
 
     def _sync_ui_from_project_impl(self):
         self._name_edit.setText(self.project.name)
+        self._source_bpm = {
+            clip.source_path: (None, -1.0) for clip in self.project.sources
+        }
         self._clips.clear()
         for clip in self.project.sources:
             self._clips.addItem(self._clips_model_item(clip))
@@ -1675,7 +1701,21 @@ class MainWindow(QMainWindow):
     # UI construction
     # ------------------------------------------------------------------ #
     def _clip_text(self, clip: ClipConfig) -> str:
-        return f"{Path(clip.source_path).name} — {clip.duration_sec:.1f}s"
+        text = f"{Path(clip.source_path).name} — {clip.duration_sec:.1f}s"
+        bpm_state = self._source_bpm.get(clip.source_path)
+        if bpm_state is None:
+            return text
+        bpm, confidence = bpm_state
+        if bpm is not None:
+            return f"{text} — {bpm:.1f} BPM ({confidence * 100:.0f}%)"
+        if confidence < 0:
+            return f"{text} — BPM analizando…"
+        return f"{text} — BPM no detectado"
+
+    def _refresh_clip_labels(self):
+        for row in range(self._clips.count()):
+            item = self._clips.item(row)
+            item.setText(self._clip_text(item.data(Qt.UserRole)))
 
     def _clips_model_item(self, clip: ClipConfig) -> QListWidgetItem:
         item = QListWidgetItem(self._clip_text(clip))
@@ -1930,12 +1970,16 @@ class MainWindow(QMainWindow):
         out_dir = project.output_dir or str(Path(project.name + "-out").resolve())
         if self._render_worker is not None and self._render_worker.isRunning():
             return                      # a render is already active
+        if self._render_worker is not None:
+            self._render_worker.deleteLater()
+            self._render_worker = None
         self._render_worker = RenderWorker(project, out_dir=out_dir,
                                            ranges=self._selected_ranges)
         self._render_worker.progress.connect(self._on_render_progress)
         self._render_worker.finished_ok.connect(self._on_render_done)
         self._render_worker.failed.connect(self._on_render_failed)
         self._render_worker.cancelled.connect(self._on_render_cancelled)
+        self._render_worker.finished.connect(self._on_render_thread_finished)
         self._render_btn.setEnabled(False)
         self._render_cancel_btn.setEnabled(True)
         self._render_progress.setVisible(True)
@@ -1972,7 +2016,26 @@ class MainWindow(QMainWindow):
     def _render_reset_ui(self):
         self._render_progress.setVisible(False)
         self._render_cancel_btn.setEnabled(False)
-        self._render_btn.setEnabled(True)
+        running = bool(self._render_worker
+                       and self._render_worker.isRunning())
+        self._render_btn.setEnabled(bool(self._clips.count()) and not running)
+
+    def _on_render_thread_finished(self):
+        """Reap the completed QThread before allowing a new render.
+
+        Outcome signals are emitted inside ``run()`` and can arrive while
+        ``isRunning()`` is still true. Enabling the button there caused an
+        immediate retry click to be ignored. ``finished`` is the lifecycle
+        boundary at which replacing the worker is safe.
+        """
+        worker = self.sender()
+        if worker is not self._render_worker:
+            return
+        self._render_worker = None
+        worker.deleteLater()
+        self._render_progress.setVisible(False)
+        self._render_cancel_btn.setEnabled(False)
+        self._render_btn.setEnabled(bool(self._clips.count()))
 
     def _open_output_folder(self):
         target = getattr(self, "_last_output_dir", None)

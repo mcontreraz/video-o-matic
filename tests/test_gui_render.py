@@ -206,6 +206,30 @@ class TestGuiRenderWiring(unittest.TestCase):
         self.assertEqual(list(out.glob("*.mp4")), [])
         self.assertEqual(list(out.glob("*.tmp")), [])
 
+    def test_main_window_can_render_again_after_cancel(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = self._window()
+        window._on_probe_result(
+            (window._project_generation, str(self.c124), 2.0))
+        window._on_probe_result(
+            (window._project_generation, str(self.c128), 2.0))
+        window.project = _project(self.c124, self.c128)
+        window._render_btn.click()
+        first = window._render_worker
+        self.assertIsNotNone(first)
+        window._cancel_render()
+        ok = wait_for(lambda: window._render_worker is None, timeout=60)
+        self.assertTrue(ok, "cancelled QThread was never reaped")
+        self.assertTrue(window._render_btn.isEnabled())
+        window._render_btn.click()
+        second = window._render_worker
+        self.assertIsNotNone(second)
+        self.assertIsNot(second, first)
+        second.cancel()
+        wait_for(lambda: window._render_worker is None, timeout=60)
+        window._worker.shutdown()
+
     def test_render_worker_failure_surfaces(self):
         from videoomatic.gui_impl import RenderWorker
 
