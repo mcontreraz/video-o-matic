@@ -88,6 +88,15 @@ from .timeline_widget import TimelineScrollArea, TimelineWidget
 from .master_preview import MasterPreview
 from .media_workers import MediaWorker, RenderWorker, SelectionWorker
 
+
+def _png_size(path: str) -> tuple[int, int]:
+    """PNG dimensions for default overlay centering (lazy: AGENTS.md import rule)."""
+    from PIL import Image
+
+    with Image.open(path) as im:
+        return im.size
+
+
 class MainWindow(QMainWindow):
     def __init__(self, project: Project | None = None):
         super().__init__()
@@ -764,7 +773,7 @@ class MainWindow(QMainWindow):
     def _add_image_path(self, path: str):
         # Default: centered, 25% of the frame width, aspect kept by the model.
         width = 0.25
-        png_w, png_h = self._preview._png_size(path)
+        png_w, png_h = _png_size(path)
         height = width * (png_h / png_w) if png_w else width
         overlay = ImageOverlay(
             path=path,

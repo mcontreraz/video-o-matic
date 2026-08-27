@@ -122,6 +122,31 @@ def text_bbox(text: str, font_size: int) -> tuple[int, int]:
     return int(x1 - x0), int(y1 - y0)
 
 
+def text_rect(text: str, frame_size: tuple[int, int], font_size: int,
+              *, position: str | None = "bottom-center",
+              anchor: str = "center", x: float = 0.5,
+              y: float = 0.5) -> tuple[int, int, int, int]:
+    """Pixel rect `(x, y, w, h)` of the text bbox placed per ADR-0006.
+
+    Single geometry source for the render path (`render_text_layer`) and the
+    GUI chrome/hit-test (via `compositor`) — the selection box hugs the
+    rendered text exactly (ADR-0009 / T069).
+    """
+    from PIL import Image, ImageDraw
+
+    frame_w, frame_h = frame_size
+    draw = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    font = _load_font(font_size)
+    bbox = draw.multiline_textbbox((0, 0), text, font=font)
+    bbox_w, bbox_h = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+    if position is not None:
+        px, py = _text_anchor(bbox_w, bbox_h, position, frame_w, frame_h)
+    else:
+        px, py = _text_anchor_free(bbox_w, bbox_h, anchor, x, y,
+                                   frame_w, frame_h)
+    return (px, py, bbox_w, bbox_h)
+
+
 def render_text_layer(text: str, *, frame_size: tuple[int, int],
                       font_size: int = 48, color: str = "#FFFFFF",
                       position: str | None = "bottom-center",
@@ -142,13 +167,8 @@ def render_text_layer(text: str, *, frame_size: tuple[int, int],
     img = Image.fromarray(layer, "RGBA")
     draw = ImageDraw.Draw(img)
     font = _load_font(font_size)
-    bbox = draw.multiline_textbbox((0, 0), text, font=font)
-    bbox_w, bbox_h = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
-    if position is not None:
-        px, py = _text_anchor(bbox_w, bbox_h, position, frame_w, frame_h)
-    else:
-        px, py = _text_anchor_free(bbox_w, bbox_h, anchor, x, y,
-                                   frame_w, frame_h)
+    px, py, _, _ = text_rect(text, frame_size, font_size,
+                            position=position, anchor=anchor, x=x, y=y)
     draw.multiline_text((px, py), text, font=font, fill=_parse_color(color) + (255,))
     return np.asarray(img)
 
@@ -189,15 +209,19 @@ def _load_png_rgba(path: str) -> "np.ndarray":
     return arr
 
 
-def _composite_image(frame_bgr, overlay) -> "np.ndarray":
-    """Alpha-composite one overlay onto `frame_bgr` at its pixel rect."""
-    import numpy as np
-    from PIL import Image
+def image_rect(overlay, frame_size: tuple[int, int]) -> "tuple[int, int, int, int] | None":
+    """Pixel rect `(x, y, w, h)` of `overlay` on a frame of `frame_size` (w, h).
 
-    h, w = frame_bgr.shape[:2]
+    This is the single geometry source for BOTH the render path (via
+    `_composite_image`) and the GUI chrome/hit-test (via `compositor`),
+    so the selection box hugs the rendered overlay exactly (ADR-0009 / T069).
+    """
+    import numpy as np  # noqa: F401  (kept lazy to match module import rule)
+
+    w, h = frame_size
     pw = int(round(overlay.width * w))
     if pw < 1:
-        return frame_bgr
+        return None
     png = _load_png_rgba(overlay.path)
     png_h, png_w = png.shape[:2]
     ph = max(1, int(round(pw * png_h / png_w)))            # aspect kept
@@ -210,12 +234,26 @@ def _composite_image(frame_bgr, overlay) -> "np.ndarray":
     else:
         px = int(round(overlay.x * w))
         py = int(round(overlay.y * h))
+    return (px, py, pw, ph)
+
+
+def _composite_image(frame_bgr, overlay) -> "np.ndarray":
+    """Alpha-composite one overlay onto `frame_bgr` at its pixel rect."""
+    import numpy as np
+    from PIL import Image
+
+    h, w = frame_bgr.shape[:2]
+    rect = image_rect(overlay, (w, h))
+    if rect is None:
+        return frame_bgr
+    px, py, pw, ph = rect
 
     x0, y0 = max(px, 0), max(py, 0)
     x1, y1 = min(px + pw, w), min(py + ph, h)
     if x1 <= x0 or y1 <= y0:
         return frame_bgr                                   # fully off-frame
 
+    png = _load_png_rgba(overlay.path)
     resized = np.asarray(Image.fromarray(png).resize((pw, ph), Image.LANCZOS))
     region = resized[y0 - py:y1 - py, x0 - px:x1 - px]
     a = (region[..., 3:4].astype(np.float32) / 255.0) * float(overlay.opacity)
@@ -247,31 +285,13 @@ def render_overlay_frame(frame, project: Project, time_sec: float,
                          font_scale: float = 1.0) -> "np.ndarray":
     """Compose text + image overlays onto `frame` (BGR uint8).
 
-    This is the operation that `Director.preview_frame` and the render loop
-    must share when T033 wires frame decoding and composition (ADR-0006 §3).
-    `font_scale` (T050) scales the text font by the preview-resolution factor,
-    so a preview composed on a small canvas stays WYSIWYG with the full-res
-    render (normalized image rects need no scaling).
+    Delegates to :func:`videoomatic.compositor.compose_overlays` — the shared
+    multilayer path that `Director.preview_frame` and the render loop use
+    (ADR-0006 §3 / T069). `font_scale` (T050) scales the text font by the
+    preview-resolution factor, so a preview composed on a small canvas stays
+    WYSIWYG with the full-res render (normalized image rects need no scaling).
     """
-    config = project.overlays
-    out = frame
-    if text_visible(config, time_sec, total_sec if total_sec is not None else 0.0):
-        h, w = out.shape[:2]
-        font_size = max(1, int(round(config.text_font_size * font_scale)))
-        if config.text_position is not None:
-            layer = render_text_layer(config.text, frame_size=(w, h),
-                                      font_size=font_size,
-                                      color=config.text_color,
-                                      position=config.text_position)
-        else:
-            # ADR-0006 §3 (T048): free placement — the box's anchor point at
-            # normalized (text_x, text_y), exactly what the user dragged.
-            layer = render_text_layer(
-                config.text, frame_size=(w, h),
-                font_size=font_size, color=config.text_color,
-                position=None, anchor=config.text_anchor,
-                x=config.text_x, y=config.text_y)
-        out = composite_text_layer(out, layer)
-    if config.images:
-        out = render_image_overlays(out, config.images, time_sec)
-    return out
+    from .compositor import compose_overlays
+
+    return compose_overlays(frame, project, time_sec, total_sec=total_sec,
+                           font_scale=font_scale)

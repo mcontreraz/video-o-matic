@@ -565,10 +565,10 @@ class Director:
                     self._media_start_for(segment.clip_index), decoder,
                     scale=preview_scale),
                 segment.clip_index)
-        from .overlays import render_overlay_frame
+        from .compositor import compose_overlays
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()
-        return render_overlay_frame(
+        return compose_overlays(
             frame, self.project, segment.time_sec,
             total_sec=plan.total_duration_sec,
             font_scale=preview_scale or 1.0)

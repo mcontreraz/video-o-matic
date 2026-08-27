@@ -95,43 +95,45 @@ class MasterPreview(QWidget):
         return QRectF((self.width() - dw) / 2.0, (self.height() - dh) / 2.0,
                       dw, dh)
 
-    def _png_size(self, path: str):
-        if path not in self._png_wh:
-            try:
-                from PIL import Image  # lazy: AGENTS.md import rule
-                with Image.open(path) as im:
-                    self._png_wh[path] = im.size
-            except Exception:
-                self._png_wh[path] = (1, 1)
-        return self._png_wh[path]
+    def _overlay_rect(self, overlay, rect: QRectF) -> QRectF | None:
+        """Pixel rect of `overlay` on the displayed frame.
 
-    def _overlay_rect(self, overlay, rect: QRectF) -> QRectF:
-        """Pixel rect of `overlay` on the displayed frame (same mapping as
-        `overlays._composite_image`, so chrome hugs the rendered overlay)."""
-        png_w, png_h = self._png_size(overlay.path)
-        pw = overlay.width * rect.width()
-        ph = pw * png_h / png_w if png_w else pw
-        return QRectF(rect.x() + overlay.x * rect.width(),
-                      rect.y() + overlay.y * rect.height(), pw, ph)
+        Uses the shared `overlays.image_rect` geometry (the exact math the
+        renderer composites with), mapped from the full-frame pixel space into
+        the display space so the chrome hugs the rendered overlay (T069).
+        """
+        if self.frame is None:
+            return None
+        from .overlays import image_rect
+
+        fh, fw = self.frame.shape[:2]
+        r = image_rect(overlay, (fw, fh))
+        if r is None:
+            return None
+        px, py, pw, ph = r
+        sx, sy = rect.width() / fw, rect.height() / fh
+        return QRectF(rect.x() + px * sx, rect.y() + py * sy,
+                      pw * sx, ph * sy)
 
     # ---- text chrome (T048) ------------------------------------------- #
     def _text_rect(self, display: QRectF) -> QRectF | None:
         """Display rect of the text box (same metrics as the render)."""
         if not self._text or self.frame is None:
             return None
-        from .overlays import text_bbox  # lazy: AGENTS.md import rule
+        from .overlays import text_rect
 
         fh, fw = self.frame.shape[:2]
         if fw <= 0 or fh <= 0:
             return None
-        bw, bh = text_bbox(self._text, self._text_font_size)
+        # The render places text with `position=None` (free anchor) via the same
+        # `text_rect` primitive — chrome reuses it for exact parity (T069).
+        px, py, bw, bh = text_rect(
+            self._text, (fw, fh), self._text_font_size,
+            position=None, anchor=self._text_anchor,
+            x=self._text_x, y=self._text_y)
         sx, sy = display.width() / fw, display.height() / fh
-        dw, dh = bw * sx, bh * sy
-        ox = self._ANCHOR_OX[self._text_anchor] * dw
-        oy = self._ANCHOR_OY[self._text_anchor] * dh
-        return QRectF(display.x() + self._text_x * display.width() - ox,
-                      display.y() + self._text_y * display.height() - oy,
-                      dw, dh)
+        return QRectF(display.x() + px * sx, display.y() + py * sy,
+                      bw * sx, bh * sy)
 
     # ---- painting ---------------------------------------------------- #
     def paintEvent(self, event):  # noqa: N802 (Qt naming)

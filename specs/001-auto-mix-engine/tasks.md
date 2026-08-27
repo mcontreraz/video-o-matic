@@ -297,7 +297,7 @@ un bug bloqueante observado en el producto; T067–T073 permanecen sin implement
 - [x] T068 [REFACTOR] [FR-E36] Separar el monolito `gui_impl.py` en timeline widget, master
   preview, media workers y controlador/comandos de edición. Movimiento mecánico y
   tests de wiring equivalentes; ninguna capacidad o píxel debe cambiar
-- [ ] T069 [COMPOSITOR] [FR-E38/SC-E29] Compositor multicapa extensible compartido por Director:
+- [x] T069 [COMPOSITOR] [FR-E38/SC-E29] Compositor multicapa extensible compartido por Director:
   activación por tiempo, z-order, geometría/hit regions y texto/imágenes migrados.
   MasterPreview consume la geometría común; pruebas full-res píxel a píxel y paridad
   geométrica del preview escalado
