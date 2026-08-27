@@ -139,6 +139,7 @@ class TimelineWidget(QWidget):
     """
 
     playhead_changed = Signal(float)
+    playhead_positioned = Signal(float)  # also emitted by playback/rewind
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -158,6 +159,7 @@ class TimelineWidget(QWidget):
             sec = min(sec, self.plan.total_duration_sec)
         self.playhead_sec = sec
         self.playhead_changed.emit(sec)
+        self.playhead_positioned.emit(sec)
         self.update()
 
     def set_playhead(self, sec: float):
@@ -169,6 +171,7 @@ class TimelineWidget(QWidget):
         if self.plan is not None:
             sec = min(sec, self.plan.total_duration_sec)
         self.playhead_sec = max(0.0, sec)
+        self.playhead_positioned.emit(self.playhead_sec)
         self.update()
 
     def set_plan(self, plan, beats=(), downbeats=(), bpm=None):
@@ -282,6 +285,44 @@ class TimelineWidget(QWidget):
         painter.setBrush(QColor("#adc6ff"))
         painter.drawPolygon(
             [QPointF(px - 4, 0), QPointF(px + 4, 0), QPointF(px, 8)])
+
+
+class TimelineScrollArea(QScrollArea):
+    """Horizontal timeline viewport with predictable wheel/trackpad input.
+
+    Qt ignores a regular vertical mouse wheel when its vertical bar is off.
+    For this one-dimensional timeline that makes the canvas appear frozen
+    unless the user knows the platform-specific horizontal gesture. Route
+    either wheel axis to the horizontal bar.
+    """
+
+    def scroll_by(self, delta: int) -> None:
+        bar = self.horizontalScrollBar()
+        bar.setValue(max(bar.minimum(), min(bar.maximum(),
+                                            bar.value() + int(delta))))
+
+    def wheelEvent(self, event):  # noqa: N802 (Qt naming)
+        pixel = event.pixelDelta()
+        angle = event.angleDelta()
+        raw = pixel.x() or pixel.y() or angle.x() or angle.y()
+        if raw and self.horizontalScrollBar().maximum() > 0:
+            self.scroll_by(-raw)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def reveal_time(self, time_sec: float) -> None:
+        """Keep the playhead visible without pinning it to the viewport edge."""
+        bar = self.horizontalScrollBar()
+        x = int(max(0.0, time_sec) * PX_PER_SEC)
+        margin = min(80, max(20, self.viewport().width() // 5))
+        left = bar.value()
+        right = left + self.viewport().width()
+        if x < left + margin:
+            bar.setValue(max(bar.minimum(), x - margin))
+        elif x > right - margin:
+            bar.setValue(min(bar.maximum(),
+                             x - self.viewport().width() + margin))
 
 
 class MasterPreview(QWidget):
@@ -2073,13 +2114,18 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         header = QFrame()
         header.setObjectName("panelHeader")
-        header.setFixedHeight(28)
-        h = QHBoxLayout(header)
-        h.setContentsMargins(8, 0, 8, 0)
-        title = QLabel("Sequence plan · master WYSIWYG pending Director frames")
+        header.setFixedHeight(48)
+        h = QVBoxLayout(header)
+        h.setContentsMargins(8, 3, 8, 3)
+        h.setSpacing(0)
+        title = QLabel("Timeline del automix · clic para mover el preview")
         title.setObjectName("trackHeader")
         h.addWidget(title)
-        h.addStretch(1)
+        hint = QLabel(
+            "V: orden y duración · A: audio de cada fuente · "
+            "marcas: beats · línea: posición actual")
+        hint.setStyleSheet("color: #8c909f; font-size: 10px;")
+        h.addWidget(hint)
         layout.addWidget(header)
         body = QWidget()
         body_layout = QHBoxLayout(body)
@@ -2091,7 +2137,7 @@ class MainWindow(QMainWindow):
         labels_layout.setContentsMargins(8, _RULER_H, 8, 0)
         labels_layout.setSpacing(0)
         for text, color in (("V · Clips", "#4d8eff"),
-                            ("A · Tracks/VO", "#adc6ff")):
+                            ("A · Audio fuente", "#adc6ff")):
             row = QLabel(text)
             row.setObjectName("trackHeader")
             row.setStyleSheet(
@@ -2103,11 +2149,16 @@ class MainWindow(QMainWindow):
         # PR #16 review: the canvas sizes to the plan total and scrolls
         # horizontally, so the whole sequence is reachable.
         self.timeline = TimelineWidget()
-        scroll = QScrollArea()
+        scroll = TimelineScrollArea()
+        self._timeline_scroll = scroll
         scroll.setWidgetResizable(False)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(self.timeline)
+        scroll.setMinimumHeight(
+            self.timeline.minimumHeight()
+            + scroll.horizontalScrollBar().sizeHint().height() + 4)
+        self.timeline.playhead_positioned.connect(scroll.reveal_time)
         body_layout.addWidget(scroll, 1)
         layout.addWidget(body, 1)
         return panel

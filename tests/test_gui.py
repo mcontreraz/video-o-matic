@@ -481,6 +481,20 @@ class TestGuiShell(unittest.TestCase):
         last_end_x = int((plan.cuts[-1].start_sec
                           + plan.cuts[-1].duration_sec) * PX_PER_SEC)
         self.assertLessEqual(last_end_x, window.timeline.minimumWidth())
+        window.resize(900, 700)
+        window.show()
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+        bar = window._timeline_scroll.horizontalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertTrue(bar.isVisible())
+        window._timeline_scroll.scroll_by(120)
+        self.assertGreater(bar.value(), 0)
+        bar.setValue(0)
+        window.timeline.set_playhead(plan.total_duration_sec)
+        QApplication.processEvents()
+        self.assertGreater(bar.value(), 0)
         window._worker.shutdown()
 
     # ------------------------------------------------------------------ #
