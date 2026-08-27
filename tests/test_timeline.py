@@ -20,7 +20,7 @@ from videoomatic.models import (
     VoiceOverConfig,
 )
 from videoomatic.overlays import render_overlay_frame
-from videoomatic.persistence import load_project, save_project
+from videoomatic.persistence import load_project, project_to_dict, save_project
 from videoomatic.timeline import (
     ImageTimelineItem,
     TextTimelineItem,
@@ -185,6 +185,73 @@ class TestTransitionCueResolution(unittest.TestCase):
         self.assertEqual(transition_for_boundary(tl, 5, TransitionConfig(
             kind="crossfade", duration_sec=1.0)), ("crossfade", 1.0))
 
+    def test_manual_wins_over_auto_on_same_boundary(self):
+        # T067 review P1: a manual edit must not be discarded by an auto cue
+        # sharing the boundary. Reproduces the reported ('crossfade', 20.0)
+        # instead of ('cut', 0.0) regression.
+        auto = TransitionCue(id="a", boundary_index=0, kind="crossfade",
+                             overlap_sec=20.0, source="auto")
+        manual = TransitionCue(id="m", boundary_index=0, kind="cut",
+                              overlap_sec=0.0, source="manual")
+        tl = Timeline(transitions=(auto, manual))
+        self.assertEqual(transition_for_boundary(
+            tl, 0, TransitionConfig(kind="crossfade", duration_sec=1.0)),
+            ("cut", 0.0))
+
+    def test_only_one_cue_per_boundary(self):
+        # T067 review P1: enforce a single cue per boundary so resolution is
+        # deterministic; a manual edit replaces — not stacks with — the auto cue.
+        tl = Timeline(transitions=(
+            TransitionCue(id="a", boundary_index=0, kind="cut", overlap_sec=1.0),
+            TransitionCue(id="m", boundary_index=0, kind="cut", overlap_sec=0.0,
+                          source="manual")))
+        with self.assertRaises(Exception):
+            tl.validate()
+
+
+class TestVideoTimelineItemFields(unittest.TestCase):
+    """T067 review P1-2: VideoTimelineItem must carry the FR-E37 fields."""
+
+    def test_defaults_are_valid(self):
+        VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0,
+                          path="cta.mp4").validate()
+
+    def test_rect_source_and_opacity_validation(self):
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              x=1.5).validate()
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              width=0.0).validate()
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              opacity=2.0).validate()
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              source_start_sec=-1.0).validate()
+
+    def test_dict_roundtrip_keeps_new_fields(self):
+        v = VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              x=0.2, y=0.3, width=0.4, opacity=0.5,
+                              source_start_sec=1.5)
+        restored = Timeline.from_dict(Timeline(items=(v,)).to_dict()).items[0]
+        self.assertEqual(restored.x, 0.2)
+        self.assertEqual(restored.y, 0.3)
+        self.assertEqual(restored.width, 0.4)
+        self.assertEqual(restored.opacity, 0.5)
+        self.assertEqual(restored.source_start_sec, 1.5)
+
+
+class TestMigrationWindowPreservation(unittest.TestCase):
+    """T067 review P2-2: a [0,0) window must stay (0.0, 0.0), not (None, None)."""
+
+    def test_zero_window_preserved(self):
+        it = ImageTimelineItem(id="i", start_sec=0.0, end_sec=0.0, path="x.png",
+                               width=0.2)
+        ov = overlay_config_from_timeline(Timeline(items=(it,))).images[0]
+        self.assertEqual(ov.start_sec, 0.0)
+        self.assertEqual(ov.end_sec, 0.0)
+
 
 class TestTimelineSerialization(unittest.TestCase):
     def test_roundtrip(self):
@@ -207,6 +274,32 @@ class TestTimelineSerialization(unittest.TestCase):
             loaded = load_project(path)
         self.assertIsNotNone(loaded.timeline)
         self.assertEqual(loaded.timeline, tl)
+
+    def test_present_corrupt_timeline_surfaces(self):
+        # T067 review P2-1: a present (non-legacy) timeline that fails validation
+        # must raise, not silently revert to the legacy default and lose intent.
+        import json
+
+        data = project_to_dict(_project())
+        data["timeline"] = {
+            "items": [{"type": "image", "id": "i", "start_sec": 1.0,
+                       "end_sec": 0.0, "z_order": 0}],
+            "transitions": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proj.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaises(Exception):
+                load_project(path)
+
+    def test_absent_timeline_still_legacy_none(self):
+        # Absence remains tolerated (legacy projects open without a timeline).
+        data = project_to_dict(_project())
+        self.assertNotIn("timeline", data)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proj.json"
+            save_project(_project(), path)
+            self.assertIsNone(load_project(path).timeline)
 
 
 if __name__ == "__main__":

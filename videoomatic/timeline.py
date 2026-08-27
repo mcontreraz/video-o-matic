@@ -118,6 +118,11 @@ class VideoTimelineItem(TimelineSpan):
     """
 
     path: str = ""
+    x: float = 0.0                      # normalized on-screen rect (ADR-0009 §5)
+    y: float = 0.0
+    width: float = 0.5
+    opacity: float = 1.0
+    source_start_sec: float = 0.0       # playhead into the source clip
     chroma_color: tuple[int, int, int] = (0, 0, 0)
     chroma_tolerance: float = 0.10
     softness: float = 0.0
@@ -129,6 +134,23 @@ class VideoTimelineItem(TimelineSpan):
         super().validate()
         if not self.path.strip():
             raise ValidationError("VideoTimelineItem.path must not be empty")
+        for name, value in (("x", self.x), ("y", self.y)):
+            if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValidationError(
+                    f"VideoTimelineItem.{name} must be normalized 0..1, "
+                    f"got {value!r}")
+        if not math.isfinite(self.width) or self.width <= 0:
+            raise ValidationError(
+                f"VideoTimelineItem.width must be > 0, got {self.width!r}")
+        if not math.isfinite(self.opacity) or not (0.0 <= self.opacity <= 1.0):
+            raise ValidationError(
+                f"VideoTimelineItem.opacity must be within [0,1], got "
+                f"{self.opacity!r}")
+        if not math.isfinite(self.source_start_sec) \
+                or self.source_start_sec < 0:
+            raise ValidationError(
+                f"VideoTimelineItem.source_start_sec must be finite >= 0, "
+                f"got {self.source_start_sec!r}")
         if not (isinstance(self.chroma_color, (tuple, list))
                 and len(self.chroma_color) == 3
                 and all(isinstance(c, int) and 0 <= c <= 255
@@ -191,8 +213,19 @@ class Timeline:
                 raise ValidationError(
                     f"duplicate timeline item id {item.id!r}")
             seen.add(item.id)
+        # Exactly one cue per boundary: a manual edit must replace — not stack
+        # with — the auto cue, otherwise resolution can't pick a winner
+        # deterministically (T067 review P1).
+        by_boundary: dict[int, int] = {}
         for cue in self.transitions:
             cue.validate()
+            by_boundary[cue.boundary_index] = \
+                by_boundary.get(cue.boundary_index, 0) + 1
+        for boundary_index, count in by_boundary.items():
+            if count > 1:
+                raise ValidationError(
+                    f"only one TransitionCue allowed per boundary, got "
+                    f"{count} at boundary_index {boundary_index}")
 
     # --- migration ------------------------------------------------------- #
     def to_dict(self) -> dict:
@@ -293,8 +326,8 @@ def overlay_config_from_timeline(timeline: Timeline) -> OverlayConfig:
                 y=it.y,
                 width=it.width,
                 opacity=it.opacity,
-                start_sec=it.start_sec or None,
-                end_sec=it.end_sec or None,
+                start_sec=it.start_sec if it.start_sec is not None else None,
+                end_sec=it.end_sec if it.end_sec is not None else None,
                 z_order=it.z_order,
                 legacy_anchor=it.legacy_anchor,
             ))
@@ -316,13 +349,23 @@ def transition_for_boundary(timeline: Timeline, index: int,
                             default: TransitionConfig) -> tuple[str, float]:
     """Resolve (kind, overlap_sec) for boundary `index`.
 
-    A `manual` cue wins; otherwise the `TransitionConfig` default applies. The
-    overlap is a single window consumed once by visual/audio/total duration.
+    A `manual` cue wins explicitly (the user's edit must not be discarded by an
+    auto cue on the same boundary); otherwise the `TransitionConfig` default or
+    the first matching auto cue applies. The overlap is a single window consumed
+    once by visual/audio/total duration.
     """
+    chosen: TransitionCue | None = None
     for cue in timeline.transitions:
-        if cue.boundary_index == index:
-            return cue.kind, cue.overlap_sec
-    return default.kind, default.duration_sec
+        if cue.boundary_index != index:
+            continue
+        if cue.source == "manual":
+            chosen = cue
+            break
+        if chosen is None:
+            chosen = cue
+    if chosen is None:
+        return default.kind, default.duration_sec
+    return chosen.kind, chosen.overlap_sec
 
 
 # --------------------------------------------------------------------------- #
@@ -350,7 +393,9 @@ def _item_to_dict(it: OverlayItem) -> dict:
         })
     elif isinstance(it, VideoTimelineItem):
         base.update({
-            "path": it.path, "chroma_color": list(it.chroma_color),
+            "path": it.path, "x": it.x, "y": it.y, "width": it.width,
+            "opacity": it.opacity, "source_start_sec": it.source_start_sec,
+            "chroma_color": list(it.chroma_color),
             "chroma_tolerance": it.chroma_tolerance, "softness": it.softness,
             "spill_suppression": it.spill_suppression, "muted": it.muted,
             "play_once": it.play_once,
@@ -386,6 +431,10 @@ def _item_from_dict(d: dict) -> OverlayItem:
         return VideoTimelineItem(
             id=sid, start_sec=start, end_sec=end, z_order=z,
             path=d.get("path", ""),
+            x=float(d.get("x", 0.0)), y=float(d.get("y", 0.0)),
+            width=float(d.get("width", 0.5)),
+            opacity=float(d.get("opacity", 1.0)),
+            source_start_sec=float(d.get("source_start_sec", 0.0)),
             chroma_color=tuple(int(c) for c in d.get("chroma_color", (0, 0, 0))),
             chroma_tolerance=float(d.get("chroma_tolerance", 0.10)),
             softness=float(d.get("softness", 0.0)),

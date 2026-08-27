@@ -288,15 +288,20 @@ def _timeline_to_dict(timeline: object | None) -> dict:
 
 
 def _timeline_from_dict(data: object | None):
-    """Tolerant load: missing/legacy projects simply have no timeline yet."""
-    if not data:
-        return None
-    from .timeline import Timeline
+    """Tolerant load for missing/legacy projects; strict for present timelines.
 
-    try:
-        return Timeline.from_dict(dict(data))
-    except Exception:
+    Absence (no timeline key, legacy project) → ``None`` so older saves still
+    open. But a timeline that *is* present must parse and validate: corruption
+    is surfaced instead of being silently dropped to the legacy default, which
+    would lose the user's editable intent without warning (T067 review P2).
+    """
+    if not isinstance(data, dict) or not data:
         return None
+    from .timeline import Timeline, ValidationError
+
+    timeline = Timeline.from_dict(dict(data))
+    timeline.validate()
+    return timeline
 
 
 def save_project(project: Project, path: str | Path) -> None:
