@@ -256,6 +256,7 @@ class Project:
     fade_in_sec: float = 0.0                # global fade-in at timeline start
     fade_out_sec: float = 0.0               # global fade-out at timeline end
     version: int = SCHEMA_VERSION
+    timeline: "Timeline | None" = None      # ADR-0009 editable intent (T067)
 
     def __post_init__(self) -> None:
         # Frozen dataclasses only block attribute assignment, not list mutation;
@@ -299,6 +300,8 @@ class Project:
                     "transition duration must be shorter than every clip "
                     f"({self.transition.duration_sec} >= {shortest})"
                 )
+        if self.timeline is not None:
+            self.timeline.validate()
 
 
 @dataclass(frozen=True)
