@@ -460,6 +460,7 @@ def audio_analysis_to_dict(analysis: AudioAnalysis) -> JSON:
         "true_peak_dbtp": analysis.true_peak_dbtp,
         "audible_start_sec": analysis.audible_start_sec,
         "audible_end_sec": analysis.audible_end_sec,
+        "silence_intervals": [[s, e] for s, e in analysis.silence_intervals],
         "backend": analysis.backend,
         "backend_version": analysis.backend_version,
         "source_fingerprint": analysis.source_fingerprint,
@@ -484,6 +485,9 @@ def audio_analysis_from_dict(data: JSON) -> AudioAnalysis:
         true_peak_dbtp=data.get("true_peak_dbtp"),
         audible_start_sec=float(data.get("audible_start_sec", 0.0)),
         audible_end_sec=float(data.get("audible_end_sec", 0.0)),
+        silence_intervals=tuple(
+            (float(iv[0]), float(iv[1]))
+            for iv in data.get("silence_intervals", ())),
         backend=str(data.get("backend", "")),
         backend_version=str(data.get("backend_version", "")),
         source_fingerprint=str(data.get("source_fingerprint", "")),

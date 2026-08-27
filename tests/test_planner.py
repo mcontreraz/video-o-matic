@@ -188,6 +188,33 @@ class TestPlanMix(unittest.TestCase):
         self.assertTrue(notes, "expected an auto-cue note")
         # Clip 1 (index 0) cue starts at its audible start (0.0), not the beat.
         self.assertTrue(any("auto cue 0.00s" in n for n in notes), notes)
+        # Assert on the actual cut, not just the note text (PR #40 review P2).
+        self.assertAlmostEqual(plan.cuts[0].media_start_sec, 0.0, delta=FRAME_SEC)
+        self.assertGreater(plan.cuts[0].media_duration_sec, 1.0)
+
+    def test_auto_cue_trims_silence_within_selected_range(self):
+        # PR #40 review P1: silence inside the SELECTED range is trimmed, not
+        # only silence at the file edges. Clip 1's selected range begins at
+        # t=1.0, inside a 1.0-1.5 s silent span -> cue starts at ~1.5 s.
+        project = make_project(4.0, 4.0, td=1.0)
+        project = replace(
+            project,
+            sources=[replace(s, start_offset_sec=1.0, selection_mode="auto")
+                     if i == 0 else s
+                     for i, s in enumerate(project.sources)])
+        analyses = (
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    silence_intervals=((1.0, 1.5),)),
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0),
+        )
+        plan = plan_mix(project, analyses, sync_to_bpm=True)
+        cut0 = plan.cuts[0]
+        # The cut begins after the silent span within its selected range.
+        self.assertAlmostEqual(cut0.media_start_sec, 1.5, delta=FRAME_SEC)
+        notes = [n for n in plan.notes if "auto cue" in n]
+        self.assertTrue(notes, "expected an auto-cue note trimming silence")
 
     def test_no_bgm_time_based_fallback(self):
         plan = plan_mix(make_project(5.0, 3.0), None)
@@ -295,6 +322,15 @@ class TestPhaseEContractPersistence(unittest.TestCase):
     def test_audio_analysis_roundtrip(self):
         analysis = make_analysis()
         loaded = audio_analysis_from_dict(audio_analysis_to_dict(analysis))
+        self.assertEqual(loaded, analysis)
+        loaded.validate()
+
+    def test_audio_analysis_silence_intervals_roundtrip(self):
+        analysis = replace(make_analysis(),
+                           audible_start_sec=0.0, audible_end_sec=8.0,
+                           silence_intervals=((1.0, 1.5), (2.2, 2.4)))
+        loaded = audio_analysis_from_dict(audio_analysis_to_dict(analysis))
+        self.assertEqual(loaded.silence_intervals, ((1.0, 1.5), (2.2, 2.4)))
         self.assertEqual(loaded, analysis)
         loaded.validate()
 

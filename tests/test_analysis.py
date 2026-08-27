@@ -209,6 +209,29 @@ class TestAnalyzeAudio(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             analyze_audio(self.dir / "missing.wav")
 
+    def test_probe_failure_returns_full_range_fallback(self):
+        # P3 / FR-E39: a failed ffprobe must not raise; the auto cue then keeps
+        # the selected range as-is (full-range low-confidence analysis).
+        import unittest.mock as mock
+
+        with mock.patch("videoomatic.analysis.probe_audio_info",
+                        return_value=None):
+            analysis = analyze_audio(self.clicks)
+        self.assertEqual(analysis.backend, "none")
+        self.assertEqual(analysis.audible_start_sec, 0.0)
+        self.assertEqual(analysis.audible_end_sec, 0.0)
+
+    def test_no_backend_returns_full_range_fallback(self):
+        # P3 / FR-E39: absent BPM backend degrades to full-range, not a crash.
+        import unittest.mock as mock
+
+        with mock.patch("videoomatic.analysis.backend_signature",
+                        return_value=("none", "")):
+            analysis = analyze_audio(self.clicks)
+        self.assertEqual(analysis.backend, "none")
+        self.assertEqual(analysis.audible_start_sec, 0.0)
+        self.assertEqual(analysis.audible_end_sec, analysis.duration_sec)
+
     def test_deterministic(self):
         a = analyze_audio(self.clicks)
         b = analyze_audio(self.clicks)
@@ -322,8 +345,8 @@ class TestAudibleBoundsConservative(unittest.TestCase):
         p = self.dir / "lead_silence.wav"
         self._wav(p, y)
         start, end = audible_bounds(p, 3.0)
-        self.assertAlmostEqual(start, 1.0, delta=0.05)   # within ~1 frame
-        self.assertAlmostEqual(end, 3.0, delta=0.05)
+        self.assertAlmostEqual(start, 1.0, delta=FRAME_SEC)   # within 1 frame
+        self.assertAlmostEqual(end, 3.0, delta=FRAME_SEC)
 
     def test_soft_acappella_intro_preserved(self):
         # -50 dBFS intro (amp 10**(-50/20)) for 1.5 s, then full tone. The
@@ -335,8 +358,8 @@ class TestAudibleBoundsConservative(unittest.TestCase):
         p = self.dir / "soft_intro.wav"
         self._wav(p, np.concatenate([intro, body]))
         start, end = audible_bounds(p, 3.0)
-        self.assertAlmostEqual(start, 0.0, delta=0.05)   # intro kept
-        self.assertAlmostEqual(end, 3.0, delta=0.05)
+        self.assertAlmostEqual(start, 0.0, delta=FRAME_SEC)   # intro kept
+        self.assertAlmostEqual(end, 3.0, delta=FRAME_SEC)
 
     def test_total_silence_falls_back_full_range(self):
         # A fully silent clip has no audible bounds -> keep the full range.
@@ -353,8 +376,8 @@ class TestAudibleBoundsConservative(unittest.TestCase):
         p = self.dir / "from_t0.wav"
         self._wav(p, self._sine(3.0))
         start, end = audible_bounds(p, 3.0)
-        self.assertAlmostEqual(start, 0.0, delta=0.05)
-        self.assertAlmostEqual(end, 3.0, delta=0.05)
+        self.assertAlmostEqual(start, 0.0, delta=FRAME_SEC)
+        self.assertAlmostEqual(end, 3.0, delta=FRAME_SEC)
 
     def test_interior_pause_kept(self):
         # 0.3 s gap < SILENCE_MIN_DUR_SEC (0.5 s): interior pause is NOT trimmed.
@@ -366,8 +389,60 @@ class TestAudibleBoundsConservative(unittest.TestCase):
         p = self.dir / "interior_pause.wav"
         self._wav(p, y)
         start, end = audible_bounds(p, 1.3)
-        self.assertAlmostEqual(start, 0.0, delta=0.05)
-        self.assertAlmostEqual(end, 1.3, delta=0.05)
+        self.assertAlmostEqual(start, 0.0, delta=FRAME_SEC)
+        self.assertAlmostEqual(end, 1.3, delta=FRAME_SEC)
+
+    def test_short_leading_silence_below_threshold_kept(self):
+        # 0.3 s leading silence < 0.5 s min duration: must NOT be trimmed.
+        from videoomatic.analysis import audible_bounds
+
+        y = np.concatenate([np.zeros(int(48000 * 0.3)), self._sine(2.7)])
+        p = self.dir / "short_lead.wav"
+        self._wav(p, y)
+        start, end = audible_bounds(p, 3.0)
+        self.assertAlmostEqual(start, 0.0, delta=FRAME_SEC)
+        self.assertAlmostEqual(end, 3.0, delta=FRAME_SEC)
+
+    def test_long_leading_silence_at_threshold_trimmed(self):
+        # 0.8 s leading silence >= 0.5 s min duration: trimmed to ~0.8 s.
+        from videoomatic.analysis import audible_bounds
+
+        y = np.concatenate([np.zeros(int(48000 * 0.8)), self._sine(2.2)])
+        p = self.dir / "long_lead.wav"
+        self._wav(p, y)
+        start, end = audible_bounds(p, 3.0)
+        self.assertAlmostEqual(start, 0.8, delta=FRAME_SEC)
+        self.assertAlmostEqual(end, 3.0, delta=FRAME_SEC)
+
+    def test_audible_bounds_in_range_trims_window_silence(self):
+        # P1: a selected range that *begins inside* silence is cleaned, not just
+        # the file edges. silence_intervals lists a 1.0-1.5 s gap; a window that
+        # starts at 1.2 s (inside the gap) must shift its audible start to 1.5 s.
+        from videoomatic.analysis import audible_bounds_in_range
+        from videoomatic.models import AudioAnalysis
+
+        analysis = AudioAnalysis(
+            duration_sec=3.0,
+            sample_rate=48000,
+            audible_start_sec=0.0,
+            audible_end_sec=3.0,
+            silence_intervals=((1.0, 1.5),),
+            backend="librosa",
+            backend_version="test",
+            source_fingerprint="fp",
+            analysis_version="e-7",
+        )
+        a, b = audible_bounds_in_range(analysis, 1.2, 3.0)
+        self.assertAlmostEqual(a, 1.5, delta=FRAME_SEC)
+        self.assertAlmostEqual(b, 3.0, delta=FRAME_SEC)
+        # No silence_intervals captured -> unknown interior silence, so the
+        # selected range is returned unchanged (clamped to file audible bounds).
+        from dataclasses import replace as _replace
+
+        analysis2 = _replace(analysis, silence_intervals=())
+        a2, b2 = audible_bounds_in_range(analysis2, 1.2, 3.0)
+        self.assertAlmostEqual(a2, 1.2, delta=FRAME_SEC)
+        self.assertAlmostEqual(b2, 3.0, delta=FRAME_SEC)
 
 
 if __name__ == "__main__":

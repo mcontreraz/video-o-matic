@@ -30,7 +30,8 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-6"   # e-6: T074 conservative edge-silence (-55 dBFS / 0.5 s)
+ANALYSIS_VERSION = "e-7"   # e-7: T074 silence_intervals stored for range-aware Auto Cue
+                           # e-6: T074 conservative edge-silence (-55 dBFS / 0.5 s)
                            # e-5: BPM from beat intervals + half/double correction
                            # e-4: key (KS) + onsets + phrases + downbeats (P003a)
                            # e-3: beat hop 128 (10ms phase gate, ADR-0008)
@@ -171,6 +172,68 @@ def probe_loudness(audio: Path) -> tuple[float | None, float | None]:
     return integrated, peak
 
 
+def silence_intervals(audio: Path, duration_sec: float,
+                      noise_db: float = SILENCE_NOISE_DB,
+                      min_dur_sec: float = SILENCE_MIN_DUR_SEC
+                      ) -> tuple[tuple[float, float], ...]:
+    """All sustained silent spans via `silencedetect` (absolute timestamps).
+
+    Only gaps lasting at least `min_dur_sec` (the filter's `d` parameter) are
+    reported; interior pauses shorter than that are intentionally excluded so
+    they are preserved (FR-E39 / SC-E35).
+    """
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(audio),
+         "-af", f"silencedetect=noise={noise_db}dB:d={min_dur_sec}",
+         "-f", "null", "-"],
+        capture_output=True, text=True)
+    starts = [float(m) for m in _SIL_START.findall(proc.stderr)]
+    ends = [float(m) for m in _SIL_END.findall(proc.stderr)]
+    out: list[tuple[float, float]] = []
+    for s, e in zip(starts, ends):
+        if s < 0.0 or e <= s or s >= duration_sec:
+            continue
+        out.append((round(max(0.0, s), 3), round(min(e, duration_sec), 3)))
+    return tuple(out)
+
+
+def _bounds_from_intervals(intervals: tuple[tuple[float, float], ...],
+                           duration_sec: float) -> tuple[float, float]:
+    """First/last audible moment from leading/trailing gaps (full file)."""
+    start, end = 0.0, duration_sec
+    edge_tolerance = 0.01   # 10 ms — tighter than a frame; decay tails are audio
+    for s, e in intervals:
+        if s <= edge_tolerance:
+            start = max(start, e)
+        if e >= duration_sec - edge_tolerance:
+            end = min(end, s)
+    if start > end:
+        return 0.0, duration_sec
+    return round(start, 3), round(end, 3)
+
+
+def _windowed_bounds(intervals: tuple[tuple[float, float], ...],
+                     start_sec: float, end_sec: float) -> tuple[float, float]:
+    """Audible bounds *inside* [start_sec, end_sec] from silence spans.
+
+    A silence that touches the window's start shifts the audible start past it;
+    a silence at the window's end pulls the audible end in. Silences fully
+    interior to the window (including short pauses) are left untouched, so they
+    are preserved. A window entirely inside silence falls back to the full
+    window (caller keeps the full selected range).
+    """
+    a, b = start_sec, end_sec
+    edge = 0.01
+    for s, e in intervals:
+        if s <= a + edge:
+            a = max(a, min(e, b))
+        if e >= b - edge:
+            b = min(b, max(s, a))
+    if a > b:
+        return start_sec, end_sec
+    return a, b
+
+
 def audible_bounds(audio: Path, duration_sec: float,
                    noise_db: float = SILENCE_NOISE_DB,
                    min_dur_sec: float = SILENCE_MIN_DUR_SEC
@@ -180,23 +243,29 @@ def audible_bounds(audio: Path, duration_sec: float,
     Interior silences do not affect the bounds; a fully silent file falls back
     to the full range (conservative, never fabricated).
     """
-    proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(audio),
-         "-af", f"silencedetect=noise={noise_db}dB:d={min_dur_sec}",
-         "-f", "null", "-"],
-        capture_output=True, text=True)
-    starts = [float(m) for m in _SIL_START.findall(proc.stderr)]
-    ends = [float(m) for m in _SIL_END.findall(proc.stderr)]
-    start, end = 0.0, duration_sec
-    edge_tolerance = 0.01   # 10 ms — tighter than a frame; decay tails are audio
-    for silence_start, silence_end in zip(starts, ends):
-        if silence_start <= edge_tolerance:
-            start = max(start, silence_end)
-        if silence_end >= duration_sec - edge_tolerance:
-            end = min(end, silence_start)
-    if start > end:
-        return 0.0, duration_sec
-    return round(start, 3), round(end, 3)
+    intervals = silence_intervals(audio, duration_sec, noise_db=noise_db,
+                                  min_dur_sec=min_dur_sec)
+    return _bounds_from_intervals(intervals, duration_sec)
+
+
+def audible_bounds_in_range(analysis: "AudioAnalysis", start_sec: float,
+                            end_sec: float) -> tuple[float, float]:
+    """Audible bounds *within a selected sub-range* of the source (FR-E39/P1).
+
+    Trims silence that begins the selected range, not only silence at the file's
+    edges, so an interior fragment whose cue-in lands in silence is cleaned.
+    Falls back to the file-global audible bounds when no per-file silence spans
+    were captured (e.g. a degraded analysis).
+    """
+    if analysis.silence_intervals:
+        a, b = _windowed_bounds(analysis.silence_intervals, start_sec, end_sec)
+    else:
+        a, b = analysis.audible_start_sec, analysis.audible_end_sec
+    a = max(start_sec, min(a, end_sec))
+    b = min(end_sec, max(b, start_sec))
+    if a > b:
+        return start_sec, end_sec
+    return round(a, 3), round(b, 3)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,6 +400,26 @@ def _load_wave(path: Path, sr: int | None) -> "list[float]":
 # --------------------------------------------------------------------------- #
 # Main entry (T019 + T021)
 # --------------------------------------------------------------------------- #
+def _fallback_analysis(path: Path, fingerprint: str, *,
+                       duration_sec: float = 0.0,
+                       sample_rate: int = 0) -> "AudioAnalysis":
+    """FR-E39: on ffprobe/backend failure keep the full range (low confidence)
+    instead of raising. The auto cue then uses the selected range as-is, and
+    analyze_sources treats a zero-duration result as a non-decodable track.
+    """
+    return AudioAnalysis(
+        duration_sec=duration_sec,
+        sample_rate=sample_rate,
+        audible_start_sec=0.0,
+        audible_end_sec=duration_sec,
+        silence_intervals=(),
+        backend="none",
+        backend_version="",
+        source_fingerprint=fingerprint,
+        analysis_version=f"{ANALYSIS_VERSION}-none",
+    )
+
+
 def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
                   sr: int | None = None, start_bpm: float = 90.0,
                   end_bpm: float = 180.0) -> AudioAnalysis:
@@ -338,9 +427,9 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
 
     The default BPM prior (90–160, typical music tempo) avoids the
     half/double-tempo lock that a wide 60–200 window invites on metronomic
-    click tracks. Raises FileNotFoundError when the file is missing or
-    unprobeable, and RuntimeError when no analysis backend (librosa/aubio) is
-    installed.
+    click tracks. Raises FileNotFoundError only when the source path itself is
+    missing; a failed ffprobe or absent BPM backend degrades to a low-confidence
+    full-range analysis (FR-E39) instead of propagating an exception.
     """
     path = Path(audio)
     if not path.is_file():
@@ -355,12 +444,16 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
 
     info = probe_audio_info(path)
     if info is None:
-        raise FileNotFoundError(f"cannot probe audio (ffprobe unavailable?): {path}")
+        # ffprobe unavailable / unreadable container → keep full range (FR-E39)
+        return _fallback_analysis(path, fingerprint)
     duration_sec, sample_rate = info
 
     backend, backend_version = backend_signature()
     if backend == "none":
-        raise RuntimeError(DETECTION_HINT)
+        # No BPM backend installed → keep full range, low confidence (FR-E39)
+        return _fallback_analysis(path, fingerprint,
+                                  duration_sec=duration_sec,
+                                  sample_rate=sample_rate)
 
     # BPM + real beat timestamps (librosa preferred; aubio fallback inside
     # detect_beat_info). A backend that is importable but fails at runtime
@@ -384,6 +477,7 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     waveform = waveform_envelope(_load_wave(path, sr))
     integrated_lufs, true_peak_dbtp = probe_loudness(path)
     audible_start, audible_end = audible_bounds(path, duration_sec)
+    intervals = silence_intervals(path, duration_sec)
 
     # P003a (FR-E13): key (Krumhansl-Schmuckler over chroma — never
     # librosa.estimate_key), onsets, phrase boundaries and downbeats. Each
@@ -435,6 +529,7 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
         true_peak_dbtp=true_peak_dbtp,
         audible_start_sec=audible_start,
         audible_end_sec=audible_end,
+        silence_intervals=intervals,
         backend=backend,
         backend_version=backend_version,
         source_fingerprint=fingerprint,

@@ -70,6 +70,12 @@
   interior pauses are kept, `fixed` ranges stay exact, and a (near-)silent clip
   falls back to its full range. The analysis schema bumped to `e-6`, invalidating
   previously cached bounds.
+  - **Range-aware silence (PR #40 review P1)**: the full silence span set is now
+    stored (`AudioAnalysis.silence_intervals`) and `audible_bounds_in_range(...)`
+    trims silence *inside the selected sub-range*, not only at file edges, so an
+    interior fragment whose cue-in lands in silence is cleaned. A failed ffprobe
+    or absent BPM backend degrades to a full-range low-confidence analysis
+    (P3 / FR-E39) instead of raising. Schema bumped to `e-7`.
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image
