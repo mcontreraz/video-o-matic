@@ -283,10 +283,17 @@ un bug bloqueante observado en el producto; T067–T073 permanecen sin implement
     con los shapes y clips (contexto accionable, no el broadcast de numpy). Cubre
     preview persistente, scrub exacto y render (su decoder ya entregaba el canvas).
     Tests nuevos en `tests/test_render.py::TestMixedShapeCanvas`; suite completa en verde.
-- [ ] T067 [CONTRACT] [FR-E31/E33/E37] Implementar el contrato de ADR-0009: modelo temporal persistible con IDs estables,
+- [x] T067 [CONTRACT] [FR-E31/E33/E37] Implementar el contrato de ADR-0009: modelo temporal persistible con IDs estables,
   `TimelineSpan`, texto/imagen/video-overlay tipados y `TransitionCue` por frontera
   (`auto|manual`, kind, overlap). Migrar el texto/images legacy sin cambiar salida;
   `TransitionConfig` permanece como default. Sin GUI ni chroma todavía
+  - Hecho en `timeline.py`: `TimelineSpan`/`TextTimelineItem`/`ImageTimelineItem`/
+    `VideoTimelineItem`/`TransitionCue`/`Timeline` (frozen, validables) + `to_dict`/
+    `from_dict`. `timeline_from_project` deriva el `Timeline` (cues `auto`) y
+    `overlay_config_from_timeline` lo reconstruye sin cambiar la salida (test de
+    paridad píxel a píxel en `tests/test_timeline.py`); `transition_for_boundary`
+    resuelve (kind, overlap) con override `manual`. `Project.timeline` opcional +
+    round-trip tolerante en `persistence`. Suite completa en verde (578 tests).
 - [ ] T068 [REFACTOR] [FR-E36] Separar el monolito `gui_impl.py` en timeline widget, master
   preview, media workers y controlador/comandos de edición. Movimiento mecánico y
   tests de wiring equivalentes; ninguna capacidad o píxel debe cambiar

@@ -81,6 +81,13 @@
   audio, ruler marks show beats, and the playhead line controls preview seek.
   Its horizontal scrollbar is always visible, accepts wheel/trackpad input on
   either axis, and follows playback so long sequences remain reachable.
+- **ADR-0009 temporal contract (T067)**: `timeline.py` defines stable-id
+  `TimelineSpan` + typed `TextTimelineItem`/`ImageTimelineItem`/`VideoTimelineItem`
+  and per-boundary `TransitionCue` (`auto|manual`, kind, overlap). `Project.timeline`
+  is the optional editable-intent layer; `timeline_from_project`/`overlay_config_from_timeline`
+  migrate the legacy `OverlayConfig`/`TransitionConfig` without changing the rendered
+  frame (pixel-parity test). `TransitionConfig` stays the AutoMix default; a `manual`
+  cue wins on its boundary. No GUI/chroma wiring yet (T068–T073).
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image

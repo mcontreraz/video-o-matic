@@ -165,6 +165,7 @@ def project_to_dict(project: Project) -> JSON:
         "fade_in_sec": project.fade_in_sec,
         "fade_out_sec": project.fade_out_sec,
         "version": project.version,
+        **(_timeline_to_dict(project.timeline)),
     }
 
 
@@ -271,7 +272,31 @@ def project_from_dict(data: JSON) -> Project:
         fade_in_sec=float(data.get("fade_in_sec", 0.0)),
         fade_out_sec=float(data.get("fade_out_sec", 0.0)),
         version=declared_version,  # preserve declared version so migration is stable
+        timeline=_timeline_from_dict(data.get("timeline")),
     )
+
+
+def _timeline_to_dict(timeline: object | None) -> dict:
+    """Serialize the ADR-0009 timeline only when present (T067)."""
+    if timeline is None:
+        return {}
+    from .timeline import Timeline
+
+    if not isinstance(timeline, Timeline):
+        return {}
+    return {"timeline": timeline.to_dict()}
+
+
+def _timeline_from_dict(data: object | None):
+    """Tolerant load: missing/legacy projects simply have no timeline yet."""
+    if not data:
+        return None
+    from .timeline import Timeline
+
+    try:
+        return Timeline.from_dict(dict(data))
+    except Exception:
+        return None
 
 
 def save_project(project: Project, path: str | Path) -> None:
