@@ -278,6 +278,98 @@ class TestAnalyzeAudio(unittest.TestCase):
             self.assertLess(analysis.tempo_confidence, 0.6)
 
 
+class TestAudibleBoundsConservative(unittest.TestCase):
+    """T074 (FR-E39 / SC-E35): conservative edge-silence detection.
+
+    Real ffmpeg `silencedetect` on synthetic PCM; skips without ffmpeg.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        if not shutil.which("ffmpeg"):
+            raise unittest.SkipTest("ffmpeg required")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @staticmethod
+    def _wav(path: Path, y: "np.ndarray", sr: int = 48000) -> None:
+        import wave
+
+        y = np.clip(y, -1.0, 1.0)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes((y * 32767).astype(np.int16).tobytes())
+
+    @staticmethod
+    def _sine(dur: float, amp: float = 0.5, freq: float = 440.0,
+              sr: int = 48000) -> "np.ndarray":
+        t = np.arange(int(sr * dur)) / sr
+        return amp * np.sin(2 * np.pi * freq * t)
+
+    def test_real_silence_trimmed_to_first_audio(self):
+        # 1.0 s of true silence, then 2.0 s of tone -> start ~ 1.0 s.
+        from videoomatic.analysis import audible_bounds
+
+        y = np.concatenate([np.zeros(int(48000 * 1.0)), self._sine(2.0)])
+        p = self.dir / "lead_silence.wav"
+        self._wav(p, y)
+        start, end = audible_bounds(p, 3.0)
+        self.assertAlmostEqual(start, 1.0, delta=0.05)   # within ~1 frame
+        self.assertAlmostEqual(end, 3.0, delta=0.05)
+
+    def test_soft_acappella_intro_preserved(self):
+        # -50 dBFS intro (amp 10**(-50/20)) for 1.5 s, then full tone. The
+        # conservative -55 dBFS floor must NOT trim the soft intro: audio from t=0.
+        from videoomatic.analysis import audible_bounds
+
+        intro = self._sine(1.5, amp=10 ** (-50 / 20))
+        body = self._sine(1.5, amp=0.5)
+        p = self.dir / "soft_intro.wav"
+        self._wav(p, np.concatenate([intro, body]))
+        start, end = audible_bounds(p, 3.0)
+        self.assertAlmostEqual(start, 0.0, delta=0.05)   # intro kept
+        self.assertAlmostEqual(end, 3.0, delta=0.05)
+
+    def test_total_silence_falls_back_full_range(self):
+        # A fully silent clip has no audible bounds -> keep the full range.
+        from videoomatic.analysis import audible_bounds
+
+        p = self.dir / "all_silence.wav"
+        self._wav(p, np.zeros(int(48000 * 3.0)))
+        start, end = audible_bounds(p, 3.0)
+        self.assertEqual((start, end), (0.0, 3.0))
+
+    def test_audio_from_t0_not_trimmed(self):
+        from videoomatic.analysis import audible_bounds
+
+        p = self.dir / "from_t0.wav"
+        self._wav(p, self._sine(3.0))
+        start, end = audible_bounds(p, 3.0)
+        self.assertAlmostEqual(start, 0.0, delta=0.05)
+        self.assertAlmostEqual(end, 3.0, delta=0.05)
+
+    def test_interior_pause_kept(self):
+        # 0.3 s gap < SILENCE_MIN_DUR_SEC (0.5 s): interior pause is NOT trimmed.
+        from videoomatic.analysis import audible_bounds
+
+        y = np.concatenate([self._sine(0.5),
+                            np.zeros(int(48000 * 0.3)),
+                            self._sine(0.5)])
+        p = self.dir / "interior_pause.wav"
+        self._wav(p, y)
+        start, end = audible_bounds(p, 1.3)
+        self.assertAlmostEqual(start, 0.0, delta=0.05)
+        self.assertAlmostEqual(end, 1.3, delta=0.05)
+
+
 if __name__ == "__main__":
     unittest.main()
 

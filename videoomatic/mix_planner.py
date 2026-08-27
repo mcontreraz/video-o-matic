@@ -177,6 +177,12 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
     # at the last audible sample inside their configured/selected range. This
     # removes music-video intro/outro silence before the transition window is
     # placed. Explicit fixed ranges remain exact user instructions.
+    # T074 (FR-E39/SC-E35): the cue anchors to `audible_start_sec` — the FIRST
+    # audible sample — and never snaps to the first detected beat, so a soft
+    # a-cappella intro before a late beat is preserved (no pre-beat vocal trim).
+    # The conservative edge-silence policy (analysis.SILENCE_NOISE_DB=-55 dBFS,
+    # SILENCE_MIN_DUR_SEC=0.5 s) keeps interior pauses and avoids fabricating
+    # a range when the clip is (near) silent.
     autocue_notes: list[str] = []
     if len(analyses) == len(project.sources):
         for i, (clip, analysis) in enumerate(zip(project.sources, analyses)):

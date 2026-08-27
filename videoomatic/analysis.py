@@ -30,13 +30,22 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-5"   # e-5: BPM from beat intervals + half/double correction
+ANALYSIS_VERSION = "e-6"   # e-6: T074 conservative edge-silence (-55 dBFS / 0.5 s)
+                           # e-5: BPM from beat intervals + half/double correction
                            # e-4: key (KS) + onsets + phrases + downbeats (P003a)
                            # e-3: beat hop 128 (10ms phase gate, ADR-0008)
                            # e-2: content-hash fingerprint (PR #13 review)
 BEAT_HOP = 128             # librosa hop for beat timestamps (5.8ms @ 22050)
 
 WAVEFORM_POINTS = 512      # envelope buckets for the UI
+
+# FR-E39 / SC-E35 (T074): conservative edge-silence detection. A gap counts as
+# silence only when it is quieter than SILENCE_NOISE_DB for at least
+# SILENCE_MIN_DUR_SEC. -55 dBFS sits well below normal programme level, so a
+# soft a-cappella intro at -50 dBFS is preserved (never trimmed as "silence");
+# 0.5 s avoids clipping short breath/pause transients. Both are overridable.
+SILENCE_NOISE_DB = -55.0
+SILENCE_MIN_DUR_SEC = 0.5
 
 # ebur128 summary block (last indented lines after processing).
 _EBUR_I = re.compile(r"^\s*I:\s+(-?[\d.]+)\s+LUFS\s*$")
@@ -163,7 +172,8 @@ def probe_loudness(audio: Path) -> tuple[float | None, float | None]:
 
 
 def audible_bounds(audio: Path, duration_sec: float,
-                   noise_db: float = -45.0, min_dur_sec: float = 0.3
+                   noise_db: float = SILENCE_NOISE_DB,
+                   min_dur_sec: float = SILENCE_MIN_DUR_SEC
                    ) -> tuple[float, float]:
     """First/last audible moment via `silencedetect` (leading/trailing gaps).
 

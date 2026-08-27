@@ -168,6 +168,27 @@ class TestPlanMix(unittest.TestCase):
         self.assertEqual([c.media_duration_sec for c in plan.cuts], [10.0, 10.0])
         self.assertFalse(any("auto cue" in n for n in plan.notes))
 
+    def test_auto_cue_never_snaps_to_late_beat(self):
+        # T074 / SC-E35 regression: the auto cue anchors to the FIRST audible
+        # sample, never to the first detected beat. A clip whose audio begins at
+        # t=0 but whose first beat is late (2.5 s) must keep cue_start == 0.0.
+        project = make_project(4.0, 4.0, td=1.0)
+        analyses = (
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    bpm=120.0, tempo_confidence=0.9,
+                    beats_sec=(2.5, 3.0, 3.5)),
+            replace(make_analysis(duration=4.0),
+                    audible_start_sec=0.0, audible_end_sec=4.0,
+                    bpm=120.0, tempo_confidence=0.9,
+                    beats_sec=(0.0, 0.5, 1.0)),
+        )
+        plan = plan_mix(project, analyses, sync_to_bpm=True)
+        notes = [n for n in plan.notes if "auto cue" in n]
+        self.assertTrue(notes, "expected an auto-cue note")
+        # Clip 1 (index 0) cue starts at its audible start (0.0), not the beat.
+        self.assertTrue(any("auto cue 0.00s" in n for n in notes), notes)
+
     def test_no_bgm_time_based_fallback(self):
         plan = plan_mix(make_project(5.0, 3.0), None)
         self.assertEqual(plan.sync_source, "time-based")
