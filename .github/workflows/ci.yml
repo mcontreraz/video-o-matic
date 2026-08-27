@@ -1,9 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Automatic CI is disabled: pushes and pull requests must not consume
+  # GitHub Actions. Keep the workflow available only for an explicit manual run.
+  workflow_dispatch:
 
 jobs:
   test:

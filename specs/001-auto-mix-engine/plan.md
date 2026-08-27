@@ -14,7 +14,8 @@ render (ADR-0001 Pattern A, SC-E03). Todo el hardware pasa por `hardware.py`
 **ADR-0008 reemplaza el audio de ADR-0007**: el primer producto usable mezcla las
 N pistas musicales embebidas en los videos. No existe una BGM separada. El MVP
 incluye beatmatch constante, phase lock medido y retiming A/V vinculado, además de
-VO y ambos formatos. Solo tareas `[MVP]` en `tasks.md` bloquean el release.
+VO y salida 16:9 predeterminada. El perfil 9:16 permanece disponible solo cuando se
+solicita explícitamente (T053). Solo tareas `[MVP]` en `tasks.md` bloquean el release.
 
 **El audio se rige por ADR-0003/0005/0008**, manteniendo analysis / mix_planner /
 audio separados. El MVP analiza cada pista, persiste `TempoMatchPlan`, ejecuta ratio
@@ -29,9 +30,15 @@ override. La inteligencia permanece oculta en el flujo simple.
 normalizado, opacidad, timing y z-order, compuestas en el Director compartido
 (preview == render estructural, SC-E25/E26).
 
+**El upgrade post-MVP J se rige por ADR-0009 (aceptado, no implementado)**: corrige primero la
+normalización del canvas de preview y luego introduce un modelo temporal multicapa,
+transiciones/solapamientos por frontera y video-overlay con chroma para CTA. El
+timeline es una vista/controlador del Project+Plan, nunca una segunda fuente de
+verdad. Zoom y Fit son transformaciones visuales; no hay time stretching.
+
 **Mapeo con discovery**: A→ingesta/selección, B→P2 trimmer, C→P3 composer,
 D→P4 overlays, E→P5 análisis+planning, F→P5 mix, G→P6 encoder, H→P7 engine,
-I→P8–P9 GUI/product acceptance.
+I→P8–P9 GUI/product acceptance, J→timeline multicapa/CTA post-MVP.
 
 ## Technical Context
 
@@ -42,8 +49,12 @@ I→P8–P9 GUI/product acceptance.
   como oráculo de verificación
 - **Target**: macOS (M1 Pro) primero; Windows/Linux por `hardware.py` (sin código
   específico de plataforma fuera de ese módulo)
-- **Constraints**: memoria acotada (streaming), publicación atómica multi-formato,
+- **Constraints**: memoria acotada (streaming), publicación atómica del conjunto de perfiles solicitado,
   cancelación con limpieza, determinismo (SC-E04)
+- **GUI upgrade**: QGraphicsView/QGraphicsScene o abstracción equivalente para items,
+  handles, selección, scroll y zoom bajo cursor; mutaciones mediante comandos puros
+- **Chroma CTA**: numpy/Pillow u OpenCV lazy para máscara; FFmpeg persistente para
+  decode, sin encoder macOS-only ni proceso por frame
 
 ## Constitution Check
 
@@ -51,8 +62,11 @@ I→P8–P9 GUI/product acceptance.
   Director orquesta; el CLI/GUI son consumidores.
 - Deterministic Rendering: PASS — sin aleatoriedad; secuencia ya determinista.
 - Hardware Adaptive: PASS — codec/hwaccel siempre desde `hardware.py`.
-- Transactional Media Outputs: PASS — publicación atómica solo si ambos formatos OK.
+- Transactional Media Outputs: PASS — publicación atómica de todos los perfiles
+  solicitados; por default es únicamente 16:9.
 - Tests as Release Gates: PASS — cada fase con tests; verificación final con `ffprobe`.
+- Shared Timeline Truth: PASS condicionado — `TransitionCue` y spans se persisten en
+  Project y Director deriva el Plan; la escena Qt no guarda estado de render propio.
 
 Post-design check: PASS. No se requieren excepciones constitucionales.
 
@@ -69,7 +83,12 @@ videoomatic/
 ├── audio.py        # N-track mix float32 + VO; ratio constante en MVP
 ├── encoder.py      # pipe FFmpeg + FrameWriter + publicación
 ├── renderer.py     # Director.render + preview_frame + multi-format post-pass
-├── gui.py          # shell mínima PySide6 sobre Director; sin timeline/controles DJ
+├── gui.py          # launcher import-safe de la GUI PySide6
+├── timeline.py     # contratos/operaciones temporales puras (upgrade J)
+├── compositor.py   # capas activas + geometría compartida preview/render
+├── timeline_widget.py # escena Qt: lanes/items/handles/zoom; sin lógica de render
+├── master_preview.py  # stage WYSIWYG + chrome de selección
+├── media_workers.py   # análisis, frames y render fuera del hilo Qt
 tests/
 ├── test_clip_analysis.py
 ├── test_trimmer.py
@@ -84,7 +103,13 @@ tests/
 
 ## Complexity Tracking
 
-El Director es la única pieza con acoplamiento real; el resto
-son funciones puras con contractos simples (FrameWriter, generadores). El riesgo
-mayor del MVP es cerrar el camino vertical selección→render sin falsa sincronía.
-Se cubre con pistas sintéticas 124↔128, clicks medibles y `ffprobe`.
+El Director sigue siendo el orquestador, pero el estado temporal se divide en tres
+capas: contratos persistidos (`models`), operaciones/planificación puras (`timeline`)
+y representación Qt (`timeline_widget`). `compositor` resuelve capas activas y
+geometría para que master preview/render no dupliquen reglas.
+
+Riesgos del upgrade J: migrar el texto singleton sin cambiar píxeles, evitar una
+segunda timeline dentro de Qt, sostener el decoder acotado cuando coinciden dos clips
+y un CTA, y mantener un solo reloj para overlap visual/audio. Se cierran en orden:
+bug de canvas → contratos → modularización → compositor → interacción → cues →
+preview de audio → chroma.

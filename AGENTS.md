@@ -9,10 +9,12 @@ Start with [`doc/discovery.md`](doc/discovery.md), in particular:
 
 ## Product facts
 
-- **No chroma key / green screens / corner-pinning.** video-o-matic is an
+- **No chroma/corner-pinning on the musical source clips.** video-o-matic is an
   *automatic* music-video mix compiler: N clips + transitions + **automatic
-  BPM/beat detection** (librosa/aubio) + overlays + voice-over → 16:9 and 9:16
-  exports.
+  BPM/beat detection** (librosa/aubio) + overlays + voice-over. ADR-0009 accepts a
+  narrow future exception: muted play-once green-screen `VideoOverlay` assets for
+  CTA overlays (Phase J, T073; not implemented yet). It does not enable background
+  replacement, tracking or corner-pinning on the main videos.
 - The beat grid is the core: cuts snap to detected beats when
   `Project.sync_to_bpm` is set; the GUI draws the beat ruler from `BeatInfo`.
 

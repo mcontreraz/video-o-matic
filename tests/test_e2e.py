@@ -195,10 +195,14 @@ class TestSelectionToRender(unittest.TestCase):
         # t=3.0 is inside the fixed clip (starts at 1.0s media offset, timeline
         # 2.0..4.0): the white "E2E" text overlays the blue source.
         preview = director.preview_frame(3.0)
+        # P1 (T066 review): the preview frame is the constant master canvas
+        # (here the 320x180 profile -> (180, 320, 3)) regardless of blend state.
         self.assertEqual(preview.shape, (180, 320, 3))
-        # The white text band differs from the plain blue source.
-        top_band = preview[:20, :, :]
-        self.assertGreater(float(top_band.max()), 150.0)
+        # The white "E2E" text overlay is present on the blue source frame
+        # (robust to canvas size / text position).
+        white = ((preview[:, :, 0] > 200) & (preview[:, :, 1] > 200)
+                 & (preview[:, :, 2] > 200))
+        self.assertGreater(int(white.sum()), 0)
         # Same plan, same pixel path: rendering walks preview_frame, so the
         # master must contain text pixels too (decoded back from the MP4).
         out = self.dir / "out-wysiwyg"

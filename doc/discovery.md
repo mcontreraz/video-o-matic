@@ -2,7 +2,7 @@
 
 - **Date**: 2026-07-25
 - **Reference project**: chroma-tv (ADR-0001)
-- **Status**: Plan accepted, pending implementation
+- **Status**: MVP implemented; Phase J accepted, pending implementation
 - **GUI decision**: ADR-0002 — PySide6 (Qt) desktop GUI (2026-08-21, amended
   2026-08-25); required target is a two-column editor (left Controls/Videos tabs,
   right persistent preview/transport/timeline) with a streaming decoder, not one
@@ -62,6 +62,12 @@
   20-second crossfade, the tested perceptible Auto Cue mix length. Persisted
   projects retain their configured value and the GUI still clamps it for short
   sources.
+- **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
+  implemented. Phase J starts by fixing mixed-shape preview composition, then adds
+  a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image
+  overlays, per-boundary overlap/transitions and finally muted play-once chroma
+  video overlays for CTA. Time stretching and chroma on musical sources remain out
+  of scope.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.
@@ -86,6 +92,8 @@
   (historical single-BGM scope; superseded for audio/product contract)
 - [ADR-0008 — N-track musical automix MVP](ADR-0008-n-track-automix-mvp.md)
   (source tracks are the music; constant-tempo phase lock and linked A/V are MVP)
+- [ADR-0009 — Multilayer timeline and chroma overlays](ADR-0009-multilayer-timeline-and-chroma-overlays.md)
+  (accepted Phase J, pending: temporal layers, per-boundary overlap and CTA chroma)
 
 ---
 
@@ -93,8 +101,8 @@
 
 An automatic video mix compiler. Given N input video files, it extracts a configurable
 duration from each, sequences them with transitions, applies text and logo overlays,
-mixes intro/outro voice-over, and exports in two formats: 16:9 for YouTube and 9:16
-for TikTok/Shorts.
+mixes intro/outro voice-over, and exports one 16:9 master by default. A 9:16
+TikTok/Shorts profile remains available when requested explicitly (T053).
 
 **Focused on music videos**: automatic BPM/beat detection (`bpm.py`, STEP 0) drives
 the cut grid — generated cuts snap to detected beats when `sync_to_bpm` is set, and
@@ -105,8 +113,8 @@ the GUI draws the beat ruler from the same `BeatInfo`.
 > Tengo 5 videos de 30 segundos cada uno. Quiero que el sistema elija automáticamente
 > un buen fragmento de cada uno, los una con transiciones suaves, ponga mi logo y título
 > y una voz en off al final diciendo "suscríbete". Quiero exportarlo como video de
-> YouTube (horizontal) y como Short de TikTok (vertical). Todo automático, sin abrir
-> un editor de video.
+> YouTube (horizontal) y, si lo solicito, como Short de TikTok (vertical). Todo
+> automático, sin abrir un editor de video.
 
 ---
 
@@ -202,9 +210,8 @@ video-o-matic/
 │    FFmpeg pipe → VideoToolbox H.264 + AAC    │
 └──────────────────────────────────────────────┘
                       │
-              ┌───────┴───────┐
-              ▼               ▼
-        output_full.mp4  output_short.mp4
+              ├──▶ output_full.mp4          (default 16:9)
+              └──▶ output_short.mp4         (optional explicit profile)
          (1920x1080)      (1080x1920)
 ```
 
@@ -465,7 +472,7 @@ sec 0.0 ────────────────────────
 
 ---
 
-## 7. Multi-format Export Strategy
+## 7. Export profiles (16:9 default; multi-format explicit)
 
 | Format | Resolution | Aspect | Crop strategy | Use case |
 |---|---|---|---|---|
@@ -575,8 +582,8 @@ python -m videoomatic validate project.json
 | **Input** | 1 background photo + 1-12 video sources | N video files |
 | **Core operation** | Perspective projection + chroma masking | Clip sequencing + transitions |
 | **Audio** | Source audio pass-through | N-track musical automix + optional VO |
-| **Output** | 1 MP4 per source video | 2 MP4s (full + short) per project |
-| **UI** | Tkinter GUI | CLI first; PySide6 desktop GUI in Phase 2 (ADR-0002) |
+| **Output** | 1 MP4 per source video | 1 MP4 16:9 default; extra profiles explicit |
+| **UI** | Tkinter GUI | PySide6 desktop GUI (ADR-0002) |
 | **Calibration** | Green-screen detection + manual quads | N/A |
 | **Effects** | Ken Burns, transitions, marquee | Transitions, text/logo overlays |
 | **Batch** | Batch queue with profile assignment | Batch project processing |
