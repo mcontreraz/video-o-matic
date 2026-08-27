@@ -384,6 +384,33 @@ paridad preview/render.
 4. **Given** la primera versión, **When** se agrega un CTA, **Then** su audio está
    silenciado y se reproduce una vez; loop y audio de overlay quedan fuera de alcance.
 
+### User Story E14 - Auto Cue conservador para intros vocales (Priority: P1, Phase K)
+
+Como usuario, quiero que Auto Cue elimine silencio técnico al comienzo o final sin
+cortar una intro suave o a cappella, aunque el primer beat aparezca varios segundos
+después.
+
+**Independent Test**: fuente sintética con 1 s de silencio digital, voz/tono a
+`-50 dBFS` desde t=1 s y beats desde t=4 s → Auto Cue comienza cerca de t=1 s, no
+en t=4 s; una fuente con voz a `-50 dBFS` desde t=0 conserva t=0.
+
+**Acceptance Scenarios**:
+
+1. **Given** silencio técnico seguido por una intro vocal suave, **When** Auto Cue
+   analiza el borde, **Then** recorta solamente el silencio confirmado y conserva la
+   voz anterior al primer beat.
+2. **Given** una intro a cappella sin beat confiable, **When** se genera el plan,
+   **Then** su inicio audible se conserva y la ausencia de beat no desplaza el cue.
+3. **Given** audio continuo con una pausa interior, **When** se detectan sus bordes,
+   **Then** la pausa interior no recorta ni divide el rango.
+4. **Given** audio completamente silencioso, análisis fallido o resultado ambiguo,
+   **When** se planifica, **Then** se conserva el rango seleccionado completo como
+   fallback conservador.
+5. **Given** un rango `fixed`, **When** Auto Cue se ejecuta, **Then** inicio y duración
+   permanecen exactos.
+6. **Given** un análisis cacheado con la política anterior, **When** cambia la política
+   vocal-safe, **Then** el schema de análisis invalida esos bounds antiguos.
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -526,6 +553,14 @@ paridad preview/render.
 - **FR-E38**: Texto, imagen y video-overlay MUST pasar por un compositor multicapa
   único invocado desde `Director.preview_frame`; geometría/hit regions usadas por la
   GUI MUST derivar del mismo cálculo para preservar WYSIWYG.
+- **FR-E39**: Auto Cue MUST recortar solo silencio de borde confirmado mediante una
+  política conservadora con default `-55 dBFS` y duración mínima `0.5 s`. En la escala
+  negativa, hacer el umbral más conservador significa usar un valor más negativo. El
+  inicio audible MUST NOT saltar al primer beat: los beats pueden alinear una
+  transición dentro del material conservado, pero nunca eliminar voz pre-beat. Pausas
+  interiores no alteran los bounds; rangos `fixed` prevalecen; ante silencio total,
+  fallo o ambigüedad MUST conservarse el rango completo. Todo cambio de esta política
+  MUST invalidar el cache de `AudioAnalysis`.
 
 ### Clasificación del release gate
 
@@ -537,6 +572,8 @@ paridad preview/render.
   variable-tempo de FR-E22.
 - **Phase J aceptado, pendiente**: FR-E29..E38; no forman parte del gate histórico y
   permanecen sin implementar hasta completar T066–T073.
+- **Phase K independiente, pendiente**: FR-E39; puede implementarse después de T066
+  sin esperar T067–T073 y no modifica el contrato temporal de Phase J.
 
 ### Key Entities
 
@@ -625,6 +662,11 @@ paridad preview/render.
   rect y coincide en preview/render dentro del redondeo de máscara.
 - **SC-E34**: La reproducción del preview mantiene cola acotada con una transición y
   un video-overlay activos; no inicia un proceso FFmpeg por frame.
+- **SC-E35**: En un clip único/primero con 1 s de silencio digital, señal a
+  `-50 dBFS` desde t=1 s y beats desde t=4 s, `audible_start_sec` queda en t=1 s
+  ± 1 frame y `Cut.media_start_sec` conserva esa intro. Con la misma señal desde
+  t=0, ambos quedan en t=0 ± 1 frame; `fixed` permanece byte-equivalente y
+  silencio/fallo conserva el rango completo.
 
 ### Gate de aceptación
 
@@ -634,6 +676,8 @@ permanecen post-MVP.
 
 El upgrade Phase J tiene gate propio SC-E28..E34 y no reabre el gate histórico del
 MVP. Ninguna capacidad chroma se considera aceptada hasta completar T073.
+
+Phase K se acepta con SC-E35 y tampoco reabre el gate histórico del MVP.
 
 ## Assumptions
 

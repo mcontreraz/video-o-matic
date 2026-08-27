@@ -62,6 +62,11 @@
   20-second crossfade, the tested perceptible Auto Cue mix length. Persisted
   projects retain their configured value and the GUI still clamps it for short
   sources.
+- **Planned vocal-safe Auto Cue**: T074 is specified and may start independently
+  after T066. It will replace the fixed `-45 dB`/`0.3 s` edge-silence policy with
+  a conservative `-55 dBFS`/`0.5 s` default, preserve vocal or a-cappella material
+  before the first beat, and keep the full selected range when analysis is
+  ambiguous. It is not implemented yet.
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image
