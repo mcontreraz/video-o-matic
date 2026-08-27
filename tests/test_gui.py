@@ -72,6 +72,13 @@ class TestImportSafe(unittest.TestCase):
 
 
 class TestGuiShell(unittest.TestCase):
+    def test_new_project_defaults_to_twenty_second_crossfade(self):
+        from videoomatic.gui_impl import new_project
+
+        project = new_project()
+        self.assertEqual(project.transition.kind, "crossfade")
+        self.assertEqual(project.transition.duration_sec, 20.0)
+
     @classmethod
     def setUpClass(cls):
         try:
@@ -343,22 +350,17 @@ class TestGuiShell(unittest.TestCase):
         w2._worker.shutdown()
         window._worker.shutdown()
 
-    def test_validation_blocks_save(self):
-        # PR #16 review: an invalid project (transition > clip) cannot save.
-        import unittest.mock as mock
-
-        from videoomatic.gui_impl import MainWindow
-
+    def test_transition_control_clamps_to_shortest_clip(self):
+        # T065: a 20s default cannot make a short-source project invalid.
         window = self._window()
         self._add_sync(window, make_dummy_media(self.dir, "v.mp4"))  # 5s shot
         window._transition_kind.setCurrentIndex(1)      # crossfade
         window._transition_edited = True
-        window._transition_dur.setValue(30.0)           # > 5s clip → invalid
-        out = self.dir / "invalid.json"
-        with mock.patch("videoomatic.gui_impl.QMessageBox.warning"):
-            saved = window._save_to(str(out))
-        self.assertFalse(saved)
-        self.assertFalse(out.exists())
+        window._transition_dur.setValue(30.0)
+        self.assertAlmostEqual(window._transition_dur.value(), 4.999, places=3)
+        out = self.dir / "clamped.json"
+        self.assertTrue(window._save_to(str(out)))
+        self.assertTrue(out.exists())
         window._worker.shutdown()
 
     def test_validation_blocks_sequence_plan(self):

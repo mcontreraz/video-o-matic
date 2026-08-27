@@ -219,6 +219,10 @@ ruta Director que usará el render).
   90–180. Una detección 69,84 pasa a 139,68 BPM y la rejilla se expande para
   que cortes/beatmatch usen beats reales intermedios; caché e-5 invalida los
   valores antiguos calculados directamente por el backend
+- [x] T065 Crossfade inicial de 20 s: los proyectos nuevos de la GUI parten con
+  `crossfade` y 20 segundos, duración validada por el usuario como mezcla
+  perceptible. Proyectos cargados conservan su valor persistido y fuentes más
+  cortas siguen limitando automáticamente el control al máximo válido
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente

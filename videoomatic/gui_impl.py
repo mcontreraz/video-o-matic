@@ -85,7 +85,7 @@ def new_project() -> Project:
     return Project(
         name="untitled",
         sources=(),
-        transition=TransitionConfig(kind="crossfade", duration_sec=0.5),
+        transition=TransitionConfig(kind="crossfade", duration_sec=20.0),
         overlays=OverlayConfig(),
         voice_over=VoiceOverConfig(),
     )
@@ -973,7 +973,8 @@ class MainWindow(QMainWindow):
         # (PR #16 review): never longer than the shortest clip.
         if project.sources:
             shortest = min(c.duration_sec for c in project.sources)
-            self._transition_dur.setMaximum(max(0.0, min(30.0, shortest - 1e-6)))
+            self._transition_dur.setMaximum(
+                max(0.0, min(30.0, shortest - 0.001)))
             # setMaximum may clamp the value and therefore change the project.
             project = self._build_project()
             if not self._validate_or_warn(project):
@@ -1839,6 +1840,7 @@ class MainWindow(QMainWindow):
         controls_layout.addWidget(self._post_mvp_note)
         self._transition_dur = QDoubleSpinBox()
         self._transition_dur.setRange(0.0, 30.0)
+        self._transition_dur.setDecimals(3)
         self._transition_dur.setSingleStep(0.1)
         self._transition_dur.setValue(0.5)
         self._transition_dur.valueChanged.connect(self._on_change)

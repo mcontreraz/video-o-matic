@@ -58,6 +58,10 @@
   backend hypothesis verbatim. Half/double-time candidates are folded into
   90–180 BPM and the beat grid is expanded/decimated consistently. Analysis
   schema `e-5` invalidates cached half-tempo values.
+- **Default mix length**: T065 (2026-08-27) initializes new GUI projects with a
+  20-second crossfade, the tested perceptible Auto Cue mix length. Persisted
+  projects retain their configured value and the GUI still clamps it for short
+  sources.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.
