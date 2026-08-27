@@ -91,8 +91,18 @@
 - **T068 (REFACTOR)**: `gui_impl.py` (2197 lines) split into `gui_shared.py` (Qt-free
   constants + pure helpers), `timeline_widget.py` (TimelineWidget + TimelineScrollArea),
   `master_preview.py` (MasterPreview), `media_workers.py` (MediaWorker/SelectionWorker/
-  RenderWorker). `MainWindow` stays in `gui_impl.py` as controller and re-exports the
+  RenderWorker).   `MainWindow` stays in `gui_impl.py` as controller and re-exports the
   moved names — mechanical move only, 578 tests green (PR #43, merged).
+- **T069 (COMPOSITOR)**: `videoomatic/compositor.py` is the shared multilayer
+  path `Director.preview_frame` and the render loop use (ADR-0001 Pattern A).
+  `Layer` (frozen) models each overlay with time activation, z-order and payload;
+  `build_layers(project)` migrates the `OverlayConfig` text + image set into
+  layers; `compose_overlays` drives the same `overlays` pixel primitives in
+  z-order. Shared geometry (`overlays.image_rect` / `overlays.text_rect`, surfaced
+  via `overlay_geometries`) is the single source for both render and the
+  `MasterPreview` chrome/hit-test, so the selection box hugs the rendered overlay
+  (FR-E29 / SC-E29). `overlays.render_overlay_frame` now delegates to the
+  compositor. 578 tests green.
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image
