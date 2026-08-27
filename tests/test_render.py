@@ -93,7 +93,10 @@ class TestPreviewFrame(unittest.TestCase):
         # t=4.0 is the CENTER of the crossfade window [3.75, 4.25] -> p=0.5,
         # a true 50/50 mix of the outgoing (red) and incoming (blue) frames.
         frame = director.preview_frame(4.0)
-        self.assertEqual(frame.shape, (360, 640, 3))
+        # T066: a blend normalizes both sources onto the master canvas before
+        # compose, so the output is the profile canvas (1920x1080), not the
+        # source resolution.
+        self.assertEqual(frame.shape, (1080, 1920, 3))
         b, g, r = (float(frame[100, 100, c]) for c in range(3))
         self.assertGreater(r, 80.0)
         self.assertGreater(b, 80.0)
@@ -124,7 +127,105 @@ class TestPreviewFrame(unittest.TestCase):
                                          self.dir / "b.mp4"), YOUTUBE)
         for t in (0.1333, 3.75, 4.25, 7.25):
             frame = director.preview_frame(t)
-            self.assertEqual(frame.shape, (360, 640, 3))
+            # Inside a transition the frame is the master canvas; outside it is
+            # the source resolution — both must decode (no zero-frame seek bug)
+            # and be a valid 3-channel image.
+            self.assertEqual(frame.ndim, 3)
+            self.assertEqual(frame.shape[2], 3)
+            self.assertGreater(frame.shape[0], 0)
+            self.assertGreater(frame.shape[1], 0)
+
+
+class TestMixedShapeCanvas(unittest.TestCase):
+    """T066 (FR-E29 / SC-E28): mixed-resolution/orientation sources must blend
+    onto a single master canvas instead of tripping a numpy broadcast error.
+
+    A horizontal (16:9) and a vertical (9:16) source are crossed with a
+    crossfade; `preview_frame` must normalize both onto the profile canvas
+    before `composer.blend`, through the persistent-decoder (GUI), exact-scrub
+    and render paths alike.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("ffmpeg"):
+            raise unittest.SkipTest("ffmpeg required")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=size=320x180:r=30:d=2",
+             "-pix_fmt", "yuv420p", str(cls.dir / "h.mp4")], check=True)
+        # Vertical (9:16) solid-red source for an obvious contained region.
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=red:size=180x320:r=30:d=2",
+             "-pix_fmt", "yuv420p", str(cls.dir / "v.mp4")], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _project(self):
+        return Project(
+            name="mixed",
+            sources=[ClipConfig(source_path=str(self.dir / "h.mp4"),
+                                 duration_sec=2.0),
+                     ClipConfig(source_path=str(self.dir / "v.mp4"),
+                                 duration_sec=2.0)],
+            transition=TransitionConfig(kind="crossfade", duration_sec=0.5),
+            overlays=OverlayConfig(), voice_over=VoiceOverConfig())
+
+    def _canvas(self, scale=1.0):
+        w = max(1, int(round(YOUTUBE_SMALL.width * scale)))
+        h = max(1, int(round(YOUTUBE_SMALL.height * scale)))
+        return (h, w, 3)
+
+    def test_blend_mixed_orientation_no_broadcast_error(self):
+        # Exact scrub (decoder=None) through a 16:9↔9:16 crossfade.
+        director = Director(self._project(), YOUTUBE_SMALL)
+        frame = director.preview_frame(2.0)   # boundary center, inside window
+        self.assertEqual(frame.shape, self._canvas())
+        self.assertEqual(frame.dtype, np.uint8)
+
+    def test_blend_mixed_orientation_gui_decoder_path(self):
+        # The original GUI path: persistent decoder with scale only (no canvas)
+        # — this used to feed mismatched shapes to composer.blend.
+        from videoomatic.preview import PreviewDecoderCache
+
+        director = Director(self._project(), YOUTUBE_SMALL)
+        decoder = PreviewDecoderCache(scale=0.5)
+        try:
+            frame = director.preview_frame(2.0, decoder=decoder,
+                                           preview_scale=0.5)
+        finally:
+            decoder.close()
+        self.assertEqual(frame.shape, self._canvas(0.5))
+
+    def test_blend_contains_vertical_source_with_pillarbox(self):
+        # At p=1 the vertical red source is fully shown and contained into the
+        # 16:9 canvas: its left/right edges are black pillarbox bars.
+        director = Director(self._project(), YOUTUBE_SMALL)
+        frame = director.preview_frame(2.25)   # p=1.0 → incoming only
+        self.assertEqual(int(frame[:, :5, :].sum()), 0)
+        cy, cx = frame.shape[0] // 2, frame.shape[1] // 2
+        self.assertGreater(float(frame[cy, cx, 2]), 120.0)
+
+    def test_persistent_and_scrub_share_canvas(self):
+        # SC-E28: persistent preview and exact scrub yield the same canvas.
+        from videoomatic.preview import PreviewDecoderCache
+
+        director = Director(self._project(), YOUTUBE_SMALL)
+        scrub = director.preview_frame(2.0)
+        decoder = PreviewDecoderCache(scale=None)
+        try:
+            persistent = director.preview_frame(2.0, decoder=decoder)
+        finally:
+            decoder.close()
+        self.assertEqual(scrub.shape, persistent.shape)
+
+
+
 
 
 class TestRender(unittest.TestCase):

@@ -510,18 +510,49 @@ class Director:
         The render loop passes None and stays at full resolution.
         """
         segment = self.resolve_segment(time_sec)
+        # T066 (FR-E29/SC-E28): the two source frames that enter a blend MUST
+        # land on the master composition canvas BEFORE `composer.blend`, so
+        # mixed-resolution/orientation sources cannot trip a numpy broadcast
+        # error. The canvas is the profile's frame (the 16:9 master) at the
+        # preview scale; the render path already receives canvas-sized frames
+        # from its persistent decoder, so those skip the resize below. Single
+        # (non-blend) frames keep their decoded size — the same contract the
+        # render reframes into the master anyway — so the public output shape
+        # of `preview_frame` does not change outside a transition.
+        scale = preview_scale or 1.0
+        canvas_w = max(1, int(round(self.profile.width * scale)))
+        canvas_h = max(1, int(round(self.profile.height * scale)))
+        canvas_profile = ExportProfile(
+            name="_canvas", width=canvas_w, height=canvas_h,
+            reframing="pillarbox")
+
+        def _to_canvas(frame, clip_index: int):
+            if frame.shape[0] == canvas_h and frame.shape[1] == canvas_w:
+                return frame
+            return self._reframe(frame, canvas_profile)
+
         if (segment.blend_kind is not None and segment.outgoing_index is not None
                 and segment.outgoing_local_sec is not None):
             from .composer import compose
 
-            outgoing = self._decode_frame(
-                segment.outgoing_index, segment.outgoing_local_sec,
-                self._media_start_for(segment.outgoing_index), decoder,
-                scale=preview_scale)
-            incoming = self._decode_frame(
-                segment.clip_index, segment.local_sec,
-                self._media_start_for(segment.clip_index), decoder,
-                scale=preview_scale)
+            outgoing = _to_canvas(
+                self._decode_frame(
+                    segment.outgoing_index, segment.outgoing_local_sec,
+                    self._media_start_for(segment.outgoing_index), decoder,
+                    scale=preview_scale),
+                segment.outgoing_index)
+            incoming = _to_canvas(
+                self._decode_frame(
+                    segment.clip_index, segment.local_sec,
+                    self._media_start_for(segment.clip_index), decoder,
+                    scale=preview_scale),
+                segment.clip_index)
+            if outgoing.shape != incoming.shape:
+                raise ValueError(
+                    "blend frame shape mismatch: clip "
+                    f"{segment.outgoing_index} {tuple(outgoing.shape)} vs clip "
+                    f"{segment.clip_index} {tuple(incoming.shape)} "
+                    f"(master canvas {canvas_w}x{canvas_h})")
             frame = compose(segment, outgoing, incoming)
         else:
             frame = self._decode_frame(
