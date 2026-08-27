@@ -311,6 +311,10 @@ Como usuario no técnico, quiero agregar videos musicales, previsualizar y pulsa
   detectados y solapar ambas fuentes durante toda la transición; rangos `fixed`
   no se modifican. VO intro/outro con ducking, -14 LUFS y -1 dBTP
   (ADR-0003/0008). No existe BGM.
+- **FR-E07a**: El BPM MUST calcularse desde la mediana de intervalos reales
+  (`60 / segundos_por_beat`), corrigiendo hipótesis half/double-time dentro de
+  90–180 BPM. La rejilla de beats MUST expandirse o decimarse junto al valor;
+  nunca se corrige sólo la etiqueta visible.
 - **FR-E08**: El encoder MUST codificar frames BGR por pipe a FFmpeg con el
   codec/hwaccel detectado, muxear audio AAC y publicar atómicamente
   (tmp → fsync → rename).

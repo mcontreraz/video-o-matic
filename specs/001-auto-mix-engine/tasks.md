@@ -214,6 +214,11 @@ ruta Director que usará el render).
   cada lado del corte. El master resta el solapamiento real, mezcla ambas
   canciones durante toda la transición de Controls y elimina pausas de
   intros/outros silenciosos; los rangos `fixed` permanecen exactos
+- [x] T064 Fórmula BPM y corrección half/double-time: el BPM se deriva como
+  `60 / mediana(intervalos entre beats)` y se normaliza al rango musical
+  90–180. Una detección 69,84 pasa a 139,68 BPM y la rejilla se expande para
+  que cortes/beatmatch usen beats reales intermedios; caché e-5 invalida los
+  valores antiguos calculados directamente por el backend
 - [x] T056 Cadencia = fps de la fuente (fluidez absoluta): el pulldown 24->30 deja
   rachas irregulares de 33/66ms que se perciben como micro-freezes. Ahora plan,
   preview y render usan la fps de la fuente cuando es consistente

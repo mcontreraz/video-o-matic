@@ -15,7 +15,9 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import re
+import statistics
 import subprocess
 from pathlib import Path
 
@@ -28,7 +30,8 @@ from .persistence import (
     read_json,
 )
 
-ANALYSIS_VERSION = "e-4"   # e-4: key (KS) + onsets + phrases + downbeats (P003a)
+ANALYSIS_VERSION = "e-5"   # e-5: BPM from beat intervals + half/double correction
+                           # e-4: key (KS) + onsets + phrases + downbeats (P003a)
                            # e-3: beat hop 128 (10ms phase gate, ADR-0008)
                            # e-2: content-hash fingerprint (PR #13 review)
 BEAT_HOP = 128             # librosa hop for beat timestamps (5.8ms @ 22050)
@@ -189,6 +192,53 @@ def audible_bounds(audio: Path, duration_sec: float,
 # --------------------------------------------------------------------------- #
 # Pure metrics (T019)
 # --------------------------------------------------------------------------- #
+def bpm_from_beats(beats: tuple[float, ...], *, floor: float = 90.0,
+                   ceiling: float = 180.0) -> float | None:
+    """Calculate BPM from the robust median inter-beat interval.
+
+    ``BPM = 60 / seconds_per_beat``. Beat trackers commonly lock to half or
+    double tempo, so octave-equivalent candidates are folded into the declared
+    musical working range. This keeps 66.26 as 132.52 and 69.84 as 139.68
+    instead of displaying the library's half-tempo hypothesis verbatim.
+    """
+    if floor <= 0 or ceiling <= floor:
+        raise ValueError("BPM range must satisfy 0 < floor < ceiling")
+    intervals = [b - a for a, b in zip(beats, beats[1:])
+                 if math.isfinite(a) and math.isfinite(b) and b > a]
+    if not intervals:
+        return None
+    seconds_per_beat = statistics.median(intervals)
+    bpm = 60.0 / seconds_per_beat
+    while bpm < floor:
+        bpm *= 2.0
+    while bpm > ceiling:
+        bpm /= 2.0
+    return round(bpm, 2)
+
+
+def normalize_beat_grid(beats: tuple[float, ...], bpm: float
+                        ) -> tuple[float, ...]:
+    """Expand/decimate a detected grid to agree with its normalized BPM."""
+    if len(beats) < 2:
+        return beats
+    raw = 60.0 / statistics.median(
+        b - a for a, b in zip(beats, beats[1:]) if b > a)
+    ratio = bpm / raw
+    multiplier = round(ratio)
+    if multiplier >= 2 and abs(ratio - multiplier) < 0.05:
+        expanded: list[float] = []
+        for start, end in zip(beats, beats[1:]):
+            step = (end - start) / multiplier
+            expanded.extend(round(start + step * j, 6)
+                            for j in range(multiplier))
+        expanded.append(beats[-1])
+        return tuple(expanded)
+    divisor = round(1.0 / ratio) if ratio > 0 else 1
+    if divisor >= 2 and abs(ratio - 1.0 / divisor) < 0.05:
+        return tuple(beats[::divisor])
+    return beats
+
+
 def tempo_confidence(beats: tuple[float, ...]) -> float:
     """Beat-grid regularity in [0, 1] — CV of inter-beat intervals.
 
@@ -273,7 +323,7 @@ def _load_wave(path: Path, sr: int | None) -> "list[float]":
 # --------------------------------------------------------------------------- #
 def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
                   sr: int | None = None, start_bpm: float = 90.0,
-                  end_bpm: float = 160.0) -> AudioAnalysis:
+                  end_bpm: float = 180.0) -> AudioAnalysis:
     """Analyze one source track: deterministic + cached (FR-E19).
 
     The default BPM prior (90–160, typical music tempo) avoids the
@@ -313,9 +363,10 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     try:
         beat_info = detect_beat_info(path, sr, start_bpm=start_bpm,
                                      end_bpm=end_bpm, backend=backend)
-        if beat_info.bpm and beat_info.bpm > 0 and len(beat_info.beats_sec) >= 2:
-            bpm = beat_info.bpm
-            beats = beat_info.beats_sec
+        if len(beat_info.beats_sec) >= 2:
+            bpm = bpm_from_beats(beat_info.beats_sec, floor=start_bpm,
+                                 ceiling=end_bpm)
+            beats = normalize_beat_grid(beat_info.beats_sec, bpm)
             confidence = tempo_confidence(beats)
     except Exception:
         pass   # backend importable but unusable → low-confidence analysis
@@ -330,11 +381,10 @@ def analyze_audio(audio: str | Path, *, cache_dir: str | Path | None = None,
     key = KeyEstimate(tonic=None, mode=None, confidence=0.0)
     onsets: tuple[float, ...] = ()
     phrase_boundaries: tuple[float, ...] = ()
-    # bpm.py's downbeats may extend past the probed duration (librosa detects
-    # to the real file end); keep only in-range times so validate() holds.
+    # Rebuild 4/4 downbeats from the normalized grid: if half-tempo detection
+    # was expanded, the original every-fourth marker would be two bars apart.
     downbeats: tuple[float, ...] = tuple(
-        t for t in (beat_info.downbeats_sec if beat_info is not None else ())
-        if t <= duration_sec + 1e-6)
+        t for t in beats[::4] if t <= duration_sec + 1e-6)
     if backend == "librosa":
         from .tonal import (
             chroma_mean_from_audio, detect_onsets, detect_phrase_boundaries,

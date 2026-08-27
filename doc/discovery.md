@@ -53,6 +53,11 @@
   each adjacent source, so the master subtracts `transition × (N−1)` and both
   songs are genuinely active across the whole crossfade. Fixed ranges bypass
   Auto Cue and remain sample-exact user instructions.
+- **BPM derivation**: T064 (2026-08-26) calculates tempo from the median real
+  inter-beat interval (`60 / seconds_per_beat`) instead of displaying the
+  backend hypothesis verbatim. Half/double-time candidates are folded into
+  90–180 BPM and the beat grid is expanded/decimated consistently. Analysis
+  schema `e-5` invalidates cached half-tempo values.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.

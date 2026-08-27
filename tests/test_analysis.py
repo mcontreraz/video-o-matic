@@ -6,6 +6,7 @@ ffmpeg is unavailable.
 """
 
 import os
+import statistics
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,8 @@ import numpy as np
 
 from videoomatic.analysis import (
     backend_signature,
+    bpm_from_beats,
+    normalize_beat_grid,
     probe_loudness,
     tempo_confidence,
     waveform_envelope,
@@ -337,3 +340,21 @@ class TestAnalyzeSources(unittest.TestCase):
         make_sine(silent, duration_sec=2.0)
         with self.assertRaises(ValueError):
             analyze_sources(self._project(silent))
+class TestBpmFormula(unittest.TestCase):
+    def test_bpm_is_sixty_over_median_seconds_per_beat(self):
+        beats = tuple(i * 0.5 for i in range(8))
+        self.assertEqual(bpm_from_beats(beats), 120.0)
+
+    def test_half_tempo_is_doubled_and_grid_is_expanded(self):
+        beats = tuple(round(i * (60.0 / 69.84), 6) for i in range(8))
+        bpm = bpm_from_beats(beats)
+        self.assertAlmostEqual(bpm, 139.68, places=2)
+        normalized = normalize_beat_grid(beats, bpm)
+        self.assertEqual(len(normalized), len(beats) * 2 - 1)
+        intervals = [b - a for a, b in zip(normalized, normalized[1:])]
+        self.assertAlmostEqual(60.0 / statistics.median(intervals), bpm,
+                               places=2)
+
+    def test_invalid_or_insufficient_grid_has_no_bpm(self):
+        self.assertIsNone(bpm_from_beats(()))
+        self.assertIsNone(bpm_from_beats((1.0,)))
