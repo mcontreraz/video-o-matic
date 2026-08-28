@@ -225,6 +225,15 @@ class TestVideoTimelineItemFields(unittest.TestCase):
                               width=0.0).validate()
         with self.assertRaises(Exception):
             VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              width=1.5).validate()
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                              width=999).validate()
+        # normalized full-frame width is allowed
+        VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
+                          width=1.0).validate()
+        with self.assertRaises(Exception):
+            VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
                               opacity=2.0).validate()
         with self.assertRaises(Exception):
             VideoTimelineItem(id="v", start_sec=0.0, end_sec=1.0, path="c.mp4",
@@ -300,6 +309,33 @@ class TestTimelineSerialization(unittest.TestCase):
             path = Path(tmp) / "proj.json"
             save_project(_project(), path)
             self.assertIsNone(load_project(path).timeline)
+
+    def test_present_mistyped_timeline_surfaces(self):
+        # PR #45 P2: present but mistyped timelines (not absence) must raise.
+        import json
+
+        for bad in ([], "broken", 42):
+            data = project_to_dict(_project())
+            data["timeline"] = bad
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "proj.json"
+                path.write_text(json.dumps(data))
+                with self.assertRaises(Exception):
+                    load_project(path)
+
+    def test_empty_present_timeline_is_empty_not_none(self):
+        # A present empty object is a valid (empty) timeline, not legacy None.
+        import json
+
+        data = project_to_dict(_project())
+        data["timeline"] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proj.json"
+            path.write_text(json.dumps(data))
+            loaded = load_project(path)
+        self.assertIsNotNone(loaded.timeline)
+        self.assertEqual(loaded.timeline.items, ())
+        self.assertEqual(loaded.timeline.transitions, ())
 
 
 if __name__ == "__main__":

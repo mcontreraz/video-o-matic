@@ -139,9 +139,10 @@ class VideoTimelineItem(TimelineSpan):
                 raise ValidationError(
                     f"VideoTimelineItem.{name} must be normalized 0..1, "
                     f"got {value!r}")
-        if not math.isfinite(self.width) or self.width <= 0:
+        if not math.isfinite(self.width) or not (0.0 < self.width <= 1.0):
             raise ValidationError(
-                f"VideoTimelineItem.width must be > 0, got {self.width!r}")
+                f"VideoTimelineItem.width must be a normalized rect in (0, 1], "
+                f"got {self.width!r}")
         if not math.isfinite(self.opacity) or not (0.0 <= self.opacity <= 1.0):
             raise ValidationError(
                 f"VideoTimelineItem.opacity must be within [0,1], got "
