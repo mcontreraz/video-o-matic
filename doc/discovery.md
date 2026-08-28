@@ -103,6 +103,19 @@
   `MasterPreview` chrome/hit-test, so the selection box hugs the rendered overlay
   (FR-E29 / SC-E29). `overlays.render_overlay_frame` now delegates to the
   compositor. 578 tests green.
+- **Review follow-ups (post-merge fixes for T067/T069)**: addressed the P1/P2
+  findings from the PR reviews. (T067) `transition_for_boundary` now honors a
+  `manual` cue over an `auto` cue on the same boundary, and `Timeline.validate`
+  enforces a single cue per boundary (deterministic resolution); `VideoTimelineItem`
+  carries the full FR-E37 contract — normalized rect `x/y/width` (width in
+  `(0,1]`), `opacity`, `source_start_sec` — with validation + (de)serialization;
+  `overlay_config_from_timeline` no longer masks `start_sec/end_sec == 0.0` as
+  `None`; persistence is strict for *present* timelines — a present but mistyped
+  (`[]`, `"broken"`, `42`) or corrupt timeline surfaces (an empty `{}` is a valid
+  empty timeline), while only true absence (`None`) tolerates to legacy `None`.
+  (T069) `compose_overlays` orders **all** active layers by one global `z_order`
+  across text/image/(future) video, and copies the input frame so the caller is
+  never mutated. New tests cover every finding; suite 598 green.
 - **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
   implemented. Phase J starts by fixing mixed-shape preview composition, then adds
   a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image

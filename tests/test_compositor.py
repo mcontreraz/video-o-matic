@@ -144,5 +144,38 @@ class TestGeometryParity(unittest.TestCase):
                 self.assertAlmostEqual(a * scale, b, delta=1)
 
 
+class TestGlobalZOrder(unittest.TestCase):
+    """PR #44 P1: one global z-order across text + image (and future video)."""
+
+    def setUp(self):
+        self.frame = np.ones((40, 80, 3), dtype=np.uint8) * 30
+
+    def _project(self, tmp, image_z):
+        path = os.path.join(tmp, "o.png")
+        _make_png(path, 40, 20)            # red RGB -> blue BGR
+        img = ImageOverlay(path=path, x=0.0, y=0.0, width=1.0, opacity=1.0,
+                           z_order=image_z)
+        cfg = OverlayConfig(text="Title", text_font_size=48,
+                           text_anchor="center", text_x=0.5, text_y=0.5,
+                           text_duration_sec=None, images=(img,))
+        return Project(name="p", sources=(), transition=TransitionConfig(),
+                      overlays=cfg, voice_over=VoiceOverConfig())
+
+    def test_text_draws_above_lower_z_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # text layer defaults to z_order=1000 > 5 -> text on top
+            out = compose_overlays(self.frame, self._project(tmp, 5), 1.0)
+            # text glyphs are white (all channels high) and drawn last
+            self.assertTrue(np.any(np.all(out > 200, axis=2)))
+
+    def test_image_draws_above_higher_z_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # image z=2000 > text's 1000 -> image covers text entirely
+            out = compose_overlays(self.frame, self._project(tmp, 2000), 1.0)
+            # red PNG is blue in BGR ([0,0,255]); white text needs all 3 high
+            self.assertFalse(np.any(np.all(out > 200, axis=2)))
+            self.assertTrue(np.any(out[:, :, 2] > 100))  # red PNG -> blue BGR
+
+
 if __name__ == "__main__":
     unittest.main()

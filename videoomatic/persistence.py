@@ -288,15 +288,27 @@ def _timeline_to_dict(timeline: object | None) -> dict:
 
 
 def _timeline_from_dict(data: object | None):
-    """Tolerant load: missing/legacy projects simply have no timeline yet."""
-    if not data:
-        return None
-    from .timeline import Timeline
+    """Strict load for present timelines; tolerant only of true absence.
 
-    try:
-        return Timeline.from_dict(dict(data))
-    except Exception:
+    Absence (``None`` — no timeline key, legacy project) → ``None`` so older
+    saves still open. Any *present* value — including an empty ``{}`` (a valid
+    but empty timeline) or a mistyped one (``[]``, ``"broken"``, ``42``) — is
+    parsed and validated; corruption/mistyping surfaces instead of silently
+    degrading to the legacy default and losing the user's intent (T067 review
+    P2).
+    """
+    if data is None:
         return None
+    from .timeline import Timeline, ValidationError
+
+    # A present value that is not an object is corruption, not absence: surface
+    # it (e.g. [], "broken", 42) rather than silently degrading to legacy/None.
+    if not isinstance(data, dict):
+        raise ValidationError(
+            f"present timeline must be an object, got {type(data).__name__}")
+    timeline = Timeline.from_dict(dict(data))
+    timeline.validate()
+    return timeline
 
 
 def save_project(project: Project, path: str | Path) -> None:

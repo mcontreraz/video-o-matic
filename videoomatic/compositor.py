@@ -99,24 +99,23 @@ def compose_overlays(frame, project: Project, time_sec: float, *,
         render_text_layer,
     )
 
-    out = frame
-    layers = build_layers(project)
-    text_layers = [l for l in layers if l.kind == "text" and l.active_at(time_sec)]
-    if text_layers:
-        lyr = text_layers[0]
-        h, w = out.shape[:2]
-        fs = max(1, int(round(lyr.font_size * font_scale)))
-        layer = render_text_layer(
-            lyr.text, frame_size=(w, h), font_size=fs, color=lyr.color,
-            position=lyr.text_position, anchor=lyr.text_anchor,
-            x=lyr.text_x, y=lyr.text_y)
-        out = composite_text_layer(out, layer)
+    out = frame.copy()  # never mutate the caller's frame (SC-E25 / T033)
+    # FR-E38/T069: every active layer — text, image, (future) video — is ordered
+    # by a single global z_order and composited in that order, so the stacking
+    # contract holds across types (an image with z > text draws above it).
     for lyr in sorted(
-            (l for l in layers if l.kind == "image"),
+            (l for l in build_layers(project) if l.active_at(time_sec)),
             key=lambda l: l.z_order):
-        if not lyr.active_at(time_sec) or lyr.source is None:
-            continue
-        out = _composite_image(out, lyr.source)
+        if lyr.kind == "text":
+            h, w = out.shape[:2]
+            fs = max(1, int(round(lyr.font_size * font_scale)))
+            layer = render_text_layer(
+                lyr.text, frame_size=(w, h), font_size=fs, color=lyr.color,
+                position=lyr.text_position, anchor=lyr.text_anchor,
+                x=lyr.text_x, y=lyr.text_y)
+            out = composite_text_layer(out, layer)
+        elif lyr.kind == "image" and lyr.source is not None:
+            out = _composite_image(out, lyr.source)
     return out
 
 
