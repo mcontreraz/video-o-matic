@@ -1228,9 +1228,9 @@ class TestGuiShell(unittest.TestCase):
         frames = {"n": 0}
         orig = window._preview.set_frame
 
-        def counting_frame(bgr, images=()):
+        def counting_frame(bgr, images=(), videos=()):
             frames["n"] += 1
-            return orig(bgr, images)
+            return orig(bgr, images, videos)
 
         window._preview.set_frame = counting_frame
         app = QApplication.instance()
@@ -1475,6 +1475,95 @@ class TestTransitionCueInspector(unittest.TestCase):
         one_frame = 1.0 / window.timeline.plan.fps
         self.assertAlmostEqual(window._cue_overlap.maximum(),
                                5.0 - one_frame, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestCtaVideoOverlayGui(unittest.TestCase):
+    """T073: add/move/resize a muted chroma CTA through the GUI — every edit
+    flows through the pure timeline mutations into the persisted intent."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            raise unittest.SkipTest("PySide6 not installed")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _window_with_clip(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = MainWindow()
+        self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
+        window._on_probe_result(
+            (window._project_generation,
+             str(make_dummy_media(self.dir, "a.mp4")), 5.0))
+        return window
+
+    def _cta(self):
+        import subprocess
+        cta = self.dir / "cta.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=green:d=1:r=30:size=160x90",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cta)],
+            check=True)
+        return cta
+
+    def test_add_chroma_and_move_cta(self):
+        from videoomatic.timeline import VideoTimelineItem
+
+        window = self._window_with_clip()
+        window._add_cta_video(str(self._cta()))
+        items = window._build_project().timeline.items
+        videos = [it for it in items if isinstance(it, VideoTimelineItem)]
+        self.assertEqual(len(videos), 1)
+        item = videos[0]
+        self.assertTrue(item.muted)
+        self.assertTrue(item.play_once)
+        self.assertEqual(item.chroma_color, (0, 255, 0))
+        self.assertEqual(window._videos_list.count(), 1)
+
+        # chroma form edits → persisted intent
+        window._videos_list.setCurrentRow(0)
+        window._chroma_color.setText("00FF00")
+        window._chroma_tolerance.setValue(0.2)
+        window._chroma_spill.setValue(0.3)
+        item = window._build_project().timeline.items[0]
+        self.assertAlmostEqual(item.chroma_tolerance, 0.2)
+        self.assertAlmostEqual(item.spill_suppression, 0.3)
+
+        # preview drag → normalized rect edit (pure mutation)
+        window._on_preview_video_moved(item.id, 0.3, 0.4)
+        item = window._build_project().timeline.items[0]
+        self.assertAlmostEqual(item.x, 0.3)
+        self.assertAlmostEqual(item.y, 0.4)
+
+        # remove
+        window._remove_selected_video()
+        videos = [it for it in window._build_project().timeline.items
+                  if isinstance(it, VideoTimelineItem)]
+        self.assertEqual(videos, [])
+
+    def test_timeline_selection_drives_preview_chrome(self):
+        from videoomatic.timeline import VideoTimelineItem
+
+        window = self._window_with_clip()
+        window._add_cta_video(str(self._cta()))
+        item = window._build_project().timeline.items[0]
+        window._on_timeline_item_selected(item.id)
+        self.assertTrue(window._preview._video_selected)
+        self.assertEqual(window._preview._selected_video_id, item.id)
 
 
 if __name__ == "__main__":

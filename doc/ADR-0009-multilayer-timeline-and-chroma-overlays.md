@@ -1,6 +1,6 @@
 # ADR-0009: Timeline multicapa y video-overlay chroma
 
-- **Status**: Accepted; implementation pending (T066–T073)
+- **Status**: Accepted; implemented (T066–T073)
 - **Date**: 2026-08-27
 - **Related**: ADR-0001 (Director compartido), ADR-0002 (PySide6), ADR-0006
   (overlays WYSIWYG), ADR-0008 (automix N pistas)

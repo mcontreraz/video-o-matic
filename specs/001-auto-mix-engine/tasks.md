@@ -301,21 +301,21 @@ un bug bloqueante observado en el producto; T067–T073 permanecen sin implement
   activación por tiempo, z-order, geometría/hit regions y texto/imágenes migrados.
   MasterPreview consume la geometría común; pruebas full-res píxel a píxel y paridad
   geométrica del preview escalado
-- [ ] T070 [GUI] [FR-E30/E32/E35/SC-E29/E30] Timeline multicapa editable: lanes para clips/transiciones/overlays,
+- [x] T070 [GUI] [FR-E30/E32/E35/SC-E29/E30] Timeline multicapa editable: lanes para clips/transiciones/overlays,
   selección y handles, drag de cuerpo para mover overlays, handles para ventana,
   playhead común y actualización inmediata del master preview. Escala temporal
   dinámica con Cmd+rueda (macOS), Ctrl+rueda (Windows/Linux), scroll normal, +/− y
   Fit; zoom no modifica Project ni implementa time stretching
-- [ ] T071 [PLAN] [FR-E33/E34/SC-E31/E32] Transiciones y solapamientos por unión: pintar/select `TransitionCue`,
+- [x] T071 [PLAN] [FR-E33/E34/SC-E31/E32] Transiciones y solapamientos por unión: pintar/select `TransitionCue`,
   inspector de tipo/segundos y handles de overlap; cues manuales sobreviven a
   AutoMix, cues auto heredan el `TransitionConfig` efectivo (20 s solo en proyectos
   nuevos de GUI). Unificar duración total y ventanas del compositor/audio sin doble
   deducción, con validación de que el overlap cabe en ambos clips
-- [ ] T072 [PREVIEW AUDIO] [E12.6/SC-E34] Audición del overlap en transporte: dos fuentes activas y
+- [x] T072 [PREVIEW AUDIO] [E12.6/SC-E34] Audición del overlap en transporte: dos fuentes activas y
   ganancias coherentes con el cue durante crossfade, cola acotada y teardown seguro.
   El DSP/retiming no reproducible en tiempo real se etiqueta render-only; nunca se
   declara una paridad de audio inexistente
-- [ ] T073 [CHROMA] [FR-E37/SC-E33/E34] `VideoOverlay` CTA muted/play-once: decoder persistente acotado,
+- [x] T073 [CHROMA] [FR-E37/SC-E33/E34] `VideoOverlay` CTA muted/play-once: decoder persistente acotado,
   key color, tolerancia, softness y spill suppression; agregar/mover/redimensionar y
   trim temporal desde timeline/master preview. Render corto sintético + ffprobe,
   memoria/FFmpeg acotados y actualización documental al completar la entrega

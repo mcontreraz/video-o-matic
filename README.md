@@ -31,7 +31,7 @@ plan (ADR-0008) → preview == render → one 16:9 MP4 (T053).
 | `composer.py` / `overlays.py` / `audio.py` / `encoder.py` | 3–6 | ✅ implemented |
 | `renderer.py` (Director) | 7 | ✅ `preview_frame` + `render` (T033/T034) |
 | `cli.py` | 8 | ✅ validate / analyze / plan / render |
-| `gui.py` (PySide6) | 2 (GUI) | 🟡 shell + plan timeline + master preview (I-1); full preview/render pending (I-2) |
+| `gui.py` (PySide6) | 2 (GUI) + J | ✅ shell, timeline multicapa (T070), cues por frontera (T071), audición de overlap (T072), CTA chroma (T073) |
 
 ## Install
 

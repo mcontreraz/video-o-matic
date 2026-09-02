@@ -275,6 +275,7 @@ def timeline_from_project(project: Project) -> Timeline:
     if ov.text:
         items.append(TextTimelineItem(
             id="text-0",
+            z_order=1000,          # legacy text stacked above images (parity)
             start_sec=0.0,
             end_sec=ov.text_duration_sec if ov.text_duration_sec is not None
             else total,
@@ -455,6 +456,29 @@ def trim_item(timeline: Timeline, item_id: str, *,
             if isinstance(it, ImageTimelineItem):
                 kwargs["unbounded"] = False
             it = replace(it, **kwargs)
+        new_items.append(it)
+    if not found:
+        raise ValidationError(f"unknown timeline item id {item_id!r}")
+    out = Timeline(items=tuple(new_items), transitions=timeline.transitions)
+    out.validate()
+    return out
+
+
+def update_item(timeline: Timeline, item_id: str, **fields) -> Timeline:
+    """Replace fields of one item (geometry/chroma edits, T073).
+
+    Any field edit makes an unbounded image window explicit; the updated
+    timeline is validated (rect/chroma contracts live on the item types).
+    """
+    found = False
+    new_items: list[OverlayItem] = []
+    for it in timeline.items:
+        if it.id == item_id:
+            found = True
+            if (isinstance(it, ImageTimelineItem) and "unbounded" not in fields
+                    and it.unbounded):
+                fields["unbounded"] = False
+            it = replace(it, **fields)
         new_items.append(it)
     if not found:
         raise ValidationError(f"unknown timeline item id {item_id!r}")

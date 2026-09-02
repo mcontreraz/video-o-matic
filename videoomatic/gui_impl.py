@@ -90,12 +90,17 @@ from .timeline import (
     TextTimelineItem,
     Timeline,
     TransitionCue,
+    VideoTimelineItem,
+    add_item,
     move_item,
+    new_item_id,
     overlay_config_from_timeline,
+    remove_item,
     timeline_from_project,
     transition_cue_for,
     trim_item,
     transition_for_boundary,
+    update_item,
     upsert_transition_cue,
 )
 from .master_preview import MasterPreview
@@ -187,6 +192,8 @@ class MainWindow(QMainWindow):
         self._preview.overlay_moved.connect(self._on_overlay_moved)
         self._preview.overlay_resized.connect(self._on_overlay_resized)
         self._preview.text_moved.connect(self._on_text_moved)
+        self._preview.video_moved.connect(self._on_preview_video_moved)
+        self._preview.video_resized.connect(self._on_preview_video_resized)
         # T048: free text placement (ADR-0006 §3); synced from the project.
         self._text_anchor = "center"
         self._text_x = 0.5
@@ -273,6 +280,7 @@ class MainWindow(QMainWindow):
                         if isinstance(it, TextTimelineItem)), None)
             items.append(TextTimelineItem(
                 id=old.id if old is not None else "text-0",
+                z_order=old.z_order if old is not None else 1000,
                 start_sec=old.start_sec if old is not None else 0.0,
                 end_sec=old.end_sec if old is not None else 0.0,
                 text=text,
@@ -597,7 +605,11 @@ class MainWindow(QMainWindow):
             ranges=self._selected_ranges, fps=self._plan_fps)
 
     def _on_frame_result(self, payload):
-        generation, frame, error = payload
+        if len(payload) == 3:            # legacy test payloads (no videos)
+            generation, frame, error = payload
+            videos = []
+        else:
+            generation, frame, videos, error = payload
         completed_active = generation == self._frame_in_flight_generation
         if completed_active:
             self._frame_in_flight = False
@@ -607,7 +619,8 @@ class MainWindow(QMainWindow):
         elif error:
             self._preview.set_placeholder(f"preview unavailable: {error}")
         else:
-            self._preview.set_frame(frame, images=self._preview_images)
+            self._preview.set_frame(frame, images=self._preview_images,
+                                    videos=videos)
         if (completed_active and self._frame_request_pending
                 and not self._closing):
             # Pause/Stop/end and all intervening ticks resolve to the exact
@@ -942,6 +955,108 @@ class MainWindow(QMainWindow):
         self._text_x, self._text_y = nx, ny
         self._on_change()
 
+    def _video_items(self):
+        """VideoTimelineItems of the editable timeline (stable order)."""
+        if self._timeline is None:
+            return []
+        return [it for it in self._timeline.items
+                if isinstance(it, VideoTimelineItem)]
+
+    def _pick_cta_video(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Add CTA video overlay", "",
+            "Videos (*.mp4 *.mov *.mkv *.webm)")
+        if path:
+            self._add_cta_video(path)
+
+    def _add_cta_video(self, path: str):
+        if self._timeline is None:
+            return
+        item = VideoTimelineItem(
+            id=new_item_id(self._timeline, "video"),
+            start_sec=0.0,
+            end_sec=max(0.0, self.project.total_duration_sec()),
+            path=path, x=0.625, y=0.7, width=0.3,
+            chroma_color=(0, 255, 0),
+            chroma_tolerance=0.10, softness=0.0, spill_suppression=0.0,
+            muted=True, play_once=True)
+        self._apply_timeline_edit(add_item(self._timeline, item))
+        self._videos_list.setCurrentRow(len(self._video_items()) - 1)
+        self._populate_chroma_form(item)
+
+    def _remove_selected_video(self):
+        row = self._videos_list.currentRow()
+        videos = self._video_items()
+        if self._timeline is None or not 0 <= row < len(videos):
+            return
+        self._apply_timeline_edit(
+            remove_item(self._timeline, videos[row].id))
+        self._preview.set_video_selected(False)
+        self._preview.update()
+
+    def _on_video_row_selected(self, row: int):
+        videos = self._video_items()
+        if not 0 <= row < len(videos):
+            return
+        item = videos[row]
+        self._populate_chroma_form(item)
+        self._preview.set_video_selected(True, item.id)
+
+    def _populate_chroma_form(self, item: VideoTimelineItem):
+        self._chroma_color.blockSignals(True)
+        self._chroma_tolerance.blockSignals(True)
+        self._chroma_softness.blockSignals(True)
+        self._chroma_spill.blockSignals(True)
+        try:
+            self._chroma_color.setText(
+                "".join(f"{c:02X}" for c in item.chroma_color))
+            self._chroma_tolerance.setValue(item.chroma_tolerance)
+            self._chroma_softness.setValue(item.softness)
+            self._chroma_spill.setValue(item.spill_suppression)
+        finally:
+            self._chroma_color.blockSignals(False)
+            self._chroma_tolerance.blockSignals(False)
+            self._chroma_softness.blockSignals(False)
+            self._chroma_spill.blockSignals(False)
+
+    def _on_chroma_edited(self, *_):
+        if self._timeline is None:
+            return
+        row = self._videos_list.currentRow()
+        videos = self._video_items()
+        if not 0 <= row < len(videos):
+            return
+        try:
+            key = tuple(int(self._chroma_color.text()[i:i + 2], 16)
+                        for i in (0, 2, 4))
+            updated = update_item(
+                self._timeline, videos[row].id,
+                chroma_color=key,
+                chroma_tolerance=self._chroma_tolerance.value(),
+                softness=self._chroma_softness.value(),
+                spill_suppression=self._chroma_spill.value())
+        except Exception:
+            return
+        self._apply_timeline_edit(updated)
+
+    def _on_preview_video_moved(self, item_id: str, nx: float, ny: float):
+        if self._timeline is None:
+            return
+        try:
+            updated = update_item(self._timeline, item_id, x=nx, y=ny)
+        except Exception:
+            return
+        self._apply_timeline_edit(updated)
+
+    def _on_preview_video_resized(self, item_id: str, width: float):
+        if self._timeline is None:
+            return
+        try:
+            updated = update_item(self._timeline, item_id, width=width)
+        except Exception:
+            return
+        self._apply_timeline_edit(updated)
+
     def _update_image_overlay(self, index: int, **fields):
         item = self._images_list.item(index)
         if item is None:
@@ -1090,6 +1205,14 @@ class MainWindow(QMainWindow):
         self._images_list.clear()
         for overlay in self.project.overlays.images:
             self._images_list.addItem(self._images_model_item(overlay))
+        self._videos_list.clear()
+        if self._timeline is not None:
+            for it in self._timeline.items:
+                if isinstance(it, VideoTimelineItem):
+                    from pathlib import Path as _P
+                    self._videos_list.addItem(
+                        f"{_P(it.path).name} · {it.start_sec:.1f}–"
+                        f"{it.end_sec:.1f}s")
         self._fade_in.setValue(self.project.fade_in_sec)
         self._fade_out.setValue(self.project.fade_out_sec)
         # P001b: fresh selection state for the loaded project.
@@ -1279,6 +1402,54 @@ class MainWindow(QMainWindow):
         images_row.addWidget(add_image_btn)
         images_row.addWidget(remove_image_btn)
         controls_layout.addLayout(images_row)
+
+        # ---- CTA video overlays (T073, ADR-0009 §5) ------------------ #
+        controls_layout.addWidget(self._label(
+            "CTA video (chroma, muted, play-once)"))
+        self._videos_list = QListWidget()
+        self._videos_list.setMaximumHeight(72)
+        self._videos_list.setToolTip(
+            "Video overlay con fondo removido por color clave; se mueve/"
+            "redimensiona en el preview y se recorta en el timeline")
+        self._videos_list.currentRowChanged.connect(
+            self._on_video_row_selected)
+        controls_layout.addWidget(self._videos_list)
+        videos_row = QHBoxLayout()
+        add_video_btn = QPushButton("+ Add CTA video…")
+        add_video_btn.clicked.connect(self._pick_cta_video)
+        remove_video_btn = QPushButton("− Remove CTA")
+        remove_video_btn.clicked.connect(self._remove_selected_video)
+        videos_row.addWidget(add_video_btn)
+        videos_row.addWidget(remove_video_btn)
+        controls_layout.addLayout(videos_row)
+        chroma_grid = QHBoxLayout()
+        self._chroma_color = QLineEdit("00FF00")
+        self._chroma_color.setMaximumWidth(80)
+        self._chroma_color.textChanged.connect(self._on_chroma_edited)
+        self._chroma_tolerance = QDoubleSpinBox()
+        self._chroma_tolerance.setRange(0.0, 1.0)
+        self._chroma_tolerance.setSingleStep(0.01)
+        self._chroma_tolerance.setValue(0.10)
+        self._chroma_tolerance.valueChanged.connect(self._on_chroma_edited)
+        self._chroma_softness = QDoubleSpinBox()
+        self._chroma_softness.setRange(0.0, 1.0)
+        self._chroma_softness.setSingleStep(0.01)
+        self._chroma_softness.setValue(0.0)
+        self._chroma_softness.valueChanged.connect(self._on_chroma_edited)
+        self._chroma_spill = QDoubleSpinBox()
+        self._chroma_spill.setRange(0.0, 1.0)
+        self._chroma_spill.setSingleStep(0.05)
+        self._chroma_spill.setValue(0.0)
+        self._chroma_spill.valueChanged.connect(self._on_chroma_edited)
+        chroma_grid.addWidget(self._label("key"))
+        chroma_grid.addWidget(self._chroma_color)
+        chroma_grid.addWidget(self._label("tol"))
+        chroma_grid.addWidget(self._chroma_tolerance)
+        chroma_grid.addWidget(self._label("soft"))
+        chroma_grid.addWidget(self._chroma_softness)
+        chroma_grid.addWidget(self._label("spill"))
+        chroma_grid.addWidget(self._chroma_spill)
+        controls_layout.addLayout(chroma_grid)
 
         fades = QHBoxLayout()
         self._fade_in = QDoubleSpinBox()
@@ -1597,9 +1768,26 @@ class MainWindow(QMainWindow):
 
     def _apply_timeline_edit(self, updated: Timeline):
         self._timeline = updated
+        self._refresh_videos_list()
         self._mark_dirty()
         self._frame_generation += 1
         self._on_change()
+
+    def _refresh_videos_list(self):
+        """The CTA list is a view of the timeline's video items (T073)."""
+        from pathlib import Path as _P
+
+        if not hasattr(self, "_videos_list"):
+            return
+        row = self._videos_list.currentRow()
+        self._videos_list.blockSignals(True)
+        self._videos_list.clear()
+        for it in self._video_items():
+            self._videos_list.addItem(
+                f"{_P(it.path).name} · {it.start_sec:.1f}–{it.end_sec:.1f}s")
+        self._videos_list.blockSignals(False)
+        self._videos_list.setCurrentRow(
+            min(max(row, 0), max(0, self._videos_list.count() - 1)))
 
     def _on_timeline_item_moved(self, item_id: str, start_sec: float):
         if self._timeline is None:
@@ -1638,10 +1826,9 @@ class MainWindow(QMainWindow):
             self._preview.set_text_selected(True)
             self._preview.set_selection(-1)
             return
-        if hasattr(self._preview, "set_video_selected"):
-            self._preview.set_video_selected(True)
-            self._preview.set_selection(-1)
-            self._preview.set_text_selected(False)
+        self._preview.set_video_selected(True, item_id)
+        self._preview.set_selection(-1)
+        self._preview.set_text_selected(False)
 
     def _on_timeline_transition_selected(self, boundary: int):
         """Boundary selection feeds the transition inspector (T071)."""

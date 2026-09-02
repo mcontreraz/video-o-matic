@@ -280,12 +280,14 @@ class PersistentFrameDecoder:
 
 
 class PreviewDecoderCache:
-    """Facade for `Director.preview_frame`: ≤2 persistent decoders.
+    """Facade for `Director.preview_frame`: bounded persistent decoders.
 
     Incoming + outgoing clips during a transition may both be decoded for a
-    single composed frame, so a tiny LRU keeps both pipes open without
-    relaunching per frame. Sources not in the cache open on first use; the
-    least-recently-used decoder closes when the cache is full.
+    single composed frame, and a muted CTA video overlay adds a third
+    source (T073), so the tiny LRU (default ≤2, 3 for the product paths)
+    keeps those pipes open without relaunching per frame. Sources not in
+    the cache open on first use; the least-recently-used decoder closes
+    when the cache is full.
     """
 
     def __init__(self, max_open: int = 2, scale: float | None = None,

@@ -26,6 +26,9 @@ class MasterPreview(QWidget):
     overlay_resized = Signal(int, float)        # index, new normalized width
     text_selected = Signal(bool)                # text box selected?
     text_moved = Signal(float, float)           # nx, ny (anchor position)
+    video_selected = Signal(bool)               # CTA video box selected?
+    video_moved = Signal(str, float, float)     # item id, nx, ny
+    video_resized = Signal(str, float)          # item id, new width
 
     _HANDLE_PX = 10
     _ANCHOR_OX = {"top-left": 0.0, "top-center": 0.5, "top-right": 1.0,
@@ -52,19 +55,24 @@ class MasterPreview(QWidget):
         self._text_x = 0.5
         self._text_y = 0.5
         self._text_selected = False
+        self._videos: list = []            # T073: [{id, z, rect}] chrome
+        self._video_selected = False
+        self._selected_video_id: str | None = None
 
     # ---- public API -------------------------------------------------- #
     def set_placeholder(self, text: str):
         self._placeholder = text
         self.frame = None
         self._images = []
+        self._videos = []
         self._selected = -1
         self._text_selected = False
         self.update()
 
-    def set_frame(self, bgr, images=()):
+    def set_frame(self, bgr, images=(), videos=()):
         self.frame = bgr
         self._images = [replace(o) for o in images]
+        self._videos = list(videos)
         self.update()
 
     def set_selection(self, index: int):
@@ -83,6 +91,22 @@ class MasterPreview(QWidget):
     def set_text_selected(self, selected: bool):
         self._text_selected = selected
         self.update()
+
+    def set_video_selected(self, selected: bool, video_id: str | None = None):
+        """T073: select a CTA video overlay for chrome + inspector."""
+        self._video_selected = selected
+        self._selected_video_id = video_id
+        self.update()
+
+    def _video_display_rect(self, entry, display: QRectF) -> QRectF:
+        """Map a video entry's full-frame pixel rect into display space."""
+        if self.frame is None:
+            return QRectF()
+        fh, fw = self.frame.shape[:2]
+        px, py, pw, ph = entry["rect"]
+        sx, sy = display.width() / fw, display.height() / fh
+        return QRectF(display.x() + px * sx, display.y() + py * sy,
+                      pw * sx, ph * sy)
 
     # ---- geometry ---------------------------------------------------- #
     def _display_rect(self) -> QRectF:
@@ -169,8 +193,32 @@ class MasterPreview(QWidget):
                 painter.setPen(QPen(QColor("#4dc9ff"), 1, Qt.DashLine))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(text_rect)
+        if self._video_selected and self._selected_video_id is not None:
+            entry = next((v for v in self._videos
+                          if v.get("id") == self._selected_video_id), None)
+            if entry is not None:
+                rect = self._video_display_rect(entry, display)
+                painter.setPen(QPen(QColor("#c58fff"), 1, Qt.DashLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(rect)
+                painter.setBrush(QColor("#c58fff"))
+                painter.setPen(Qt.NoPen)
+                painter.drawRect(QRectF(rect.right() - self._HANDLE_PX,
+                                        rect.bottom() - self._HANDLE_PX,
+                                        self._HANDLE_PX, self._HANDLE_PX))
 
-    # ---- overlay/text interaction (T047/T048) ------------------------- #
+    # ---- overlay/text/video interaction (T047/T048/T073) ------------- #
+    def _hit_video(self, pos: QPointF):
+        """Topmost video entry id under `pos` (z-ordered), else None."""
+        display = self._display_rect()
+        best = None
+        for entry in self._videos:
+            if self._video_display_rect(entry, display) \
+                    .adjusted(-2, -2, 2, 2).contains(pos):
+                if best is None or entry.get("z", 0) >= best.get("z", 0):
+                    best = entry
+        return best
+
     def _hit_test(self, pos: QPointF) -> int:
         display = self._display_rect()
         for index in range(len(self._images) - 1, -1, -1):   # topmost first
@@ -194,6 +242,42 @@ class MasterPreview(QWidget):
                 self._drag = ("resize", self._selected, event.position().x(),
                               event.position().y(), o.x, o.y, o.width)
                 return
+        if self._video_selected and self._selected_video_id is not None:
+            entry = next((v for v in self._videos
+                          if v.get("id") == self._selected_video_id), None)
+            if entry is not None:
+                sel = self._video_display_rect(entry, display)
+                handle = QRectF(sel.right() - self._HANDLE_PX,
+                                sel.bottom() - self._HANDLE_PX,
+                                self._HANDLE_PX + 4, self._HANDLE_PX + 4)
+                if handle.contains(event.position()):
+                    fh, fw = self.frame.shape[:2]
+                    px, py, pw, ph = entry["rect"]
+                    self._drag = ("video-resize", entry["id"],
+                                  event.position().x(),
+                                  event.position().y(),
+                                  px / fw, py / fh, pw / fw)
+                    return
+        video = self._hit_video(event.position())
+        index = self._hit_test(event.position())
+        # Global z-order decides the winner across types (FR-E38).
+        if video is not None and (
+                index < 0 or video.get("z", 0)
+                >= self._images[index].z_order):
+            self._video_selected = True
+            self._selected_video_id = video["id"]
+            self.video_selected.emit(True)
+            self.set_selection(-1)
+            self.overlay_selected.emit(-1)
+            self._text_selected = False
+            self.text_selected.emit(False)
+            fh, fw = self.frame.shape[:2]
+            px, py, pw, ph = video["rect"]
+            self._drag = ("video-move", video["id"],
+                          event.position().x(), event.position().y(),
+                          px / fw, py / fh, pw / fw)
+            self.update()
+            return
         # Images render on top of the text (render_overlay_frame draws text
         # first) → an image under the cursor wins; otherwise the text box.
         index = self._hit_test(event.position())
@@ -210,6 +294,8 @@ class MasterPreview(QWidget):
                 return
         self.set_selection(index)
         self.overlay_selected.emit(index)
+        self._video_selected = False
+        self.video_selected.emit(False)
         if index >= 0:
             o = self._images[index]
             self._drag = ("move", index, event.position().x(),
@@ -226,7 +312,17 @@ class MasterPreview(QWidget):
         display = self._display_rect()
         if display.width() <= 0 or display.height() <= 0:
             return
-        if mode == "text":
+        if mode == "video-move":
+            dx = (event.position().x() - sx) / display.width()
+            dy = (event.position().y() - sy) / display.height()
+            nx = min(1.0, max(0.0, ox + dx))
+            ny = min(1.0, max(0.0, oy + dy))
+            self.video_moved.emit(index, nx, ny)
+        elif mode == "video-resize":
+            ratio = (event.position().x() - sx) / max(display.width(), 1.0)
+            width = min(1.0, max(0.02, ow * (1.0 + ratio)))
+            self.video_resized.emit(index, width)
+        elif mode == "text":
             dx = (event.position().x() - sx) / display.width()
             dy = (event.position().y() - sy) / display.height()
             self._text_x = min(1.0, max(0.0, ox + dx))

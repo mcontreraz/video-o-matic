@@ -116,12 +116,28 @@
   (T069) `compose_overlays` orders **all** active layers by one global `z_order`
   across text/image/(future) video, and copies the input frame so the caller is
   never mutated. New tests cover every finding; suite 598 green.
-- **Planned timeline/chroma upgrade**: ADR-0009 is accepted (2026-08-27), not yet
-  implemented. Phase J starts by fixing mixed-shape preview composition, then adds
-  a modular multilayer timeline with viewport-only zoom/Fit, temporal text/image
-  overlays, per-boundary overlap/transitions and finally muted play-once chroma
-  video overlays for CTA. Time stretching and chroma on musical sources remain out
-  of scope.
+- **Phase J delivered (T070–T073, ADR-0009)**: the multilayer timeline is the
+  product's editable model — video/transition/overlay lanes on the shared Plan
+  clock with selection, body drag (duration preserved) and edge handles (FR-E32),
+  viewport-only zoom under cursor (Cmd/Ctrl+wheel), plain-wheel scroll and Fit
+  (FR-E30); the Timeline is materialized for legacy projects without changing
+  their rendered output (`ImageTimelineItem.unbounded` keeps always-on images).
+  Per-boundary `TransitionCue`s (kind + overlap, auto/manual) replace the global
+  centered window for Phase J plans: the incoming clip's content starts `overlap`
+  seconds before the junction, the window `[start[i+1], end[i]]` plays real
+  content on both sides, and the plan total discounts each window exactly once
+  (FR-E34) — visual composition, the audio crossfade and the preview audition
+  share that single window; manual cues survive AutoMix recalculation
+  byte-for-byte (SC-E32); overlaps that do not fit both clips are rejected at
+  validation and capped at min(duration) − 1 frame by the GUI (ADR-0009 §3).
+  The preview transport auditions overlaps with a bounded 2-player queue at
+  equal-power gains coherent with the cue (T072); qualified-tempo boundaries are
+  labeled render-only. Muted play-once chroma CTAs (T073) key on hue+saturation
+  (luma-independent — limited-range greens key away), spill suppression on the
+  key channel, bounded persistent decode (LRU 3: transition + active CTA) and
+  WYSIWYG chrome/move/resize from the shared `overlay_geometries`. Legacy
+  projects without a Timeline keep the historical sequential plan byte-for-byte;
+  time stretching and chroma on musical sources remain out of scope.
 - **MVP scope**: ADR-0008 — N source-video tracks are automatically beatmatched and
   phase-locked; the separate BGM concept is removed (2026-08-23). ADR-0007's
   single-BGM audio scope is superseded.
@@ -594,6 +610,9 @@ Phase 6 ─── encoder.py + formats.py ────── rawvideo → codec 
 Phase 7 ─── renderer.py (Director) ─────── orchestrate full pipeline
 Phase 8 ─── cli.py ─────────────────────── argparse entry point
 Phase 9 ─── Integration test ───────────── end-to-end with sample videos
+Phase J ─── ADR-0009 (T070–T073) ───────── multilayer timeline, per-boundary
+            overlaps, overlap audition, chroma CTA video overlays
+Phase K ─── Auto Cue vocal-safe (T074) ── conservative edge-silence policy
 ```
 
 Each phase is independently testable. Phases 2–6 can be built in parallel once

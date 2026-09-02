@@ -741,10 +741,61 @@ class Director:
         from .compositor import compose_overlays
 
         plan = self._cached_plan if self._cached_plan is not None else self.plan()
+        video_frames = self._decode_video_overlays(
+            segment.time_sec, decoder, preview_scale)
         return compose_overlays(
             frame, self.project, segment.time_sec,
             total_sec=plan.total_duration_sec,
-            font_scale=preview_scale or 1.0)
+            font_scale=preview_scale or 1.0,
+            video_frames=video_frames)
+
+    def _decode_video_overlays(self, time_sec: float, decoder,
+                               scale: float | None) -> dict:
+        """T073: decode the active muted CTA video overlays (bounded).
+
+        Play-once semantics: the source time is
+        ``source_start_sec + (t − start_sec)`` — each CTA plays its window
+        once and never loops; past EOF the last decodable frame holds so the
+        CTA stays visible. Decoding goes through the same bounded
+        persistent-preview facade as the sources (LRU eviction), with the
+        per-frame trimmer path as fallback; the queue is one frame per
+        active CTA. Muted: no audio path exists for overlays (ADR-0009 §5).
+        """
+        timeline = getattr(self.project, "timeline", None)
+        if timeline is None:
+            return {}
+        from .timeline import VideoTimelineItem
+        from .trimmer import extract_segment
+
+        out: dict = {}
+        for it in timeline.items:
+            if not isinstance(it, VideoTimelineItem):
+                continue
+            if time_sec < it.start_sec or time_sec >= it.end_sec:
+                continue
+            source_time = it.source_start_sec + (time_sec - it.start_sec)
+            try:
+                if decoder is not None:
+                    frame = decoder.frame_at(it.path, source_time)
+                else:
+                    from .trimmer import probe
+
+                    info = probe(it.path)
+                    media = (info.duration_sec if info is not None
+                             and info.duration_sec else 1e9)
+                    step = 1.0 / max(1, self.profile.fps)
+                    clamp = max(0.0, min(source_time,
+                                         media - step))
+                    frames = list(extract_segment(
+                        it.path, clamp, step, fps=self.profile.fps,
+                        scale=scale))
+                    if not frames:
+                        continue
+                    frame = frames[0]
+            except Exception:
+                continue                     # bounded CTA is best-effort
+            out[it.id] = frame
+        return out
 
     def _media_start_for(self, clip_index: int) -> float:
         """ADR-0004 offset inside the source for `clip_index` (0 = start).
@@ -909,7 +960,8 @@ class Director:
         # stays software-only so scrub/teardown remains predictable.
         decoder_cache = PreviewDecoderCache(
             canvas=(master_profile.width, master_profile.height),
-            fps=fps, hwaccel=caps.hwaccel)
+            fps=fps, hwaccel=caps.hwaccel,
+            max_open=3)   # T073: transition + active CTA share the LRU
         try:
             # Master audio: mixed once (lossless PCM in the workspace) and
             # muxed as AAC into every MP4 (data-model, "Audio maestro" §5).

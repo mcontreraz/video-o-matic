@@ -137,7 +137,8 @@ class MediaWorker(QThread):
                                 # T055/T056: normalize to the plan fps so a
                                 # 24fps source plays with a uniform cadence.
                                 self._preview_decoders = PreviewDecoderCache(
-                                    scale=PREVIEW_SCALE, fps=plan_fps)
+                                    scale=PREVIEW_SCALE, fps=plan_fps,
+                                    max_open=3)   # overlap + active CTA
                             decoder = self._preview_decoders
                         # T050: the preview composes at half resolution (with a
                         # matching font scale) so playback stays fluid; the
@@ -145,9 +146,21 @@ class MediaWorker(QThread):
                         frame = director.preview_frame(
                             job["playhead"], decoder=decoder,
                             preview_scale=PREVIEW_SCALE)
-                        self.frame_done.emit((generation, frame, None))
+                        videos = []
+                        try:
+                            from .compositor import overlay_geometries
+
+                            h, w = frame.shape[:2]
+                            videos = [g for g in overlay_geometries(
+                                project, job["playhead"], (w, h),
+                                font_scale=PREVIEW_SCALE)
+                                if g["kind"] == "video"]
+                        except Exception:
+                            videos = []   # chrome is best-effort, not pixels
+                        self.frame_done.emit(
+                            (generation, frame, videos, None))
                     except Exception as exc:  # worker boundary: always report
-                        self.frame_done.emit((generation, None, str(exc)))
+                        self.frame_done.emit((generation, None, [], str(exc)))
         finally:
             if self._preview_decoders is not None:
                 self._preview_decoders.close()
