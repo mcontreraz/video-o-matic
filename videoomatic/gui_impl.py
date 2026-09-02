@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenuBar, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-    QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -85,6 +85,15 @@ from .gui_shared import (
     shot_duration,
 )
 from .timeline_widget import TimelineScrollArea, TimelineWidget
+from .timeline import (
+    ImageTimelineItem,
+    TextTimelineItem,
+    Timeline,
+    move_item,
+    overlay_config_from_timeline,
+    timeline_from_project,
+    trim_item,
+)
 from .master_preview import MasterPreview
 from .media_workers import MediaWorker, RenderWorker, SelectionWorker
 
@@ -99,6 +108,11 @@ def _png_size(path: str) -> tuple[int, int]:
 
 class MainWindow(QMainWindow):
     def __init__(self, project: Project | None = None):
+        # ADR-0009 Phase J: the Timeline is the editable overlay/transition
+        # model (T070). None = legacy project semantics; the GUI materializes
+        # it on load/new so existing projects migrate without visual change.
+        self._timeline: Timeline | None = None
+        self._selected_boundary: int = -1
         super().__init__()
         self.project = project or new_project()
         self._path: str | None = None
@@ -211,12 +225,76 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # Project helpers — preserves unedited fields via dataclasses.replace
     # ------------------------------------------------------------------ #
+    def _sync_timeline_from_ui(self):
+        """Mirror the left-panel overlay editor INTO the Timeline (T070).
+
+        The left panel edits content/position; the timeline widget edits
+        timing. Existing item windows (edited on the timeline) are preserved:
+        image ids follow the list order (`image-{i}`), the text item keeps
+        its stable id. This runs inside `_build_project`, so the persisted
+        intent always reflects both editors (FR-E31/E32).
+        """
+        if self._timeline is None:
+            return
+        items = [it for it in self._timeline.items
+                 if not isinstance(it, (TextTimelineItem, ImageTimelineItem))]
+        old_images = [it for it in self._timeline.items
+                      if isinstance(it, ImageTimelineItem)]
+        for i in range(self._images_list.count()):
+            ov = self._images_list.item(i).data(Qt.UserRole)
+            old = next((it for it in old_images if it.id == f"image-{i}"),
+                       None)
+            items.append(ImageTimelineItem(
+                id=f"image-{i}",
+                start_sec=old.start_sec if old is not None
+                else (ov.start_sec if ov.start_sec is not None else 0.0),
+                end_sec=old.end_sec if old is not None
+                else (ov.end_sec if ov.end_sec is not None
+                      else (self.project.total_duration_sec()
+                            if self.project.sources else 0.0)),
+                path=ov.path, x=ov.x, y=ov.y, width=ov.width,
+                opacity=ov.opacity, z_order=ov.z_order,
+                legacy_anchor=ov.legacy_anchor))
+        text = self._text_edit.text() or None
+        if text is not None:
+            old = next((it for it in self._timeline.items
+                        if isinstance(it, TextTimelineItem)), None)
+            items.append(TextTimelineItem(
+                id=old.id if old is not None else "text-0",
+                start_sec=old.start_sec if old is not None else 0.0,
+                end_sec=old.end_sec if old is not None else 0.0,
+                text=text,
+                text_anchor=self._text_anchor, text_x=self._text_x,
+                text_y=self._text_y,
+                text_font_size=self.project.overlays.text_font_size,
+                text_color=self.project.overlays.text_color,
+                text_duration_sec=(old.text_duration_sec
+                                   if old is not None else None)))
+        self._timeline = Timeline(items=tuple(items),
+                                  transitions=self._timeline.transitions)
+
     def _build_project(self) -> Project:
         clip_configs = [self._clips.item(i).data(Qt.UserRole)
                         for i in range(self._clips.count())]
         base = self.project
         kind = (self._transition_kind.currentText() if self._transition_edited
                 else self._preserved_kind or base.transition.kind)
+        if self._timeline is not None:
+            # Phase J: the Timeline is the persisted intent; the legacy
+            # OverlayConfig is derived from it (output-preserving, T067).
+            self._sync_timeline_from_ui()
+            return replace(
+                base,
+                name=self._name_edit.text().strip() or "untitled",
+                sources=tuple(clip_configs),
+                transition=replace(base.transition, kind=kind,
+                                   duration_sec=self._transition_dur.value()),
+                overlays=overlay_config_from_timeline(self._timeline),
+                timeline=self._timeline,
+                sync_to_bpm=self._sync_check.isChecked(),
+                fade_in_sec=self._fade_in.value(),
+                fade_out_sec=self._fade_out.value(),
+            )
         images = tuple(self._images_list.item(i).data(Qt.UserRole)
                        for i in range(self._images_list.count()))
         return replace(
@@ -294,6 +372,7 @@ class MainWindow(QMainWindow):
             return
         self.timeline.project = project
         self.timeline.set_plan(plan, beats=beats, bpm=bpm)
+        self.timeline.set_timeline(self._timeline)
         self._moment_btn.setEnabled(bool(project.sources))
         self._preview_images = project.overlays.images   # T047: chrome overlays
         # T048/T050: text chrome follows the editor's free placement, measured
@@ -1355,17 +1434,28 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("panelHeader")
         header.setFixedHeight(48)
-        h = QVBoxLayout(header)
+        h = QHBoxLayout(header)
         h.setContentsMargins(8, 3, 8, 3)
-        h.setSpacing(0)
-        title = QLabel("Timeline del automix · clic para mover el preview")
+        h.setSpacing(6)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title = QLabel("Timeline multicapa · clic: mover preview · "
+                       "Cmd/Ctrl+rueda: zoom")
         title.setObjectName("trackHeader")
-        h.addWidget(title)
+        title_box.addWidget(title)
         hint = QLabel(
-            "V: orden y duración · A: audio de cada fuente · "
-            "marcas: beats · línea: posición actual")
+            "V: clips · T: transiciones · O: overlays (arrastra el cuerpo o "
+            "los bordes) · marcas: beats · línea: posición actual")
         hint.setStyleSheet("color: #8c909f; font-size: 10px;")
-        h.addWidget(hint)
+        title_box.addWidget(hint)
+        h.addLayout(title_box, 1)
+        for text, handler in (("−", self._zoom_out), ("+", self._zoom_in),
+                              ("Fit", self._fit_zoom)):
+            btn = QToolButton()
+            btn.setText(text)
+            btn.setToolTip("zoom temporal (no cambia el proyecto)")
+            btn.clicked.connect(handler)
+            h.addWidget(btn)
         layout.addWidget(header)
         body = QWidget()
         body_layout = QHBoxLayout(body)
@@ -1377,7 +1467,8 @@ class MainWindow(QMainWindow):
         labels_layout.setContentsMargins(8, _RULER_H, 8, 0)
         labels_layout.setSpacing(0)
         for text, color in (("V · Clips", "#4d8eff"),
-                            ("A · Audio fuente", "#adc6ff")):
+                            ("T · Transiciones", "#ff9d4d"),
+                            ("O · Overlays", "#7ad1ff")):
             row = QLabel(text)
             row.setObjectName("trackHeader")
             row.setStyleSheet(
@@ -1399,15 +1490,88 @@ class MainWindow(QMainWindow):
             self.timeline.minimumHeight()
             + scroll.horizontalScrollBar().sizeHint().height() + 4)
         self.timeline.playhead_positioned.connect(scroll.reveal_time)
+        # T070: editable overlay lanes — selection, body drag and handles.
+        # The widget only emits; the controller applies the pure mutations.
+        self.timeline.item_selected.connect(self._on_timeline_item_selected)
+        self.timeline.transition_selected.connect(
+            self._on_timeline_transition_selected)
+        self.timeline.item_moved.connect(self._on_timeline_item_moved)
+        self.timeline.item_trimmed.connect(self._on_timeline_item_trimmed)
         body_layout.addWidget(scroll, 1)
         layout.addWidget(body, 1)
         return panel
+
+    # ---- timeline editing (T070): pure mutations applied by controller -- #
+    def _zoom_in(self):
+        self._timeline_scroll.zoom_at_cursor(
+            self._timeline_scroll.viewport().width() / 2.0, 1.25)
+
+    def _zoom_out(self):
+        self._timeline_scroll.zoom_at_cursor(
+            self._timeline_scroll.viewport().width() / 2.0, 0.8)
+
+    def _fit_zoom(self):
+        self.timeline.fit_zoom(self._timeline_scroll.viewport().width())
+        self._timeline_scroll.horizontalScrollBar().setValue(0)
+
+    def _apply_timeline_edit(self, updated: Timeline):
+        self._timeline = updated
+        self._mark_dirty()
+        self._frame_generation += 1
+        self._on_change()
+
+    def _on_timeline_item_moved(self, item_id: str, start_sec: float):
+        if self._timeline is None:
+            return
+        self._apply_timeline_edit(
+            move_item(self._timeline, item_id, start_sec))
+
+    def _on_timeline_item_trimmed(self, item_id: str, start_sec: float,
+                                  end_sec: float):
+        if self._timeline is None:
+            return
+        try:
+            updated = trim_item(self._timeline, item_id,
+                                start_sec=start_sec, end_sec=end_sec)
+        except Exception:
+            return
+        self._apply_timeline_edit(updated)
+
+    def _on_timeline_item_selected(self, item_id: str):
+        """Timeline selection drives the master-preview chrome (FR-E35)."""
+        if self._timeline is None or not item_id:
+            self._preview.set_selection(-1)
+            self._preview.set_text_selected(False)
+            self._preview.set_video_selected(False) if hasattr(
+                self._preview, "set_video_selected") else None
+            return
+        images = [it for it in self._timeline.items
+                  if isinstance(it, ImageTimelineItem)]
+        ids = [it.id for it in images]
+        if item_id in ids:
+            self._preview.set_selection(ids.index(item_id))
+            self._preview.set_text_selected(False)
+            return
+        if any(isinstance(it, TextTimelineItem) and it.id == item_id
+               for it in self._timeline.items):
+            self._preview.set_text_selected(True)
+            self._preview.set_selection(-1)
+            return
+        if hasattr(self._preview, "set_video_selected"):
+            self._preview.set_video_selected(True)
+            self._preview.set_selection(-1)
+            self._preview.set_text_selected(False)
+
+    def _on_timeline_transition_selected(self, boundary: int):
+        """Boundary selection feeds the transition inspector (T071)."""
+        self._selected_boundary = boundary
 
     # ---- menu actions ---------------------------------------------------- #
     def _new_project(self):
         if not self._confirm_discard():
             return
         self.project = new_project()
+        self._timeline = Timeline()   # Phase J from the start (T070)
         self._path = None
         self._project_generation += 1
         self._frame_generation += 1          # pending previews are stale

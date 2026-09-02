@@ -28,9 +28,19 @@ from videoomatic.timeline import (
     TimelineSpan,
     TransitionCue,
     VideoTimelineItem,
+    add_item,
+    move_item,
+    new_item_id,
     overlay_config_from_timeline,
+    remove_item,
+    resolve_boundary_overlaps,
+    set_item_z_order,
     timeline_from_project,
+    transition_cue_for,
     transition_for_boundary,
+    trim_item,
+    upsert_transition_cue,
+    validate_boundary_overlap,
 )
 
 
@@ -340,3 +350,182 @@ class TestTimelineSerialization(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- #
+# T070 — pure temporal mutations (FR-E36): the GUI applies these to edit.
+# --------------------------------------------------------------------------- #
+class TestTimelineMutations(unittest.TestCase):
+    def _tl(self):
+        return Timeline(items=(
+            TextTimelineItem(id="text-0", start_sec=0.0, end_sec=8.0,
+                             text="T"),
+            ImageTimelineItem(id="image-0", start_sec=2.0, end_sec=6.0,
+                              path="p.png"),
+        ), transitions=())
+
+    def test_new_item_id_skips_used(self):
+        self.assertEqual(new_item_id(self._tl(), "image"), "image-1")
+        self.assertEqual(new_item_id(Timeline(), "text"), "text-0")
+
+    def test_add_item_appends_and_validates(self):
+        tl = add_item(self._tl(), VideoTimelineItem(
+            id="video-0", start_sec=1.0, end_sec=3.0, path="cta.mp4"))
+        self.assertEqual([it.id for it in tl.items],
+                         ["text-0", "image-0", "video-0"])
+        with self.assertRaises(Exception):
+            add_item(tl, ImageTimelineItem(
+                id="image-0", start_sec=0.0, end_sec=1.0, path="x.png"))
+
+    def test_remove_item(self):
+        tl = remove_item(self._tl(), "image-0")
+        self.assertEqual([it.id for it in tl.items], ["text-0"])
+        # unknown id is a no-op
+        self.assertEqual(len(remove_item(tl, "nope").items), 1)
+
+    def test_move_item_preserves_duration(self):
+        tl = move_item(self._tl(), "image-0", 3.5)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (3.5, 7.5))
+
+    def test_move_item_clamps_to_zero(self):
+        tl = move_item(self._tl(), "image-0", -1.0)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (0.0, 4.0))
+
+    def test_move_item_unknown_id_raises(self):
+        with self.assertRaises(Exception):
+            move_item(self._tl(), "ghost", 1.0)
+
+    def test_trim_item_edges_are_independent(self):
+        tl = trim_item(self._tl(), "image-0", start_sec=3.0)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (3.0, 6.0))
+        tl = trim_item(self._tl(), "image-0", end_sec=5.0)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (2.0, 5.0))
+
+    def test_trim_item_minimum_duration(self):
+        tl = trim_item(self._tl(), "image-0", start_sec=9.0, minimum_sec=0.5)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (5.5, 6.0))
+        tl = trim_item(self._tl(), "image-0", end_sec=0.0, minimum_sec=0.5)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (2.0, 2.5))
+
+    def test_trim_item_never_stretches(self):
+        # Only the touched edge moves — the other edge keeps its value.
+        tl = trim_item(self._tl(), "text-0", start_sec=1.0)
+        txt = next(it for it in tl.items if it.id == "text-0")
+        self.assertEqual(txt.end_sec, 8.0)
+        tl = trim_item(self._tl(), "text-0", end_sec=5.0)
+        txt = next(it for it in tl.items if it.id == "text-0")
+        self.assertEqual(txt.start_sec, 0.0)
+
+    def test_set_z_order(self):
+        tl = set_item_z_order(self._tl(), "image-0", 42)
+        img = next(it for it in tl.items if it.id == "image-0")
+        self.assertEqual(img.z_order, 42)
+
+    def test_upsert_transition_cue_replaces(self):
+        tl = Timeline(transitions=(
+            TransitionCue(id="transition-0", boundary_index=0,
+                          kind="crossfade", overlap_sec=1.0),))
+        tl = upsert_transition_cue(tl, TransitionCue(
+            id="transition-0", boundary_index=0, kind="crossfade",
+            overlap_sec=2.5, source="manual"))
+        self.assertEqual(len(tl.transitions), 1)
+        self.assertEqual(tl.transitions[0].overlap_sec, 2.5)
+        self.assertEqual(tl.transitions[0].source, "manual")
+
+    def test_transition_cue_for(self):
+        tl = Timeline(transitions=(
+            TransitionCue(id="c0", boundary_index=0, kind="cut",
+                          overlap_sec=0.0),))
+        self.assertIsNotNone(transition_cue_for(tl, 0))
+        self.assertIsNone(transition_cue_for(tl, 1))
+
+
+class TestBoundaryOverlapResolution(unittest.TestCase):
+    def _default(self):
+        return TransitionConfig(kind="crossfade", duration_sec=1.0)
+
+    def test_empty_timeline_inherits_default(self):
+        resolved = resolve_boundary_overlaps(Timeline(), 3, self._default())
+        self.assertEqual(resolved, (("crossfade", 1.0), ("crossfade", 1.0)))
+
+    def test_manual_override_wins_and_auto_inherits(self):
+        tl = Timeline(transitions=(
+            TransitionCue(id="c0", boundary_index=0, kind="crossfade",
+                          overlap_sec=2.5, source="manual"),))
+        resolved = resolve_boundary_overlaps(tl, 3, self._default())
+        self.assertEqual(resolved[0], ("crossfade", 2.5))
+        self.assertEqual(resolved[1], ("crossfade", 1.0))
+
+    def test_cut_boundary_forces_zero_overlap(self):
+        tl = Timeline(transitions=(
+            TransitionCue(id="c0", boundary_index=0, kind="cut",
+                          overlap_sec=2.5, source="manual"),))
+        resolved = resolve_boundary_overlaps(tl, 2, self._default())
+        self.assertEqual(resolved, (("cut", 0.0),))
+
+    def test_overlap_must_fit_both_clips(self):
+        validate_boundary_overlap("crossfade", 1.0, 2.0, 3.0)
+        with self.assertRaises(Exception):
+            validate_boundary_overlap("crossfade", 2.0, 2.0, 3.0)
+        with self.assertRaises(Exception):
+            validate_boundary_overlap("crossfade", 2.5, 3.0, 2.0)
+        with self.assertRaises(Exception):
+            validate_boundary_overlap("cut", 1.0, 3.0, 3.0)
+        validate_boundary_overlap("cut", 0.0, 3.0, 3.0)
+
+
+# --------------------------------------------------------------------------- #
+# T070 — cue windows painted on the shared plan clock (FR-E35).
+# --------------------------------------------------------------------------- #
+class TestCueWindows(unittest.TestCase):
+    def _plan(self, starts=(0.0, 4.0), td=1.0, kind="crossfade"):
+        from types import SimpleNamespace
+        cuts = tuple(
+            SimpleNamespace(start_sec=s, duration_sec=4.0, index=i,
+                            snapped=False, media_duration_sec=4.0,
+                            media_start_sec=0.0)
+            for i, s in enumerate(starts))
+        return SimpleNamespace(cuts=cuts, transition_kind=kind,
+                               transition_duration_sec=td,
+                               total_duration_sec=starts[-1] + 4.0)
+
+    def test_phase_j_windows_follow_cues(self):
+        from videoomatic.timeline_widget import cue_windows
+        tl = Timeline(transitions=(
+            TransitionCue(id="c0", boundary_index=0, kind="crossfade",
+                          overlap_sec=1.5, source="manual"),))
+        wins = cue_windows(self._plan(), tl,
+                           TransitionConfig(kind="crossfade", duration_sec=1.0))
+        self.assertEqual(len(wins), 1)
+        self.assertEqual((wins[0].start_sec, wins[0].end_sec), (4.0, 5.5))
+        self.assertEqual(wins[0].source, "manual")
+
+    def test_phase_j_cut_boundary_is_a_point(self):
+        from videoomatic.timeline_widget import cue_windows
+        tl = Timeline(transitions=(
+            TransitionCue(id="c0", boundary_index=0, kind="cut",
+                          overlap_sec=1.5, source="manual"),))
+        wins = cue_windows(self._plan(), tl,
+                           TransitionConfig(kind="crossfade", duration_sec=1.0))
+        self.assertEqual(len(wins), 1)
+        self.assertEqual((wins[0].start_sec, wins[0].end_sec), (4.0, 4.0))
+
+    def test_legacy_windows_are_centered(self):
+        from videoomatic.timeline_widget import cue_windows
+        wins = cue_windows(self._plan(), None,
+                           TransitionConfig(kind="crossfade", duration_sec=1.0))
+        self.assertEqual(len(wins), 1)
+        self.assertEqual((wins[0].start_sec, wins[0].end_sec), (3.5, 4.5))
+        self.assertEqual(wins[0].source, "legacy")
+
+    def test_legacy_cut_has_no_windows(self):
+        from videoomatic.timeline_widget import cue_windows
+        wins = cue_windows(self._plan(kind="cut", td=0.0), None,
+                           TransitionConfig(kind="cut", duration_sec=0.0))
+        self.assertEqual(wins, ())

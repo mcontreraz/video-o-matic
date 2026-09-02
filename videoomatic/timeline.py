@@ -15,7 +15,7 @@ task promotes it to `manual`). No GUI or chroma wiring lives here (T068+).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence, Union
 
 from .models import (
@@ -367,6 +367,162 @@ def transition_for_boundary(timeline: Timeline, index: int,
     if chosen is None:
         return default.kind, default.duration_sec
     return chosen.kind, chosen.overlap_sec
+
+
+# --------------------------------------------------------------------------- #
+# Pure mutations (T070, FR-E36): the GUI applies these; widgets never mutate.
+# --------------------------------------------------------------------------- #
+def new_item_id(timeline: Timeline, prefix: str) -> str:
+    """Smallest unused stable id ``{prefix}-{n}`` (n from 0)."""
+    used = {it.id for it in timeline.items}
+    n = 0
+    while f"{prefix}-{n}" in used:
+        n += 1
+    return f"{prefix}-{n}"
+
+
+def add_item(timeline: Timeline, item: OverlayItem) -> Timeline:
+    """Append an overlay item (its id must be unique — see `new_item_id`)."""
+    out = Timeline(items=(*timeline.items, item),
+                   transitions=timeline.transitions)
+    out.validate()
+    return out
+
+
+def remove_item(timeline: Timeline, item_id: str) -> Timeline:
+    """Drop the item with `item_id`; unknown ids are a no-op."""
+    return Timeline(items=tuple(it for it in timeline.items
+                                if it.id != item_id),
+                    transitions=timeline.transitions)
+
+
+def move_item(timeline: Timeline, item_id: str, new_start_sec: float,
+              *, clamp_min: float = 0.0) -> Timeline:
+    """Body drag (FR-E32): move the item start, preserving its duration.
+
+    This is trim/visibility — never time stretching. The new start is
+    clamped to `clamp_min`; the window keeps `end - start` exactly.
+    """
+    found = False
+    new_items: list[OverlayItem] = []
+    for it in timeline.items:
+        if it.id == item_id:
+            found = True
+            duration = it.end_sec - it.start_sec
+            start = max(clamp_min, float(new_start_sec))
+            it = replace(it, start_sec=start, end_sec=start + duration)
+        new_items.append(it)
+    if not found:
+        raise ValidationError(f"unknown timeline item id {item_id!r}")
+    out = Timeline(items=tuple(new_items), transitions=timeline.transitions)
+    out.validate()
+    return out
+
+
+def trim_item(timeline: Timeline, item_id: str, *,
+              start_sec: float | None = None,
+              end_sec: float | None = None,
+              minimum_sec: float = 0.0) -> Timeline:
+    """Edge handles (FR-E32): move one window edge, never both (no stretch).
+
+    `start_sec`/`end_sec` move their own edge only; the untouched edge keeps
+    its value. `minimum_sec` bounds the resulting duration from below.
+    """
+    found = False
+    new_items: list[OverlayItem] = []
+    for it in timeline.items:
+        if it.id == item_id:
+            found = True
+            s = float(start_sec) if start_sec is not None else it.start_sec
+            e = float(end_sec) if end_sec is not None else it.end_sec
+            if start_sec is not None and e - s < minimum_sec:
+                s = e - minimum_sec
+            if end_sec is not None and e - s < minimum_sec:
+                e = s + minimum_sec
+            it = replace(it, start_sec=s, end_sec=e)
+        new_items.append(it)
+    if not found:
+        raise ValidationError(f"unknown timeline item id {item_id!r}")
+    out = Timeline(items=tuple(new_items), transitions=timeline.transitions)
+    out.validate()
+    return out
+
+
+def set_item_z_order(timeline: Timeline, item_id: str, z_order: int) -> Timeline:
+    """Restack one overlay item (global z-order, T067 review)."""
+    found = False
+    new_items: list[OverlayItem] = []
+    for it in timeline.items:
+        if it.id == item_id:
+            found = True
+            it = replace(it, z_order=z_order)
+        new_items.append(it)
+    if not found:
+        raise ValidationError(f"unknown timeline item id {item_id!r}")
+    out = Timeline(items=tuple(new_items), transitions=timeline.transitions)
+    out.validate()
+    return out
+
+
+def transition_cue_for(timeline: Timeline, index: int) -> TransitionCue | None:
+    """The (single) cue at boundary `index`, or None."""
+    for cue in timeline.transitions:
+        if cue.boundary_index == index:
+            return cue
+    return None
+
+
+def upsert_transition_cue(timeline: Timeline, cue: TransitionCue) -> Timeline:
+    """Replace the cue at `cue.boundary_index` (one per boundary, FR-E33).
+
+    A manual edit replaces — never stacks with — the auto cue so boundary
+    resolution stays deterministic (T067 review P1).
+    """
+    transitions = tuple(c for c in timeline.transitions
+                        if c.boundary_index != cue.boundary_index) + (cue,)
+    out = Timeline(items=timeline.items, transitions=transitions)
+    out.validate()
+    return out
+
+
+def resolve_boundary_overlaps(timeline: Timeline, n_sources: int,
+                              default: TransitionConfig
+                              ) -> tuple[tuple[str, float], ...]:
+    """Per-boundary (kind, overlap_sec) for a Phase J plan (FR-E33/E34).
+
+    Manual cues win over auto cues; a missing boundary inherits the
+    `TransitionConfig` default. `kind == "cut"` yields overlap 0 — a cut can
+    never create a shared window.
+    """
+    out: list[tuple[str, float]] = []
+    for i in range(max(0, n_sources - 1)):
+        kind, overlap = transition_for_boundary(timeline, i, default)
+        if kind == "cut":
+            overlap = 0.0
+        out.append((kind, round(float(overlap), 4)))
+    return tuple(out)
+
+
+def validate_boundary_overlap(kind: str, overlap_sec: float,
+                              dur_prev: float, dur_next: float) -> None:
+    """An overlap window must fit inside BOTH clips (FR-E34).
+
+    The GUI limits a new overlap to `min(duration) − 1 frame`; validation
+    rejects any overlap >= the shorter clip. `kind == "cut"` forces 0.
+    """
+    if kind == "cut":
+        if overlap_sec > 0:
+            raise ValidationError(
+                f"a cut boundary cannot overlap (got {overlap_sec}s)")
+        return
+    if not math.isfinite(overlap_sec) or overlap_sec < 0:
+        raise ValidationError(
+            f"overlap_sec must be finite >= 0, got {overlap_sec!r}")
+    shortest = min(dur_prev, dur_next)
+    if overlap_sec >= shortest:
+        raise ValidationError(
+            f"overlap {overlap_sec}s does not fit the shorter clip "
+            f"({shortest}s) — the window must be inside both clips")
 
 
 # --------------------------------------------------------------------------- #

@@ -18,6 +18,8 @@ from pathlib import Path
 # Qt must never see a display; the offscreen platform is set before import.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+
 from videoomatic.models import (  # noqa: E402  (after the Qt env guard)
     ClipConfig,
     OverlayConfig,
@@ -1242,6 +1244,150 @@ class TestGuiShell(unittest.TestCase):
         self.assertGreaterEqual(fps, 15.0,
                                 f"playback too choppy: {fps:.1f} fps")
         window._worker.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestTimelineMultilayerEditing(unittest.TestCase):
+    """T070: lanes, selection, drag/handles, zoom — the widget only emits;
+    the controller (MainWindow) applies the pure timeline mutations."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            raise unittest.SkipTest("PySide6 not installed")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _widget(self, sources=2, timeline=None):
+        from videoomatic.gui_impl import MainWindow
+        from videoomatic.models import ClipConfig
+        from videoomatic.renderer import Director
+        from videoomatic.formats import profile_by_name
+
+        window = MainWindow()
+        self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
+        clips = tuple(ClipConfig(source_path=f"s{i}.mp4",
+                                 duration_sec=5.0) for i in range(sources))
+        project = window._build_project()
+        from dataclasses import replace
+        project = replace(project, sources=clips)
+        plan = Director(project, profile_by_name("youtube")).plan()
+        window.timeline.set_plan(plan)
+        window.timeline.project = project
+        window.timeline.set_timeline(timeline)
+        return window
+
+    def _timeline(self):
+        from videoomatic.timeline import (ImageTimelineItem, TextTimelineItem,
+                                          Timeline)
+        return Timeline(items=(
+            TextTimelineItem(id="text-0", start_sec=0.0, end_sec=6.0,
+                             text="T"),
+            ImageTimelineItem(id="image-0", start_sec=2.0, end_sec=5.0,
+                              path="p.png"),
+        ))
+
+    def _mouse(self, kind, x, y):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        return QMouseEvent(kind, QPointF(x, y), QPointF(x, y),
+                           Qt.MouseButton.LeftButton,
+                           Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+
+    def test_three_lanes_present(self):
+        from videoomatic.timeline_widget import TimelineWidget
+
+        window = self._widget()
+        self.assertEqual(window.timeline.minimumHeight(),
+                         26 + 3 * 64 + 12)
+        self.assertEqual(window.timeline._lane_y(TimelineWidget.LANE_VIDEO), 26)
+        self.assertEqual(window.timeline._lane_y(TimelineWidget.LANE_TRANSITION),
+                         26 + 64)
+        self.assertEqual(window.timeline._lane_y(TimelineWidget.LANE_OVERLAY),
+                         26 + 128)
+
+    def test_overlay_body_select_and_drag(self):
+        window = self._widget(timeline=self._timeline())
+        w = window.timeline
+        y = w._lane_y(w.LANE_OVERLAY) + 32
+        # image-0 spans [2, 5]s -> x 120..300 at 60px/s
+        press = self._mouse(QMouseEvent.Type.MouseButtonPress, 150.0, y)
+        w.mousePressEvent(press)
+        self.assertEqual(w.selected_item_id, "image-0")
+        # body drag: +60px = +1s, duration preserved (FR-E32)
+        signals = []
+        w.item_moved.connect(lambda i, s: signals.append((i, s)))
+        move = self._mouse(QMouseEvent.Type.MouseMove, 210.0, y)
+        w.mouseMoveEvent(move)
+        release = self._mouse(QMouseEvent.Type.MouseButtonRelease, 210.0, y)
+        w.mouseReleaseEvent(release)
+        self.assertEqual(signals, [("image-0", 3.0)])
+        img = next(it for it in w.timeline.items if it.id == "image-0")
+        self.assertEqual((img.start_sec, img.end_sec), (3.0, 6.0))
+
+    def test_handle_trims_window(self):
+        window = self._widget(timeline=self._timeline())
+        w = window.timeline
+        y = w._lane_y(w.LANE_OVERLAY) + 32
+        # left edge of image-0 at x=120
+        w.mousePressEvent(
+            self._mouse(QMouseEvent.Type.MouseButtonPress, 120.0, y))
+        self.assertEqual(w._drag["edge"], "start")
+        signals = []
+        w.item_trimmed.connect(lambda i, s, e: signals.append((i, s, e)))
+        w.mouseMoveEvent(
+            self._mouse(QMouseEvent.Type.MouseMove, 180.0, y))
+        w.mouseReleaseEvent(
+            self._mouse(QMouseEvent.Type.MouseButtonRelease, 180.0, y))
+        self.assertEqual(signals, [("image-0", 3.0, 5.0)])
+
+    def test_transition_lane_selects_boundary(self):
+        window = self._widget(timeline=self._timeline())
+        w = window.timeline
+        y = w._lane_y(w.LANE_TRANSITION) + 20
+        # legacy plan: crossfade default (new_project) — window centered on
+        # the cut at 5s -> click at 5s selects boundary 0
+        signals = []
+        w.transition_selected.connect(signals.append)
+        w.mousePressEvent(
+            self._mouse(QMouseEvent.Type.MouseButtonPress, 5.0 * 60.0, y))
+        self.assertEqual(signals[-1], 0)
+        self.assertEqual(w.selected_transition, 0)
+
+    def test_zoom_is_viewport_only(self):
+        window = self._widget(timeline=self._timeline())
+        w = window.timeline
+        timeline_before = w.timeline
+        w.set_zoom(120.0)
+        self.assertEqual(w._px_per_sec, 120.0)
+        self.assertEqual(w.timeline, timeline_before)   # Project untouched
+        w.set_zoom(99999.0)
+        self.assertEqual(w._px_per_sec, 600.0)          # clamped
+        w.set_zoom(0.001)
+        self.assertEqual(w._px_per_sec, 5.0)
+
+    def test_fit_zoom_shows_whole_plan(self):
+        window = self._widget()
+        w = window.timeline
+        total = w.plan.total_duration_sec   # 10s
+        viewport = 500.0
+        w.fit_zoom(viewport)
+        self.assertAlmostEqual(w._px_per_sec, (viewport - 20) / total)
+        self.assertLessEqual(int(total * w._px_per_sec) + 40,
+                             w.minimumWidth())
 
 
 if __name__ == "__main__":
