@@ -302,6 +302,19 @@ class Project:
                 )
         if self.timeline is not None:
             self.timeline.validate()
+            # Phase J (FR-E34): each boundary cue must fit inside both clips.
+            if len(self.sources) > 1:
+                from .timeline import validate_boundary_overlap
+                for cue in self.timeline.transitions:
+                    if cue.boundary_index >= len(self.sources) - 1:
+                        raise ValidationError(
+                            f"TransitionCue boundary_index "
+                            f"{cue.boundary_index} out of range "
+                            f"(only {len(self.sources) - 1} boundaries)")
+                    validate_boundary_overlap(
+                        cue.kind, cue.overlap_sec,
+                        self.sources[cue.boundary_index].duration_sec,
+                        self.sources[cue.boundary_index + 1].duration_sec)
 
 
 @dataclass(frozen=True)

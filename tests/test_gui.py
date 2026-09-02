@@ -474,6 +474,11 @@ class TestGuiShell(unittest.TestCase):
         from videoomatic.gui_impl import PX_PER_SEC, MainWindow
 
         window = self._window()
+        # Phase J: keep a small crossfade so the plan stays long enough to
+        # overflow the viewport (a 20 s default would collapse the total).
+        window._transition_kind.setCurrentText("crossfade")
+        window._transition_edited = True
+        window._transition_dur.setValue(0.5)
         for i in range(8):
             self._add_sync(window, make_dummy_media(self.dir, f"s{i}.mp4"))
         plan = window.timeline.plan
@@ -1277,6 +1282,9 @@ class TestTimelineMultilayerEditing(unittest.TestCase):
         window = MainWindow()
         self.addCleanup(window._worker.shutdown)
         self.addCleanup(window._selection_worker.shutdown)
+        window._transition_kind.setCurrentText("crossfade")
+        window._transition_edited = True
+        window._transition_dur.setValue(0.5)
         clips = tuple(ClipConfig(source_path=f"s{i}.mp4",
                                  duration_sec=5.0) for i in range(sources))
         project = window._build_project()
@@ -1358,8 +1366,8 @@ class TestTimelineMultilayerEditing(unittest.TestCase):
         window = self._widget(timeline=self._timeline())
         w = window.timeline
         y = w._lane_y(w.LANE_TRANSITION) + 20
-        # legacy plan: crossfade default (new_project) — window centered on
-        # the cut at 5s -> click at 5s selects boundary 0
+        # Phase J window [start[1], start[1]+overlap] = [4.5, 5.0];
+        # click at the window end selects boundary 0
         signals = []
         w.transition_selected.connect(signals.append)
         w.mousePressEvent(
@@ -1388,6 +1396,85 @@ class TestTimelineMultilayerEditing(unittest.TestCase):
         self.assertAlmostEqual(w._px_per_sec, (viewport - 20) / total)
         self.assertLessEqual(int(total * w._px_per_sec) + 40,
                              w.minimumWidth())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestTransitionCueInspector(unittest.TestCase):
+    """T071: the boundary inspector persists MANUAL cues that survive plan
+    recalculation (FR-E33/SC-E32)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            raise unittest.SkipTest("PySide6 not installed")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_inspector_writes_manual_cue_that_survives_refresh(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = MainWindow()
+        self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
+        for name in ("a.mp4", "b.mp4", "c.mp4"):
+            window._on_probe_result(
+                (window._project_generation,
+                 str(make_dummy_media(self.dir, name)), 5.0))
+        self.assertEqual(window._clips.count(), 3)
+        plan = window.timeline.plan
+        self.assertEqual(len(plan.cuts), 3)
+        # Phase J: new GUI projects carry a Timeline; the auto cues inherit
+        # the effective TransitionConfig (clamped to the shortest clip).
+        self.assertIsNotNone(window._build_project().timeline)
+
+        # select boundary 0 → inspector appears
+        window._on_timeline_transition_selected(0)
+        self.assertFalse(window._cue_inspector.isHidden())
+        window._cue_kind.setCurrentText("crossfade")
+        window._cue_overlap.setValue(1.25)
+        project = window._build_project()
+        cue = project.timeline.transitions[0]
+        self.assertEqual((cue.boundary_index, cue.kind, cue.overlap_sec,
+                          cue.source), (0, "crossfade", 1.25, "manual"))
+
+        # plan refresh (AutoMix recalculation) keeps the manual cue
+        window._refresh_plan()
+        project = window._build_project()
+        cue = project.timeline.transitions[0]
+        self.assertEqual((cue.kind, cue.overlap_sec, cue.source),
+                         ("crossfade", 1.25, "manual"))
+        self.assertIn(1.25, window.timeline.plan.overlaps)
+
+        # deselect hides the inspector
+        window._on_timeline_transition_selected(-1)
+        self.assertTrue(window._cue_inspector.isHidden())
+
+    def test_inspector_caps_overlap_to_shortest_minus_frame(self):
+        from videoomatic.gui_impl import MainWindow
+
+        window = MainWindow()
+        self.addCleanup(window._worker.shutdown)
+        self.addCleanup(window._selection_worker.shutdown)
+        window._on_probe_result(
+            (window._project_generation,
+             str(make_dummy_media(self.dir, "a.mp4")), 5.0))
+        window._on_probe_result(
+            (window._project_generation,
+             str(make_dummy_media(self.dir, "b.mp4")), 5.0))
+        window._on_timeline_transition_selected(0)
+        one_frame = 1.0 / window.timeline.plan.fps
+        self.assertAlmostEqual(window._cue_overlap.maximum(),
+                               5.0 - one_frame, places=3)
 
 
 if __name__ == "__main__":

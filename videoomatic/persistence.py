@@ -662,6 +662,8 @@ def mix_plan_to_dict(plan) -> JSON:
         "fade_in_sec": plan.fade_in_sec,
         "fade_out_sec": plan.fade_out_sec,
         "fps": plan.fps,
+        "overlaps": list(getattr(plan, "overlaps", ()) or ()),
+        "transition_kinds": list(getattr(plan, "transition_kinds", ()) or ()),
     }
 
 
@@ -692,4 +694,6 @@ def mix_plan_from_dict(data: JSON):
         fade_in_sec=float(data.get("fade_in_sec", 0.0)),
         fade_out_sec=float(data.get("fade_out_sec", 0.0)),
         fps=int(data.get("fps", 30)),
+        overlaps=tuple(float(o) for o in data.get("overlaps", ())),
+        transition_kinds=tuple(str(k) for k in data.get("transition_kinds", ())),
     )

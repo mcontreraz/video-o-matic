@@ -97,9 +97,17 @@ class ImageTimelineItem(TimelineSpan):
     width: float = 0.2
     opacity: float = 1.0
     legacy_anchor: str | None = None
+    # Legacy `ImageOverlay` with start_sec=None is ALWAYS visible (any
+    # project duration). The flag preserves that semantics through the
+    # timeline roundtrip; any edit (move/trim) makes the window explicit.
+    unbounded: bool = False
 
     def validate(self) -> None:
         super().validate()
+        if not isinstance(self.unbounded, bool):
+            raise ValidationError(
+                f"ImageTimelineItem.unbounded must be a bool, "
+                f"got {self.unbounded!r}")
         # Delegate to the proven ImageOverlay contract so geometry rules stay
         # identical (WYSIWYG, SC-E25).
         ImageOverlay(
@@ -290,6 +298,7 @@ def timeline_from_project(project: Project) -> Timeline:
             opacity=img.opacity,
             z_order=img.z_order,
             legacy_anchor=img.legacy_anchor,
+            unbounded=img.start_sec is None and img.end_sec is None,
         ))
     transitions = tuple(
         TransitionCue(
@@ -327,8 +336,8 @@ def overlay_config_from_timeline(timeline: Timeline) -> OverlayConfig:
                 y=it.y,
                 width=it.width,
                 opacity=it.opacity,
-                start_sec=it.start_sec if it.start_sec is not None else None,
-                end_sec=it.end_sec if it.end_sec is not None else None,
+                start_sec=None if it.unbounded else it.start_sec,
+                end_sec=None if it.unbounded else it.end_sec,
                 z_order=it.z_order,
                 legacy_anchor=it.legacy_anchor,
             ))
@@ -410,7 +419,10 @@ def move_item(timeline: Timeline, item_id: str, new_start_sec: float,
             found = True
             duration = it.end_sec - it.start_sec
             start = max(clamp_min, float(new_start_sec))
-            it = replace(it, start_sec=start, end_sec=start + duration)
+            kwargs = {"start_sec": start, "end_sec": start + duration}
+            if isinstance(it, ImageTimelineItem):
+                kwargs["unbounded"] = False
+            it = replace(it, **kwargs)
         new_items.append(it)
     if not found:
         raise ValidationError(f"unknown timeline item id {item_id!r}")
@@ -439,7 +451,10 @@ def trim_item(timeline: Timeline, item_id: str, *,
                 s = e - minimum_sec
             if end_sec is not None and e - s < minimum_sec:
                 e = s + minimum_sec
-            it = replace(it, start_sec=s, end_sec=e)
+            kwargs = {"start_sec": s, "end_sec": e}
+            if isinstance(it, ImageTimelineItem):
+                kwargs["unbounded"] = False
+            it = replace(it, **kwargs)
         new_items.append(it)
     if not found:
         raise ValidationError(f"unknown timeline item id {item_id!r}")
@@ -547,6 +562,7 @@ def _item_to_dict(it: OverlayItem) -> dict:
         base.update({
             "path": it.path, "x": it.x, "y": it.y, "width": it.width,
             "opacity": it.opacity, "legacy_anchor": it.legacy_anchor,
+            "unbounded": it.unbounded,
         })
     elif isinstance(it, VideoTimelineItem):
         base.update({
@@ -583,6 +599,7 @@ def _item_from_dict(d: dict) -> OverlayItem:
             y=float(d.get("y", 0.0)), width=float(d.get("width", 0.2)),
             opacity=float(d.get("opacity", 1.0)),
             legacy_anchor=d.get("legacy_anchor"),
+            unbounded=bool(d.get("unbounded", False)),
         )
     if kind == "video":
         return VideoTimelineItem(

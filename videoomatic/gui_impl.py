@@ -89,10 +89,14 @@ from .timeline import (
     ImageTimelineItem,
     TextTimelineItem,
     Timeline,
+    TransitionCue,
     move_item,
     overlay_config_from_timeline,
     timeline_from_project,
+    transition_cue_for,
     trim_item,
+    transition_for_boundary,
+    upsert_transition_cue,
 )
 from .master_preview import MasterPreview
 from .media_workers import MediaWorker, RenderWorker, SelectionWorker
@@ -108,13 +112,18 @@ def _png_size(path: str) -> tuple[int, int]:
 
 class MainWindow(QMainWindow):
     def __init__(self, project: Project | None = None):
-        # ADR-0009 Phase J: the Timeline is the editable overlay/transition
-        # model (T070). None = legacy project semantics; the GUI materializes
-        # it on load/new so existing projects migrate without visual change.
         self._timeline: Timeline | None = None
         self._selected_boundary: int = -1
         super().__init__()
         self.project = project or new_project()
+        # ADR-0009 Phase J: the Timeline is the editable overlay/transition
+        # model (T070). The GUI materializes it on startup/load/new so every
+        # project it edits migrates without visual change (FR-E31): legacy
+        # projects get auto cues from the effective TransitionConfig, and
+        # loaded Phase J projects keep their cues.
+        self._timeline = (self.project.timeline
+                          if self.project.timeline is not None
+                          else timeline_from_project(self.project))
         self._path: str | None = None
         self._dirty = False
         self._beats: tuple[float, ...] = ()
@@ -140,10 +149,10 @@ class MainWindow(QMainWindow):
         self._transport_enabled = False
         self._render_worker: RenderWorker | None = None   # Automix & Render
         self._last_output_dir = None
-        # T046: preview audio plays the active source's original track on the
-        # wall-clock playhead (QMediaPlayer); degrades cleanly when Qt
-        # Multimedia is unavailable.
-        self._audio_player = None
+        # T046/T072: preview audio follows the wall-clock playhead through a
+        # bounded QMediaPlayer queue (at most 2 — the overlap window); it
+        # degrades cleanly when Qt Multimedia is unavailable.
+        self._audio_players: list | None = None
         self._audio_ok = False
         self._audio_path: str | None = None
         self._preview_images: tuple = ()    # T047: overlays for preview chrome
@@ -244,6 +253,8 @@ class MainWindow(QMainWindow):
             ov = self._images_list.item(i).data(Qt.UserRole)
             old = next((it for it in old_images if it.id == f"image-{i}"),
                        None)
+            unbounded = (old.unbounded if old is not None
+                         else (ov.start_sec is None and ov.end_sec is None))
             items.append(ImageTimelineItem(
                 id=f"image-{i}",
                 start_sec=old.start_sec if old is not None
@@ -254,7 +265,8 @@ class MainWindow(QMainWindow):
                             if self.project.sources else 0.0)),
                 path=ov.path, x=ov.x, y=ov.y, width=ov.width,
                 opacity=ov.opacity, z_order=ov.z_order,
-                legacy_anchor=ov.legacy_anchor))
+                legacy_anchor=ov.legacy_anchor,
+                unbounded=unbounded))
         text = self._text_edit.text() or None
         if text is not None:
             old = next((it for it in self._timeline.items
@@ -283,13 +295,18 @@ class MainWindow(QMainWindow):
             # Phase J: the Timeline is the persisted intent; the legacy
             # OverlayConfig is derived from it (output-preserving, T067).
             self._sync_timeline_from_ui()
+            # The text position is edited directly on the master preview;
+            # the derived OverlayConfig mirrors the live UI placement even
+            # while no text is set (legacy parity: text_x/y always persist).
+            overlays = replace(overlay_config_from_timeline(self._timeline),
+                               text_x=self._text_x, text_y=self._text_y)
             return replace(
                 base,
                 name=self._name_edit.text().strip() or "untitled",
                 sources=tuple(clip_configs),
                 transition=replace(base.transition, kind=kind,
                                    duration_sec=self._transition_dur.value()),
-                overlays=overlay_config_from_timeline(self._timeline),
+                overlays=overlays,
                 timeline=self._timeline,
                 sync_to_bpm=self._sync_check.isChecked(),
                 fade_in_sec=self._fade_in.value(),
@@ -634,17 +651,16 @@ class MainWindow(QMainWindow):
     # wall-clock playhead (the retimed N-track mix stays render-only, ADR-0008)
     # ------------------------------------------------------------------ #
     def _init_preview_audio(self):
-        """QMediaPlayer on the active source; degraded to video-only when Qt
-        Multimedia is unavailable."""
+        """Bounded preview-audio queue (T072): at most TWO QMediaPlayers —
+        the outgoing and incoming sources of an overlap window — with
+        equal-power gains coherent with the cue. Degraded to video-only
+        when Qt Multimedia is unavailable."""
         try:
             from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-            self._audio_player = QMediaPlayer(self)
-            self._audio_output = QAudioOutput(self)
-            self._audio_output.setVolume(0.5)
-            self._audio_player.setAudioOutput(self._audio_output)
+            self._audio_players: list = []   # [(player, output, path, index)]
             self._audio_ok = True
         except Exception:
-            self._audio_player = None     # degraded: video-only preview
+            self._audio_players = None      # degraded: video-only preview
 
     def _active_source_at(self, sec: float):
         """(source_path, media_sec) of the clip under plan time `sec`."""
@@ -661,33 +677,63 @@ class MainWindow(QMainWindow):
         return None, 0.0
 
     def _sync_audio_playback(self):
-        """Drive QMediaPlayer from the playhead on the same wall clock."""
-        if not (self._audio_ok and self._audio_player is not None
+        """Drive the bounded player queue from the playhead (T072/E12.6).
+
+        Inside an overlap window two sources play at equal-power gains that
+        match the render's crossfade envelopes; outside it one source plays
+        at full gain. The queue never grows beyond two players.
+        """
+        if not (self._audio_ok and self._audio_players is not None
                 and self._playing):
             return
         try:
-            from PySide6.QtMultimedia import QMediaPlayer
-            path, pos_sec = self._active_source_at(self._playhead)
-            if path is None:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            from .renderer import preview_audio_state
+
+            plan = self.timeline.plan
+            if plan is None:
                 return
-            if path != self._audio_path:
-                self._audio_path = path
-                self._audio_player.setSource(QUrl.fromLocalFile(path))
-            if (self._audio_player.playbackState()
-                    != QMediaPlayer.PlaybackState.PlayingState):
-                self._audio_player.play()
-            target_ms = int(pos_sec * 1000)
-            if abs(self._audio_player.position() - target_ms) > 250:
-                self._audio_player.setPosition(target_ms)
+            states, _approx = preview_audio_state(plan, self._playhead)
+            players = self._audio_players
+            for slot, (clip_index, media_sec, gain) in enumerate(states):
+                if not 0 <= clip_index < self._clips.count():
+                    continue
+                clip = self._clips.item(clip_index).data(Qt.UserRole)
+                path = clip.source_path
+                if slot >= len(players):
+                    player = QMediaPlayer(self)
+                    output = QAudioOutput(self)
+                    player.setAudioOutput(output)
+                    players.append([player, output, None, None])
+                player, output, cur_path, cur_index = players[slot]
+                if cur_path != path or cur_index != clip_index:
+                    player.setSource(QUrl.fromLocalFile(path))
+                    players[slot][2] = path
+                    players[slot][3] = clip_index
+                output.setVolume(0.5 * float(gain))
+                if (player.playbackState()
+                        != QMediaPlayer.PlaybackState.PlayingState):
+                    player.play()
+                target_ms = int(media_sec * 1000)
+                if abs(player.position() - target_ms) > 250:
+                    player.setPosition(target_ms)
+            # bounded queue: release any player beyond the active sources
+            while len(players) > len(states):
+                _, player_out, _, _ = players.pop()
+                try:
+                    player_out.stop()
+                except Exception:
+                    pass
         except Exception:
             pass                           # audio is best-effort in preview
 
     def _stop_preview_audio(self):
-        if self._audio_player is not None:
-            try:
-                self._audio_player.stop()
-            except Exception:
-                pass
+        if self._audio_players is not None:
+            for player, _out, _path, _index in self._audio_players:
+                try:
+                    player.stop()
+                except Exception:
+                    pass
         self._audio_path = None
 
     def _play(self):
@@ -722,11 +768,12 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._playback_timer.stop()
         self._update_transport_buttons()
-        if self._audio_player is not None:
-            try:
-                self._audio_player.pause()
-            except Exception:
-                pass
+        if self._audio_players is not None:
+            for player, _out, _path, _index in self._audio_players:
+                try:
+                    player.pause()
+                except Exception:
+                    pass
         self._maybe_run_selection()          # T050: deferred during playback
         self._refresh_frame(exact=True)  # catch up to the exact paused playhead
 
@@ -1308,7 +1355,17 @@ class MainWindow(QMainWindow):
         transport.addWidget(self._pause_btn)
         transport.addWidget(self._stop_btn)
         transport.addStretch(1)
+        # T072: honest preview-audio labeling — the overlap audition is
+        # equal-power over the same windows as the render; retiming/DSP
+        # (phase-lock, limiting) stay render-only (ADR-0008).
+        audio_hint = QLabel("audio: equal-power (retiming render-only)")
+        audio_hint.setStyleSheet("color: #8c909f; font-size: 10px;")
+        audio_hint.setToolTip(
+            "El preview reproduce el overlap con ganancias equal-power "
+            "coherentes con la transición; el retiming de tempo y el "
+            "limitador solo existen en el render final.")
         transport.addWidget(self._transport_time)
+        transport.addWidget(audio_hint)
         layout.addLayout(transport)
 
         # Timeline lives with the preview (ADR-0002 amendment).
@@ -1499,6 +1556,30 @@ class MainWindow(QMainWindow):
         self.timeline.item_trimmed.connect(self._on_timeline_item_trimmed)
         body_layout.addWidget(scroll, 1)
         layout.addWidget(body, 1)
+        # T071: per-boundary transition inspector (kind + overlap). A manual
+        # cue survives AutoMix recalculation (FR-E33); the GUI limits a new
+        # overlap to min(duration) − 1 frame (ADR-0009 §3).
+        inspector = QFrame()
+        inspector.setObjectName("panelHeader")
+        inspector.setVisible(False)
+        self._cue_inspector = inspector
+        ins = QHBoxLayout(inspector)
+        ins.setContentsMargins(8, 4, 8, 4)
+        self._cue_label = QLabel("Transición")
+        self._cue_label.setObjectName("trackHeader")
+        self._cue_kind = QComboBox()
+        self._cue_kind.addItems(MVP_TRANSITIONS)
+        self._cue_overlap = QDoubleSpinBox()
+        self._cue_overlap.setRange(0.0, 30.0)
+        self._cue_overlap.setDecimals(3)
+        self._cue_overlap.setSuffix(" s")
+        self._cue_kind.currentIndexChanged.connect(self._on_cue_edited)
+        self._cue_overlap.valueChanged.connect(self._on_cue_edited)
+        ins.addWidget(self._cue_label)
+        ins.addWidget(self._cue_kind, 1)
+        ins.addWidget(QLabel("overlap"))
+        ins.addWidget(self._cue_overlap)
+        layout.addWidget(inspector)
         return panel
 
     # ---- timeline editing (T070): pure mutations applied by controller -- #
@@ -1565,6 +1646,56 @@ class MainWindow(QMainWindow):
     def _on_timeline_transition_selected(self, boundary: int):
         """Boundary selection feeds the transition inspector (T071)."""
         self._selected_boundary = boundary
+        plan = self.timeline.plan
+        if boundary < 0 or plan is None or boundary + 1 >= len(plan.cuts):
+            self._cue_inspector.setVisible(False)
+            return
+        prev = plan.cuts[boundary]
+        nxt = plan.cuts[boundary + 1]
+        shortest = min(prev.duration_sec, nxt.duration_sec)
+        one_frame = 1.0 / max(1, plan.fps)
+        # ADR-0009 §3: a NEW overlap is capped at min(duration) − 1 frame so
+        # the window always fits both clips (FR-E34).
+        self._cue_overlap.setMaximum(max(0.0, shortest - one_frame))
+        project = self._build_project()
+        kind, overlap = transition_for_boundary(
+            project.timeline if project.timeline is not None
+            else timeline_from_project(project), boundary,
+            project.transition)
+        cue = (transition_cue_for(project.timeline, boundary)
+               if project.timeline is not None else None)
+        self._cue_label.setText(
+            f"Transición {boundary + 1}→{boundary + 2}"
+            + (f" [{cue.source}]" if cue is not None
+               and cue.source == "manual" else " [auto]"))
+        self._cue_inspector.setVisible(True)
+        self._cue_kind.blockSignals(True)
+        self._cue_overlap.blockSignals(True)
+        try:
+            self._cue_kind.setCurrentText(kind)
+            self._cue_overlap.setValue(overlap)
+        finally:
+            self._cue_kind.blockSignals(False)
+            self._cue_overlap.blockSignals(False)
+
+    def _on_cue_edited(self, *_):
+        """Persist a MANUAL cue for the selected boundary (FR-E33)."""
+        if self._selected_boundary < 0 or self._timeline is None:
+            return
+        kind = self._cue_kind.currentText()
+        overlap = self._cue_overlap.value()
+        existing = transition_cue_for(self._timeline, self._selected_boundary)
+        cue_id = (existing.id if existing is not None
+                  else f"transition-{self._selected_boundary}")
+        try:
+            updated = upsert_transition_cue(self._timeline, TransitionCue(
+                id=cue_id, boundary_index=self._selected_boundary,
+                kind=kind, overlap_sec=overlap, source="manual"))
+        except Exception as exc:
+            self.statusBar().showMessage(f"invalid transition cue: {exc}",
+                                         8000)
+            return
+        self._apply_timeline_edit(updated)
 
     # ---- menu actions ---------------------------------------------------- #
     def _new_project(self):

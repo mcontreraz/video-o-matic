@@ -53,6 +53,9 @@ class MixPlan:
     fade_out_sec: float = 0.0
     wipe_direction: str = "left-right"   # P002: wipe front direction
     fps: int = 30
+    # Phase J (T071, FR-E33/E34): per-boundary shared windows; () = legacy.
+    overlaps: tuple = ()
+    transition_kinds: tuple = ()
 
 
 def snap_timeline(durations: Sequence[float],
@@ -173,6 +176,20 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
     ]
     td = (project.transition.duration_sec
           if project.transition.kind != "cut" else 0.0)
+
+    # Phase J (T071): the editable Timeline resolves per-boundary
+    # (kind, overlap) — manual cues win; missing boundaries inherit the
+    # effective TransitionConfig; a cut never overlaps (FR-E33/E34).
+    phase_j: tuple = ()
+    if project.timeline is not None and len(durations) > 1:
+        from .timeline import resolve_boundary_overlaps, \
+            validate_boundary_overlap
+
+        phase_j = resolve_boundary_overlaps(
+            project.timeline, len(durations), project.transition)
+        for i, (kind, overlap) in enumerate(phase_j):
+            validate_boundary_overlap(kind, overlap,
+                                      durations[i], durations[i + 1])
 
     # T063 Auto Cue: automatic clips start at the first audible sample and end
     # at the last audible sample inside their configured/selected range. This
@@ -321,6 +338,22 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
                 duration_sec=td, confidence=0.0, tempo_match=None,
                 notes=("tempo: analysis unavailable",)))
 
+    # Phase J (FR-E34): the incoming clip's content starts `overlap` seconds
+    # before the content boundary; the total discounts each real window once.
+    overlaps: tuple = ()
+    kinds: tuple = ()
+    if phase_j:
+        shifted = [starts[0]]
+        for i in range(len(starts) - 1):
+            boundary = shifted[i] + effective[i]
+            shifted.append(round(boundary - phase_j[i][1], 6))
+        starts = shifted
+        overlaps = tuple(round(o, 6) for _, o in phase_j)
+        kinds = tuple(k for k, _ in phase_j)
+        notes.append(
+            f"phase J: {len(overlaps)} boundary overlap(s) — total "
+            f"{round(starts[-1] + effective[-1], 6)}s (single deduction)")
+
     cuts = tuple(
         Cut(index=i, start_sec=round(starts[i], 6),
             duration_sec=round(effective[i], 6), snapped=flags[i],
@@ -346,4 +379,6 @@ def plan_mix(project: Project, analyses=None, ranges=None, *,
         fade_in_sec=project.fade_in_sec,
         fade_out_sec=project.fade_out_sec,
         fps=fps,
+        overlaps=overlaps,
+        transition_kinds=kinds,
     )

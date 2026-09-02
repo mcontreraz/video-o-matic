@@ -203,7 +203,31 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
     # lands in T025a.
     td = (project.transition.duration_sec
           if project.transition.kind != "cut" else 0.0)
-    crossfade = td > 0 and len(project.sources) > 1
+    # Phase J (T071, FR-E33/E34): per-boundary windows — the single
+    # authoritative window shared by visual composition, this crossfade and
+    # the total duration. The window sits INSIDE both clips' content
+    # ([boundary − overlap, boundary]), so segments need no source
+    # extension beyond their content span. Legacy projects keep the
+    # historical centered windows and the td/2 span extension.
+    phase_j = project.timeline is not None or bool(
+        getattr(mix_plan, "overlaps", ()))
+    if phase_j:
+        from .timeline import resolve_boundary_overlaps
+
+        if project.timeline is not None:
+            resolved = resolve_boundary_overlaps(
+                project.timeline, len(project.sources), project.transition)
+        else:
+            kinds = (getattr(mix_plan, "transition_kinds", ())
+                     or ("crossfade",) * len(mix_plan.overlaps))
+            resolved = tuple((kinds[i], o)
+                             for i, o in enumerate(mix_plan.overlaps))
+        boundary_fades = [o for _, o in resolved]
+        crossfade = any(o > 0 for _, o in resolved)
+    else:
+        crossfade = td > 0 and len(project.sources) > 1
+        boundary_fades = [td if crossfade else 0.0
+                          for _ in range(max(0, len(project.sources) - 1))]
     # A persisted automix plan controls the real master timeline. T061: BPM
     # qualification decides retiming/phase-lock only; it must not silently
     # override the transition selected in Controls. Every non-cut transition
@@ -217,12 +241,12 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
             _, dur = segment_for(i, clip)
             starts.append(acc)
             acc += dur
-    boundary_fades: list[float] = []
-    for i in range(max(0, len(project.sources) - 1)):
-        if not crossfade:
-            boundary_fades.append(0.0)
-        else:
-            boundary_fades.append(td)
+        if phase_j:
+            # Without a persisted plan the content starts are sequential;
+            # shift each incoming start back by its boundary overlap so the
+            # shared window [start[i+1], end[i]] matches the Director's.
+            for i in range(1, len(starts)):
+                starts[i] = round(starts[i] - boundary_fades[i - 1], 6)
     n = len(project.sources)
     seg_labels: list[str] = []
     _retime_meta: dict[int, tuple] = {}
@@ -232,12 +256,15 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
             raise FileNotFoundError(f"source clip not found: {path}")
         src = add_input(path)
         start, dur = segment_for(i, clip)
-        # Equal-power crossfade (FR-E18): each segment is extended by td/2
-        # on its overlapping side and gains a sin/cos envelope; the segments
-        # overlap by td at each boundary and are summed with amix — the
-        # window [C−td/2, C+td/2] matches the Director's (no level dip).
-        lead = boundary_fades[i - 1] / 2.0 if i > 0 else 0.0
-        tail = boundary_fades[i] / 2.0 if i < n - 1 else 0.0
+        # Equal-power crossfade (FR-E18). Legacy: each segment is extended
+        # by td/2 on its overlapping side and the centered window [C−td/2,
+        # C+td/2] matches the Director's (no level dip). Phase J: the window
+        # [boundary − overlap, boundary] sits inside both contents, so the
+        # span is the content span itself (no extension).
+        lead = (0.0 if phase_j else
+                boundary_fades[i - 1] / 2.0 if i > 0 else 0.0)
+        tail = (0.0 if phase_j else
+                boundary_fades[i] / 2.0 if i < n - 1 else 0.0)
         span_len = dur + lead + tail
         if clip.mute_source or _probe_audio(path) is None:
             # mute_source or silent clip (E4-3): placeholder silence of the
@@ -268,16 +295,29 @@ def _build_raw_mix(project: Project, total_sec: float, out_raw: Path,
             start = starts[i]
             lead_win = None
             tail_win = None
-            if i > 0 and boundary_fades[i - 1] > 0:
-                half = boundary_fades[i - 1] / 2.0
-                lead_win = (start - half, start + half)
-            if i < n - 1 and boundary_fades[i] > 0:
-                half = boundary_fades[i] / 2.0
-                end = starts[i + 1]
-                tail_win = (end - half, end + half)
+            if phase_j:
+                # The window is inside the content: the incoming clip's head
+                # fades in over [start, start+overlap) while the outgoing
+                # clip's tail fades out over [end−overlap, end].
+                if i > 0 and boundary_fades[i - 1] > 0:
+                    lead_win = (start, start + boundary_fades[i - 1])
+                if i < n - 1 and boundary_fades[i] > 0:
+                    _, dur_i = segment_for(i, project.sources[i])
+                    end = start + dur_i
+                    tail_win = (end - boundary_fades[i], end)
+                delay_ms = int(round(start * 1000))
+            else:
+                if i > 0 and boundary_fades[i - 1] > 0:
+                    half = boundary_fades[i - 1] / 2.0
+                    lead_win = (start - half, start + half)
+                if i < n - 1 and boundary_fades[i] > 0:
+                    half = boundary_fades[i] / 2.0
+                    end = starts[i + 1]
+                    tail_win = (end - half, end + half)
+                delay_ms = int(round(
+                    (start - (boundary_fades[i - 1] / 2.0 if i > 0 else 0.0))
+                    * 1000))
             gain = _crossfade_gain_expr(lead_win, tail_win)
-            lead_offset = (boundary_fades[i - 1] / 2.0 if i > 0 else 0.0)
-            delay_ms = int(round((start - lead_offset) * 1000))
             if i in _retime_meta:
                 # ADR-0008/T025a: the retimed track is placed so its anchor
                 # lands on the outgoing grid; the executor's constant latency

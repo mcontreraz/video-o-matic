@@ -58,6 +58,13 @@ class Plan:
     fade_out_sec: float = 0.0     # global fade-out at timeline end (SC-E14)
     wipe_direction: str = "left-right"   # P002: wipe front direction
     fps: int = 30                 # target fps (trimmer default) for last-frame clamp
+    # Phase J (T071, FR-E33/E34): per-boundary transition windows. Empty ()
+    # = legacy sequential plan (clips abut, blend window centered on the cut).
+    # Non-empty: len == len(cuts)-1; `overlaps[i]` is the single shared window
+    # [cuts[i+1].start_sec, cuts[i].start_sec + cuts[i].duration_sec] consumed
+    # once by visual composition, audio crossfade and total duration.
+    overlaps: tuple[float, ...] = ()
+    transition_kinds: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +111,78 @@ class RenderEvent:
     progress: float | None = None  # 0..100 when kind == "progress"
     message: str | None = None
     outputs: tuple[str, ...] = ()
+
+
+def preview_audio_state(plan, time_sec: float) -> tuple[tuple, bool]:
+    """Sources audible at `time_sec`: ((clip_index, media_sec, gain), ...).
+
+    T072 (E12.6/SC-E34): the preview transport auditions the overlap window
+    with TWO sources at equal-power gains that match the render's crossfade
+    envelopes exactly (sin/cos over the same window — no level dip). The
+    queue is bounded by construction: at most two entries (outgoing +
+    incoming). `media_sec` includes the cut's ADR-0004 `media_start_sec`
+    offset, so the audible moment is the same one the render uses.
+
+    Returns `(states, approximate)`: `approximate` is True when the active
+    boundary carries a qualified `TempoMatchPlan` — real-time DSP/retiming
+    is render-only (ADR-0008) and the caller must label the preview as
+    approximate instead of claiming parity.
+    """
+    import math
+
+    t = min(max(float(time_sec), 0.0), float(plan.total_duration_sec))
+    cuts = plan.cuts
+    if not cuts:
+        return (), False
+    active = 0
+    for i, c in enumerate(cuts):
+        if c.start_sec <= t:
+            active = i
+        else:
+            break
+
+    def media(index: int, local: float) -> float:
+        return (getattr(cuts[index], "media_start_sec", 0.0) or 0.0) + local
+
+    outgoing = None
+    progress = None
+    kinds = getattr(plan, "transition_kinds", ())
+    if getattr(plan, "overlaps", ()):
+        for i, overlap in enumerate(plan.overlaps):
+            kind = kinds[i] if i < len(kinds) else plan.transition_kind
+            if kind == "cut" or overlap <= 0:
+                continue
+            window_start = cuts[i + 1].start_sec
+            window_end = cuts[i].start_sec + cuts[i].duration_sec
+            if window_start <= t <= window_end:
+                outgoing, progress = i, (t - window_start) / overlap
+                break
+    else:
+        td = plan.transition_duration_sec
+        if plan.transition_kind != "cut" and td > 0:
+            half = td / 2.0
+            for i in range(len(cuts) - 1):
+                boundary = cuts[i + 1].start_sec
+                if boundary - half <= t <= boundary + half:
+                    outgoing = i
+                    progress = (t - (boundary - half)) / td
+                    break
+    if outgoing is not None and progress is not None:
+        p = min(max(progress, 0.0), 1.0)
+        approximate = False
+        for tr in getattr(plan, "transitions", ()):
+            if getattr(tr, "outgoing_index", -1) != outgoing:
+                continue
+            tempo = getattr(tr, "tempo_match", None)
+            if (tempo is not None
+                    and getattr(tempo, "fallback_reason", "?") is None
+                    and getattr(tempo, "anchors", ())):
+                approximate = True
+        return ((outgoing, media(outgoing, t - cuts[outgoing].start_sec),
+                 math.cos(p * math.pi / 2.0)),
+                (active, media(active, t - cuts[active].start_sec),
+                 math.sin(p * math.pi / 2.0))), approximate
+    return ((active, media(active, t - cuts[active].start_sec), 1.0),), False
 
 
 class TempWorkspace:
@@ -215,10 +294,47 @@ class Director:
         beats = ()
         if project.sync_to_bpm and beat_info is not None and beat_info.beats_sec:
             beats = beat_info.beats_sec
+        # Phase J (T071, FR-E33/E34): when the project carries an editable
+        # Timeline, every boundary resolves its own (kind, overlap) cue. The
+        # incoming clip's content starts `overlap` seconds BEFORE the content
+        # boundary, the overlap window lives inside both clips, and the plan
+        # total discounts each real overlap exactly once. Legacy projects
+        # (timeline is None) keep the historical sequential plan byte-for-byte.
+        overlaps: tuple[float, ...] = ()
+        kinds: tuple[str, ...] = ()
+        resolved: tuple = ()
+        min_transition = (project.transition.duration_sec
+                          if project.transition.kind != "cut" else 0.0)
+        if project.timeline is not None and len(durations) > 1:
+            from .timeline import resolve_boundary_overlaps, \
+                validate_boundary_overlap
+
+            resolved = resolve_boundary_overlaps(
+                project.timeline, len(durations), project.transition)
+            for i, (kind, overlap) in enumerate(resolved):
+                validate_boundary_overlap(kind, overlap,
+                                          durations[i], durations[i + 1])
+            min_transition = max(min_transition,
+                                 max(o for _, o in resolved) if resolved else 0)
         starts, snapped_flags, durations, notes = snap_timeline(
-            durations, beats,
-            min_duration_sec=(project.transition.duration_sec
-                              if project.transition.kind != "cut" else 0.0))
+            durations, beats, min_duration_sec=min_transition)
+        if resolved:
+            for i, (kind, overlap) in enumerate(resolved):
+                # BPM snapping may redistribute durations; re-validate the
+                # window still fits the (possibly adjusted) effective spans.
+                validate_boundary_overlap(kind, overlap,
+                                          durations[i], durations[i + 1])
+            shifted: list[float] = [starts[0]]
+            for i in range(len(durations) - 1):
+                boundary = shifted[i] + durations[i]
+                shifted.append(round(boundary - resolved[i][1], 4))
+            starts = shifted
+            overlaps = tuple(round(o, 4) for _, o in resolved)
+            kinds = tuple(k for k, _ in resolved)
+            total = round(starts[-1] + durations[-1], 4)
+            notes.append(
+                f"phase J: {len(overlaps)} boundary overlap(s) — "
+                f"total {total}s (each window discounted once, FR-E34)")
 
         cuts = tuple(
             Cut(index=i, start_sec=starts[i], duration_sec=durations[i],
@@ -243,6 +359,8 @@ class Director:
             wipe_direction=getattr(project.transition, "wipe_direction",
                                    "left-right"),
             fps=int(fps or self.profile.fps),
+            overlaps=overlaps,
+            transition_kinds=kinds,
         )
         self._cached_plan = plan
         return plan
@@ -339,17 +457,50 @@ class Director:
                 raise ValueError(f"Plan.cuts[{position}].start_sec must be >= 0")
             if candidate.duration_sec <= 0 or media_duration <= 0:
                 raise ValueError(f"Plan.cuts[{position}] durations must be > 0")
-            if not math.isclose(candidate.start_sec, previous_end, abs_tol=1e-4):
-                raise ValueError(
-                    f"Plan.cuts[{position}] is not contiguous: "
-                    f"start={candidate.start_sec!r}, expected={previous_end!r}"
-                )
+            if position > 0:
+                # Phase J (T071, FR-E34): each real overlap is discounted
+                # exactly once — the incoming cut starts `overlap` seconds
+                # before the outgoing content ends; legacy plans stay
+                # contiguous. Either way the junction must be exact.
+                overlap = (plan.overlaps[position - 1]
+                           if plan.overlaps else 0.0)
+                expected = previous_end - overlap
+                if not math.isclose(candidate.start_sec, expected, abs_tol=1e-4):
+                    raise ValueError(
+                        f"Plan.cuts[{position}] junction mismatch: "
+                        f"start={candidate.start_sec!r}, "
+                        f"expected={expected!r} "
+                        f"(previous end {previous_end!r}"
+                        + (f" minus overlap {overlap!r})" if overlap else ")")
+                    )
             previous_end = candidate.start_sec + candidate.duration_sec
         if not math.isclose(previous_end, plan.total_duration_sec, abs_tol=1e-4):
             raise ValueError(
                 "Plan cuts do not cover total_duration_sec: "
                 f"end={previous_end!r}, total={plan.total_duration_sec!r}"
             )
+        if plan.overlaps:
+            # Phase J windows must fit inside both clips (FR-E34); cut
+            # boundaries can never overlap.
+            if len(plan.overlaps) != len(cuts) - 1:
+                raise ValueError(
+                    f"Plan.overlaps must have len(cuts)-1 = {len(cuts) - 1} "
+                    f"entries, got {len(plan.overlaps)}")
+            for i, overlap in enumerate(plan.overlaps):
+                if not math.isfinite(overlap) or overlap < 0:
+                    raise ValueError(
+                        f"Plan.overlaps[{i}] must be finite >= 0, "
+                        f"got {overlap!r}")
+                shortest = min(cuts[i].duration_sec, cuts[i + 1].duration_sec)
+                if overlap >= shortest:
+                    raise ValueError(
+                        f"Plan.overlaps[{i}] = {overlap} does not fit the "
+                        f"shorter clip ({shortest}s)")
+                if (i < len(plan.transition_kinds)
+                        and plan.transition_kinds[i] == "cut"
+                        and overlap > 0):
+                    raise ValueError(
+                        f"Plan.overlaps[{i}] must be 0 for a cut boundary")
         total = plan.total_duration_sec
         t = min(max(float(time_sec), 0.0), total)
 
@@ -395,20 +546,42 @@ class Director:
         blend_progress: float | None = None
         outgoing_index: int | None = None
         outgoing_local: float | None = None
-        td = plan.transition_duration_sec
-        if plan.transition_kind != "cut" and td > 0:
-            half = td / 2.0
-            for i in range(len(cuts) - 1):
-                boundary = cuts[i + 1].start_sec
-                if boundary - half <= t <= boundary + half:
-                    blend_kind = plan.transition_kind
-                    p = (t - (boundary - half)) / td
+        if plan.overlaps:
+            # Phase J (FR-E34): the window is the incoming clip's head
+            # overlapping the outgoing clip's tail — both sides play REAL
+            # content (no hold frames): [start[i+1], end[i]].
+            for i, overlap in enumerate(plan.overlaps):
+                kind = (plan.transition_kinds[i]
+                        if i < len(plan.transition_kinds)
+                        else plan.transition_kind)
+                if kind == "cut" or overlap <= 0:
+                    continue
+                window_start = cuts[i + 1].start_sec
+                window_end = cuts[i].start_sec + cuts[i].duration_sec
+                if window_start <= t <= window_end:
+                    blend_kind = kind
+                    p = (t - window_start) / overlap
                     blend_progress = min(max(p, 0.0), 1.0)
                     outgoing_index = i
                     outgoing_local = _local(t, cuts[i])
                     active = i + 1
                     local = _local(t, cuts[i + 1])
                     break
+        else:
+            td = plan.transition_duration_sec
+            if plan.transition_kind != "cut" and td > 0:
+                half = td / 2.0
+                for i in range(len(cuts) - 1):
+                    boundary = cuts[i + 1].start_sec
+                    if boundary - half <= t <= boundary + half:
+                        blend_kind = plan.transition_kind
+                        p = (t - (boundary - half)) / td
+                        blend_progress = min(max(p, 0.0), 1.0)
+                        outgoing_index = i
+                        outgoing_local = _local(t, cuts[i])
+                        active = i + 1
+                        local = _local(t, cuts[i + 1])
+                        break
 
         # Global edge fades (SC-E14). Overlap (fade_in + fade_out > total) is
         # rejected by Project.validate, so at most one branch can be live.
@@ -602,6 +775,9 @@ class Director:
             transition_kind=mix_plan.transition_kind,
             transition_duration_sec=mix_plan.transition_duration_sec,
             total_duration_sec=float(mix_plan.total_duration_sec),
+            overlaps=tuple(getattr(mix_plan, "overlaps", ()) or ()),
+            transition_kinds=tuple(
+                getattr(mix_plan, "transition_kinds", ()) or ()),
             bpm=getattr(mix_plan, "bpm", None),
             notes=notes,
             fade_in_sec=float(getattr(mix_plan, "fade_in_sec", 0.0)),
