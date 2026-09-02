@@ -1135,11 +1135,19 @@ class MainWindow(QMainWindow):
             self.setEnabled(False)
             self.statusBar().showMessage("closing after media workers finish…")
             if self._render_worker is not None:
-                self._render_worker.cancel()     # best-effort; QThread reaped on exit
+                # A live render must be awaited like the other workers: the
+                # app must never exit with a running QThread (Qt aborts in
+                # QThread::~QThread at Python finalization — the historical
+                # close-time crash). Cancel is prompt (checked per frame) and
+                # `_finish_close` re-attempts the close once it reaps.
+                self._render_worker.cancel()
+                self._render_worker.finished.connect(self._finish_close)
             self._worker.request_shutdown()
             self._selection_worker.request_shutdown()
         if (self._worker.isRunning()
-                or self._selection_worker.isRunning()):
+                or self._selection_worker.isRunning()
+                or (self._render_worker is not None
+                    and self._render_worker.isRunning())):
             event.ignore()
         else:
             event.accept()

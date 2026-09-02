@@ -448,6 +448,36 @@ class TestGuiShell(unittest.TestCase):
         finished_event.accept.assert_called_once_with()
         window._worker.shutdown()
 
+    def test_close_waits_for_running_render_worker(self):
+        # The historical close-time abort ("QThread: Destroyed while thread
+        # is still running") came from exiting with a live RenderWorker. A
+        # close during a render must defer until the render thread reaps.
+        import unittest.mock as mock
+
+        window = self._window()
+        running = mock.Mock()
+        running.cancel = mock.Mock()
+        running.isRunning = mock.Mock(return_value=True)
+        running.finished = mock.Mock()
+        window._render_worker = running
+        event = mock.Mock()
+        window.closeEvent(event)
+        event.ignore.assert_called_once_with()
+        event.accept.assert_not_called()
+        running.cancel.assert_called_once_with()
+        self.assertTrue(window._closing)
+
+        # once the render reaps (and the media workers are done), the
+        # deferred close is accepted
+        running.isRunning = mock.Mock(return_value=False)
+        finished_event = mock.Mock()
+        with (mock.patch.object(window._worker, "isRunning", return_value=False),
+              mock.patch.object(window._selection_worker, "isRunning",
+                                return_value=False)):
+            window.closeEvent(finished_event)
+        finished_event.accept.assert_called_once_with()
+        window._worker.shutdown()
+
     def test_dirty_state_cancel(self):
         # PR #16 review: Cancel keeps the project; Discard proceeds.
         import unittest.mock as mock
